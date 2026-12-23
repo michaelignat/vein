@@ -179,6 +179,17 @@ typedef struct VeinTaaUniforms {
     uint32_t reset;            // 172 (4B)
 } VeinTaaUniforms;
 
+typedef struct VeinM9Uniforms {
+    float origin_size[2][4];   //   0 (32B) xyz minimum snapped to voxel size, w = voxel metres (0.5m / 2.0m)
+    float fog_params[4];       //  32 (16B) near, far, density, albedo
+    uint32_t control[4];       //  48 (16B) x=frame, y=enableGI, z=enableFog, w=reset
+} VeinM9Uniforms;
+
+typedef struct VeinBloomUniforms {
+    float inv_source_size[2];     // 0 (8B)
+    uint32_t destination_size[2]; // 8 (8B)
+} VeinBloomUniforms;
+
 _Static_assert(sizeof(VeinInstanceGpu) == 48, "InstanceGpu stride must be 48B");
 _Static_assert(offsetof(VeinInstanceGpu, asset_id) == 12, "InstanceGpu.asset_id offset");
 _Static_assert(offsetof(VeinInstanceGpu, rot_xy) == 16, "InstanceGpu.rot_xy offset");
@@ -278,6 +289,15 @@ _Static_assert(offsetof(VeinTaaUniforms, width) == 164, "TaaUniforms.width offse
 _Static_assert(offsetof(VeinTaaUniforms, height) == 168, "TaaUniforms.height offset");
 _Static_assert(offsetof(VeinTaaUniforms, reset) == 172, "TaaUniforms.reset offset");
 
+_Static_assert(sizeof(VeinM9Uniforms) == 64, "M9Uniforms size must be 64B");
+_Static_assert(offsetof(VeinM9Uniforms, origin_size) == 0, "M9Uniforms.origin_size offset");
+_Static_assert(offsetof(VeinM9Uniforms, fog_params) == 32, "M9Uniforms.fog_params offset");
+_Static_assert(offsetof(VeinM9Uniforms, control) == 48, "M9Uniforms.control offset");
+
+_Static_assert(sizeof(VeinBloomUniforms) == 16, "BloomUniforms size must be 16B");
+_Static_assert(offsetof(VeinBloomUniforms, inv_source_size) == 0, "BloomUniforms.inv_source_size offset");
+_Static_assert(offsetof(VeinBloomUniforms, destination_size) == 8, "BloomUniforms.destination_size offset");
+
 typedef enum VeinBackendKind {
     VEIN_BACKEND_SIM = 0,
     VEIN_BACKEND_METAL3 = 1,
@@ -361,11 +381,23 @@ typedef struct VeinShaderBundleDesc {
     VeinShaderBlob shadow_mesh;         // Optional: Depth-only 3-cascade CSM mesh shader
     VeinShaderBlob scatter_groundcover; // Optional: GPU-driven micro-groundcover scatter compute shader
     VeinShaderBlob taa_resolve;         // Optional: Temporal anti-aliasing + AgX resolve compute shader
+    VeinShaderBlob voxel_gi_inject;     // Optional: M9 2-cascade voxel GI direct lighting injection compute shader
+    VeinShaderBlob voxel_gi_smooth;     // Optional: M9 2-cascade voxel GI 6-neighbor diffusion compute shader
+    VeinShaderBlob froxel_scatter;      // Optional: M9 160x90x64 froxel volumetric light scattering compute shader
+    VeinShaderBlob froxel_accumulate;   // Optional: M9 160x90x64 froxel Beer-Lambert front-to-back integration compute shader
+    VeinShaderBlob bloom_downsample;    // Optional: M9 4-mip Karis-weighted bloom downsample compute shader
+    VeinShaderBlob bloom_upsample;      // Optional: M9 4-mip 9-tap tent bloom upsample compute shader
 } VeinShaderBundleDesc;
 
-_Static_assert(sizeof(VeinShaderBundleDesc) == 144, "ShaderBundleDesc size must be 144B");
+_Static_assert(sizeof(VeinShaderBundleDesc) == 240, "ShaderBundleDesc size must be 240B");
 _Static_assert(offsetof(VeinShaderBundleDesc, scatter_groundcover) == 112, "ShaderBundleDesc.scatter_groundcover offset");
 _Static_assert(offsetof(VeinShaderBundleDesc, taa_resolve) == 128, "ShaderBundleDesc.taa_resolve offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, voxel_gi_inject) == 144, "ShaderBundleDesc.voxel_gi_inject offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, voxel_gi_smooth) == 160, "ShaderBundleDesc.voxel_gi_smooth offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, froxel_scatter) == 176, "ShaderBundleDesc.froxel_scatter offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, froxel_accumulate) == 192, "ShaderBundleDesc.froxel_accumulate offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, bloom_downsample) == 208, "ShaderBundleDesc.bloom_downsample offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, bloom_upsample) == 224, "ShaderBundleDesc.bloom_upsample offset");
 
 // 16 bytes — matches gSpecies StructuredBuffer<uint4> in shaders/scatter_groundcover.slang
 typedef struct VeinGroundcoverSpecies {
@@ -424,6 +456,14 @@ int32_t vein_gpu_configure_groundcover(
     VeinGpuDevice *dev,
     VeinGpuScene *scene,
     const VeinGroundcoverDesc *desc
+);
+int32_t vein_gpu_upload_voxels(
+    VeinGpuDevice *dev,
+    VeinGpuScene *scene,
+    const VeinVoxelBrickHeader *bricks,
+    uint32_t brick_count,
+    const uint64_t *attrs,
+    uint32_t attr_count
 );
 
 int32_t vein_gpu_render_headless(

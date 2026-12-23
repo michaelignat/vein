@@ -15,6 +15,7 @@ import abi;
 [[vk::binding(6, 0)]] [format("rgba16f")] RWTexture2D<float4> gNextHistoryHdr;
 [[vk::binding(7, 0)]] [format("rgba8")] RWTexture2D<float4> gOutDisplay;
 [[vk::binding(8, 0)]] Texture2D<float> gPrevDepth;
+[[vk::binding(9, 0)]] Texture2D<float4> gBloomTex;
 
 float3 rgbToYCoCg(float3 rgb) {
     float y  =  0.25 * rgb.r + 0.50 * rgb.g + 0.25 * rgb.b;
@@ -89,7 +90,9 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
     float2 depthUV = histUV - (uTaa.jitterUV.xy - uTaa.jitterUV.zw);
 
     int2 maxPx = int2(int(uTaa.width) - 1, int(uTaa.height) - 1);
-    bool useHistory = (uTaa.reset == 0u) &&
+    bool doReset = (uTaa.reset & 1u) != 0u;
+    bool enableBloom = (uTaa.reset & 2u) != 0u;
+    bool useHistory = !doReset &&
         !(any(histUV <= 0.0) || any(histUV >= 1.0)) &&
         !(any(depthUV <= 0.0) || any(depthUV >= 1.0));
     if (useHistory) {
@@ -146,5 +149,10 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     gNextHistoryHdr[tid.xy] = float4(resolved, 1.0);
-    gOutDisplay[tid.xy] = float4(encodeDisplayColor(resolved), 1.0);
+    float3 finalHdr = resolved;
+    if (enableBloom) {
+        float3 bloom = max(gBloomTex.SampleLevel(gLinearClamp, uv, 0.0).rgb, float3(0.0, 0.0, 0.0));
+        finalHdr = lerp(resolved, bloom, 0.04);
+    }
+    gOutDisplay[tid.xy] = float4(encodeDisplayColor(finalHdr), 1.0);
 }

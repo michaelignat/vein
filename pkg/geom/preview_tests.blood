@@ -631,6 +631,218 @@ test "preview_aa_jitter_uv is strictly zero-mean for 1..=4 samples and shadow AA
     assert preview_shadow_intersects_aabb(sm, sunward)
 }
 
+test "preview_eval_physical_sky produces finite positive golden-hour optics with seamless horizon" {
+    let sun_dir = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
+    let sun_color = core.vec3(9.8, 6.6, 3.6)
+
+    let zenith = preview_eval_physical_sky(core.vec3(0.0, 1.0, 0.0), sun_dir, sun_color)
+    let toward_sun = preview_eval_physical_sky(sun_dir, sun_dir, sun_color)
+    let near_sun = preview_eval_physical_sky(core.vec3_normalize(core.vec3(0.55, 0.50, -0.67)), sun_dir, sun_color)
+    let opp_sun = preview_eval_physical_sky(core.vec3_normalize(core.vec3(-0.60, 0.41, 0.68)), sun_dir, sun_color)
+    let horiz_sun = preview_eval_physical_sky(core.vec3_normalize(core.vec3(0.60, 0.0, -0.68)), sun_dir, sun_color)
+    let horiz_side = preview_eval_physical_sky(core.vec3(1.0, 0.0, 0.0), sun_dir, sun_color)
+
+    let samples: [core.Vec3; 6] = [zenith, toward_sun, near_sun, opp_sun, horiz_sun, horiz_side]
+    for i in 0u64..6u64 {
+        let s = samples[i]
+        assert is_finite_f32(s.x) && is_finite_f32(s.y) && is_finite_f32(s.z)
+        assert s.x > 0.0 && s.y > 0.0 && s.z > 0.0
+    }
+
+    // Brighter toward the sun (both solar disk and forward Mie lobe) than opposite the sun.
+    let luma_toward = 0.2126 * toward_sun.x + 0.7152 * toward_sun.y + 0.0722 * toward_sun.z
+    let luma_near = 0.2126 * near_sun.x + 0.7152 * near_sun.y + 0.0722 * near_sun.z
+    let luma_opp = 0.2126 * opp_sun.x + 0.7152 * opp_sun.y + 0.0722 * opp_sun.z
+    assert luma_toward > luma_near * 2.0
+    assert luma_near > luma_opp * 1.5
+
+    // Zenith must be substantially bluer than both sunlit and side horizons.
+    let zenith_blue_ratio = zenith.z / (zenith.x + zenith.y + zenith.z)
+    let horiz_sun_blue_ratio = horiz_sun.z / (horiz_sun.x + horiz_sun.y + horiz_sun.z)
+    let horiz_side_blue_ratio = horiz_side.z / (horiz_side.x + horiz_side.y + horiz_side.z)
+    assert zenith.z > zenith.x * 2.0
+    assert zenith_blue_ratio > horiz_sun_blue_ratio + 0.12
+    assert zenith_blue_ratio > horiz_side_blue_ratio + 0.10
+
+    // Horizon continuity: rays at y = +1e-4 and y = -1e-4 must meet seamlessly without a pitch seam.
+    let light = PreviewLight {
+        sun_dir: sun_dir,
+        sun_color: sun_color,
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let cam = PreviewCamera { eye: core.vec3(0.0, 4.0, 0.0), target: core.vec3(0.0, 4.0, -10.0), fov_y_rad: 0.78 }
+    let ctx_fog = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.17, 0.25, 0.36),
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: true,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: 0.0, cx: 0.0, cz: 0.0, foot_r: 1.0 }
+    let rd_above = core.vec3_normalize(core.vec3(0.60, 0.0001, -0.68))
+    let rd_below = core.vec3_normalize(core.vec3(0.60, -0.0001, -0.68))
+    let bg_above = preview_eval_background(rd_above, ctx_fog, no_disc)
+    let bg_below = preview_eval_background(rd_below, ctx_fog, no_disc)
+    assert std.f32.abs(bg_above.x - bg_below.x) < 0.02
+    assert std.f32.abs(bg_above.y - bg_below.y) < 0.02
+    assert std.f32.abs(bg_above.z - bg_below.z) < 0.02
+
+    // Physical sky scales smoothly at low sun_luma (no jump from 0 to 18) and fades below horizon.
+    let zero_sun = preview_eval_physical_sky(core.vec3(0.0, 1.0, 0.0), sun_dir, core.vec3_zero())
+    let dim_sun = preview_eval_physical_sky(core.vec3(0.0, 1.0, 0.0), sun_dir, core.vec3(0.002, 0.002, 0.002))
+    assert std.f32.abs(dim_sun.z - zero_sun.z) < 0.05
+    let below_horiz = preview_eval_physical_sky(core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, -0.2, -1.0), sun_color)
+    assert below_horiz.z < zenith.z * 0.25
+
+    // Volumetric fog mode skips [0..PREVIEW_VOL_MAX_DIST_M] analytic fog (no double extinction)
+    // and smoothly attenuates only the far tail beyond PREVIEW_VOL_MAX_DIST_M.
+    let sample_col = core.vec3(0.2, 0.6, 0.15)
+    let near_fogged = preview_apply_atmosphere(sample_col, core.vec3(0.0, 0.0, -1.0), 30.0, ctx_fog)
+    let edge_fogged = preview_apply_atmosphere(sample_col, core.vec3(0.0, 0.0, -1.0), PREVIEW_VOL_MAX_DIST_M, ctx_fog)
+    let far_fogged = preview_apply_atmosphere(sample_col, core.vec3(0.0, 0.0, -1.0), PREVIEW_VOL_MAX_DIST_M + 60.0, ctx_fog)
+    assert near_fogged.x == sample_col.x && near_fogged.y == sample_col.y && near_fogged.z == sample_col.z
+    assert edge_fogged.x == sample_col.x && edge_fogged.y == sample_col.y && edge_fogged.z == sample_col.z
+    assert far_fogged.z > sample_col.z
+}
+
+test "preview_apply_karis_bloom spreads bright HDR highlights softly, rejects NaN, and preserves dark pixels" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let n_pix = w.to_u64() * h.to_u64()
+
+    // Pure black canvas stays strictly black (dark pixels preserved).
+    let black: Vec<f32> = Vec.filled(n_pix * 3u64, 0.0)
+    preview_apply_karis_bloom(w, h, mut black)
+    for i in 0..(n_pix * 3u64) {
+        assert black[i] == 0.0
+    }
+
+    // Bright 4x4 HDR sun highlight in center + corrupted NaN/negative corner pixel.
+    let hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.0)
+    for py in 14u32..18u32 {
+        for px in 14u32..18u32 {
+            let ho = (py.to_u64() * w.to_u64() + px.to_u64()) * 3u64
+            hdr[ho] = 16.0
+            hdr[ho + 1u64] = 11.0
+            hdr[ho + 2u64] = 5.0
+        }
+    }
+    let nan_val = 0.0 / 0.0
+    hdr[0u64] = nan_val
+    hdr[1u64] = -3.5
+    hdr[2u64] = 0.0
+
+    preview_apply_karis_bloom(w, h, mut hdr)
+
+    // Every channel across the entire buffer must be finite and non-negative.
+    for i in 0..(n_pix * 3u64) {
+        assert is_finite_f32(hdr[i])
+        assert hdr[i] >= 0.0
+    }
+
+    // Neighboring pixels around the bright highlight receive warm soft bloom halo.
+    let near_off = (16u64 * w.to_u64() + 19u64) * 3u64
+    let mid_off = (16u64 * w.to_u64() + 22u64) * 3u64
+    let far_off = (1u64 * w.to_u64() + 30u64) * 3u64
+    assert hdr[near_off] > 0.015
+    assert hdr[near_off] > hdr[near_off + 2u64]
+    assert hdr[near_off] > hdr[mid_off]
+    // Far dark corner stays effectively dark.
+    assert hdr[far_off] < 0.002 && hdr[far_off + 1u64] < 0.002 && hdr[far_off + 2u64] < 0.002
+}
+
+test "preview_apply_karis_bloom conserves energy within 1 percent on uniform midtone and bright HDR images" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let n_floats = w.to_u64() * h.to_u64() * 3u64
+
+    let midtone: Vec<f32> = Vec.filled(n_floats, 0.3)
+    preview_apply_karis_bloom(w, h, mut midtone)
+    let mid_sum: f32 = 0.0
+    for i in 0..n_floats {
+        assert is_finite_f32(midtone[i])
+        assert std.f32.abs(midtone[i] - 0.3) <= 0.3 * 0.01
+        mid_sum += midtone[i]
+    }
+    assert std.f32.abs(mid_sum / n_floats.to_f32() - 0.3) <= 0.3 * 0.01
+
+    let bright: Vec<f32> = Vec.filled(n_floats, 5.0)
+    preview_apply_karis_bloom(w, h, mut bright)
+    let bright_sum: f32 = 0.0
+    for i in 0..n_floats {
+        assert is_finite_f32(bright[i])
+        assert std.f32.abs(bright[i] - 5.0) <= 5.0 * 0.01
+        bright_sum += bright[i]
+    }
+    assert std.f32.abs(bright_sum / n_floats.to_f32() - 5.0) <= 5.0 * 0.01
+}
+
+test "preview_eval_forest_bounce_gi and volumetric light shafts respond to shadow occlusion" {
+    let sun_dir = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
+    let light = PreviewLight {
+        sun_dir: sun_dir,
+        sun_color: core.vec3(9.8, 6.6, 3.6),
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let cam = PreviewCamera { eye: core.vec3(0.0, 2.0, 4.0), target: core.vec3(0.0, 2.0, -10.0), fov_y_rad: 0.78 }
+
+    // Build identical shadow-map boxes: one unoccluded, one with an overhead canopy caster
+    // directly blocking the sun beam onto the view ray p(t) = eye + t * ray_dir.
+    let focus = core.Aabb { min: core.vec3(-14.0, -1.0, -30.0), max: core.vec3(14.0, 10.0, 8.0) }
+    let sm_clear = preview_shadow_map_new(focus, sun_dir, 128u32, 1.05)
+    let sm_occ = preview_shadow_map_new(focus, sun_dir, 128u32, 1.05)
+    let occluder = preview_test_ground_plane(8.0, 6.0)
+    let occ_inst = PreviewInstance { mesh_index: 0u32, pos: core.vec3(4.5, 0.0, -16.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }
+    preview_shadow_rasterize_mesh_instance(occluder, occ_inst, mut sm_occ)
+
+    let ctx_clear = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: sm_clear,
+        fog_color: core.vec3(0.17, 0.25, 0.36),
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(2.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: true,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let ctx_occ = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: sm_occ,
+        fog_color: core.vec3(0.17, 0.25, 0.36),
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(2.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: true,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    // Forest bounce GI: downward surface receives warm emerald-ochre ground bounce; deep shadow+AO pocket shifts deeper emerald.
+    let underside = preview_eval_forest_bounce_gi(core.vec3(0.0, -1.0, 0.0), 0.9, 0.2, 0.0, false, ctx_occ)
+    let pocket = preview_eval_forest_bounce_gi(core.vec3(0.0, 1.0, 0.0), 0.35, 0.05, 0.0, false, ctx_occ)
+    let open_top = preview_eval_forest_bounce_gi(core.vec3(0.0, 1.0, 0.0), 0.95, 1.0, 1.0, false, ctx_occ)
+    assert underside.y > underside.z * 1.4
+    assert underside.x > underside.z * 1.2
+    assert open_top.y > pocket.y * 1.4
+    assert pocket.y / std.f32.max(pocket.x, 1.0e-5) > open_top.y / std.f32.max(open_top.x, 1.0e-5)
+
+    // Volumetric raymarch: march the EXACT SAME view ray with and without the overhead shadow caster
+    // blocking the sun beam, asserting strictly lower in-scattered radiance when occluded.
+    let view_ray = core.vec3_normalize(core.vec3(0.0, 0.05, -1.0))
+    let (clear_inscatter, clear_t) = preview_march_volumetric_ray(ctx_clear, 0.0, view_ray, 36.0, 0.5)
+    let (occ_inscatter, occ_t) = preview_march_volumetric_ray(ctx_occ, 0.0, view_ray, 36.0, 0.5)
+    assert is_finite_f32(clear_inscatter.x) && is_finite_f32(occ_inscatter.x)
+    assert clear_t > 0.0 && clear_t < 1.0
+    assert std.f32.abs(clear_t - occ_t) < 1.0e-5
+    assert occ_inscatter.x < clear_inscatter.x * 0.75
+    assert occ_inscatter.y < clear_inscatter.y * 0.80
+
+    // NaN world position must never bypass preview_sample_shadow_point bounds check.
+    let nan_val = 0.0 / 0.0
+    assert preview_sample_shadow_point(ctx_occ.shadow, core.vec3(nan_val, 2.0, -10.0)) == 1.0
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

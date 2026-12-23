@@ -111,6 +111,36 @@ public struct TaaUniforms {
     public uint reset;                   // 172 (4B)
 };
 
+// 384 bytes — Deferred shading, CSM, and atmospheric uniforms
+public struct ShadeUniforms {
+    public column_major float4x4 viewProj;           //   0 (64B)
+    public float4 sunDirAndIntensity;                //  64 (16B)
+    public float4 skyColorAndAmbient;                //  80 (16B)
+    public float4 cameraPosAndTime;                  //  96 (16B) xyz = camera world pos, w = timeSec
+    public float4 windDirAndStrength;                // 112 (16B) xyz = unit horizontal wind dir, w = wind strength 0..1.5
+    public float4 fogColorAndGroundY;                // 128 (16B) rgb = linear fog color, w = ground elevation Y
+    public uint screenWidth;                         // 144 (4B)
+    public uint screenHeight;                        // 148 (4B)
+    public uint debugView;                           // 152 (4B) 0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO
+    public float nearPlane;                          // 156 (4B)
+    public column_major float4x4 lightVP[3];         // 160 (192B) 3 x Reverse-Z ortho cascade view-projection
+    public float4 cascadeSplits;                     // 352 (16B) xyz = 20, 90, 400; w = enableCSM (0 or 1)
+    public float4 cascadeTexelDepthScale;            // 368 (16B) xyz = texelWorld / depthRange; w = shadowMapSize
+};
+
+// 64 bytes — M9 Voxel GI clipmap & Froxel volumetric fog uniforms
+public struct M9Uniforms {
+    public float4 originSize[2]; //   0 (32B) xyz minimum snapped to voxel size, w = voxel metres (0.5m / 2.0m)
+    public float4 fogParams;     //  32 (16B) near, far, density, albedo
+    public uint4 control;        //  48 (16B) x=frame, y=enableGI, z=enableFog, w=reset
+};
+
+// 16 bytes — Bloom pyramid downsample/upsample uniforms
+public struct BloomUniforms {
+    public float2 invSourceSize;  // 0 (8B)
+    public uint2 destinationSize; // 8 (8B)
+};
+
 // 12 bytes
 public struct DispatchIndirectArgs {
     public uint x;
@@ -378,4 +408,114 @@ public uint voxelAttrIndex(VoxelBrickHeader b, uint bit) {
     uint hiBit = bit - 32u;
     uint hiMask = (hiBit == 0u) ? 0u : ((1u << hiBit) - 1u);
     return b.attributeOffset + countbits(b.occupancyLo) + countbits(b.occupancyHi & hiMask);
+}
+
+// Single-scattering physical sky (Rayleigh + Mie + Ozone) + solar disk.
+// Optical depth coefficients:
+//   Rayleigh r = (0.046, 0.108, 0.265)
+//   Mie      b = 0.024 (Henyey-Greenstein g = 0.76)
+//   Ozone    o = (0.003, 0.009, 0.0004)
+//   Air mass m(v) = 1 / sqrt(max(v.y, 0)^2 + 0.0016)
+public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensity) {
+    float rayLenSq = dot(rayDir, rayDir);
+    float3 v = (rayLenSq > 1e-10) ? (rayDir * rsqrt(rayLenSq)) : float3(0.0, 1.0, 0.0);
+    float sunLenSq = dot(sunDir, sunDir);
+    float3 l = (sunLenSq > 1e-10) ? (sunDir * rsqrt(sunLenSq)) : float3(0.0, 1.0, 0.0);
+
+    const float3 r = float3(0.046, 0.108, 0.265);
+    const float b = 0.024;
+    const float3 o = float3(0.003, 0.009, 0.0004);
+    const float g = 0.76;
+    const float g2 = g * g;
+
+    float vy = max(v.y, 0.0);
+    float ly = max(l.y, 0.0);
+    float mV = rsqrt(vy * vy + 0.0016);
+    float mS = rsqrt(ly * ly + 0.0016);
+
+    float3 betaExt = r + float3(b, b, b) + o;
+    float3 tauV = betaExt * mV;
+    float3 tauS = betaExt * mS;
+
+    float3 delta = tauV - tauS;
+    float3 safeDelta = select(abs(delta) < 1e-4, float3(1.0, 1.0, 1.0), delta);
+    float3 intFactor = select(
+        abs(delta) < 1e-4,
+        1.0 - 0.5 * delta,
+        (1.0 - exp(-clamp(delta, -80.0, 80.0))) / safeDelta
+    );
+    float3 scatterPath = mV * exp(-min(tauS, float3(80.0, 80.0, 80.0))) * intFactor;
+
+    float cosTheta = clamp(dot(v, l), -1.0, 1.0);
+    float phaseR = 0.05968310366 * (1.0 + cosTheta * cosTheta); // 3 / (16 * pi)
+    float k = 1.0 + g2 - 2.0 * g * cosTheta;
+    float phaseM = (1.0 - g2) / (12.56637061 * k * sqrt(k));
+
+    float sunVis = smoothstep(-0.12, 0.04, l.y);
+    float sunIrrad = max(sunIntensity, 0.0) * 12.56637061 * sunVis;
+    float3 inscatter = sunIrrad * scatterPath * (r * phaseR + float3(b, b, b) * phaseM);
+
+    float3 tv = exp(-min(tauV, float3(80.0, 80.0, 80.0)));
+    float3 tsHalf = exp(-min(tauS * 0.5, float3(80.0, 80.0, 80.0)));
+    float3 multiScatter = (1.0 - tv) * tsHalf * float3(0.06, 0.09, 0.14) * max(sunIntensity, 0.0) * sunVis;
+
+    float horizonMask = smoothstep(-0.02, 0.02, v.y);
+    float diskMask = smoothstep(0.9994, 0.99985, cosTheta) * horizonMask * sunVis;
+    float3 solarDisk = diskMask * tv * float3(1.0, 0.96, 0.90) * max(sunIntensity, 0.0) * 12.0;
+
+    float3 sky = inscatter + multiScatter + solarDisk;
+    if (v.y < 0.0) {
+        float below = saturate(-v.y * 4.0);
+        sky = lerp(sky, sky * float3(0.45, 0.48, 0.42), below);
+    }
+    return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+// Single-tap 3-cascade Reverse-Z CSM lookup shared by voxel GI injection and froxel volumetrics.
+public float sampleCsmSingleTap(
+    float3 worldPos,
+    float3 geomN,
+    float viewDepth,
+    ShadeUniforms uShade,
+    Texture2DArray<float> gShadowMap,
+    SamplerComparisonState gShadowCmp
+) {
+    if (uShade.cascadeSplits.w < 0.5) {
+        return 1.0;
+    }
+
+    float s0 = uShade.cascadeSplits.x;
+    float s1 = uShade.cascadeSplits.y;
+    float s2 = uShade.cascadeSplits.z;
+    if (viewDepth >= s2) {
+        return 1.0;
+    }
+
+    int c = (viewDepth < s0) ? 0 : ((viewDepth < s1) ? 1 : 2);
+    float4 lc = mul(uShade.lightVP[c], float4(worldPos, 1.0));
+    float3 lndc = lc.xyz / max(abs(lc.w), 1e-6);
+    float2 uv = lndc.xy * float2(0.5, -0.5) + 0.5;
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || lndc.z <= 0.0 || lndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    float texelDepthScale = (c == 0)
+        ? uShade.cascadeTexelDepthScale.x
+        : ((c == 1) ? uShade.cascadeTexelDepthScale.y : uShade.cascadeTexelDepthScale.z);
+
+    float bias = texelDepthScale * 1.5;
+    float nLenSq = dot(geomN, geomN);
+    if (nLenSq > 1e-6) {
+        float3 n = geomN * rsqrt(nLenSq);
+        float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
+        float3 l = (sunLenSq > 1e-10)
+            ? (uShade.sunDirAndIntensity.xyz * rsqrt(sunLenSq))
+            : float3(0.0, 1.0, 0.0);
+        float nL = saturate(dot(n, l));
+        float slopeBias = clamp(sqrt(saturate(1.0 - nL * nL)) / max(nL, 0.15), 0.0, 3.0);
+        bias = texelDepthScale * (1.25 + 1.5 * slopeBias);
+    }
+
+    float zCmp = saturate(lndc.z + bias);
+    return gShadowMap.SampleCmpLevelZero(gShadowCmp, float3(uv, float(c)), zCmp);
 }

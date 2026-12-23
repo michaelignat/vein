@@ -9,6 +9,7 @@ Package {
             "vein_gpu_load_shaders",
             "vein_gpu_upload_scene",
             "vein_gpu_destroy_scene",
+            "vein_gpu_configure_groundcover",
             "vein_gpu_render_headless",
         ]
         macos: Link {

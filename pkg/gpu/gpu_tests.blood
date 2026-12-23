@@ -13,14 +13,53 @@ priv fn sim_cull_zero_alloc(
     sim_cull_clusters(f, cam, lod_scale, instances, clusters, items, mut out)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn compile_graph_zero_alloc(
+    g: RenderGraph,
+    mut states: Vec<ResourceState>,
+    mut out_barriers: Vec<Barrier>,
+) -> bool {
+    render_graph_compile_into(g, mut states, mut out_barriers)
+}
+
+priv fn has_barrier(
+    barriers: [Barrier],
+    pass_index: u32,
+    resource_id: u32,
+    before: ResourceState,
+    after: ResourceState,
+) -> bool {
+    for i in 0..barriers.len() {
+        let b = barriers[i]
+        if b.pass_index == pass_index &&
+            b.resource_id == resource_id &&
+            b.before == before &&
+            b.after == after
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_resource_id(g: RenderGraph, name: str) -> u32 {
+    for i in 0..g.resources.len() {
+        if g.resources[i].name == name {
+            return g.resources[i].id
+        }
+    }
+    0xFFFF_FFFFu32
+}
+
 test "visibility render graph selects mesh shaders on Apple Silicon and fallback on RDNA without mesh" {
     let cfg = graph_config_1440p()
     let g_metal = build_visibility_frame_graph(device_caps_apple_silicon(), cfg)
     let c_metal = render_graph_compile(g_metal)
     assert c_metal.pass_count == 4
     assert c_metal.uses_mesh_shaders
-    // Read-after-read transitions (ComputeRead -> MeshRead) must NOT emit redundant barriers.
-    assert c_metal.barriers.len() == 12
+    // Cross-stage multi-reader RAW barriers emit for both ComputeRead and MeshRead on CopyDst `instances`,
+    // while pure read-after-read transitions on pre-synced `clusters` emit zero barriers.
+    assert c_metal.barriers.len() == 13
 
     let g_fb = build_visibility_frame_graph(device_caps_vulkan_rdna_fallback(), cfg)
     let c_fb = render_graph_compile(g_fb)
@@ -91,4 +130,182 @@ test "sim_cull_clusters enforces frustum, normal cone, two-sided foliage, and CL
     assert count == 2
     assert out[0].cluster_index == 0
     assert out[1].cluster_index == 2
+}
+
+test "m9 photoreal frame graph models all 10 passes with exact dependency barriers and zero hazards" {
+    let cfg = graph_config_1440p()
+    let g = build_m9_photoreal_frame_graph(device_caps_apple_silicon(), cfg)
+    let c = render_graph_compile(g)
+
+    assert c.pass_count == 10u32
+    assert c.uses_mesh_shaders
+    assert c.barriers.len() == 31u64
+
+    // Verify canonical 10-pass ordering.
+    assert g.passes[0].name == "groundcover_scatter"
+    assert g.passes[1].name == "csm_shadow_pass"
+    assert g.passes[2].name == "cull_clusters"
+    assert g.passes[3].name == "vis_meshlet"
+    assert g.passes[4].name == "hiz_reduce"
+    assert g.passes[5].name == "voxel_gi_update"
+    assert g.passes[6].name == "froxel_volumetrics"
+    assert g.passes[7].name == "shade_visibility"
+    assert g.passes[8].name == "bloom_pyramid"
+    assert g.passes[9].name == "taa_agx_resolve"
+
+    // Verify key M9 resource budgets.
+    let instances_id = find_resource_id(g, "instances")
+    let clusters_id = find_resource_id(g, "clusters")
+    let work_items_id = find_resource_id(g, "work_items")
+    let cull_indirect_id = find_resource_id(g, "cull_indirect_args")
+    let csm_id = find_resource_id(g, "csm_shadow_array")
+    let visible_id = find_resource_id(g, "visible_clusters")
+    let mesh_indirect_id = find_resource_id(g, "mesh_indirect_args")
+    let vis_buf_id = find_resource_id(g, "vis_buffer")
+    let depth_id = find_resource_id(g, "depth_rev_z")
+    let prev_depth_id = find_resource_id(g, "prev_depth")
+    let voxel_gi_id = find_resource_id(g, "voxel_gi_clipmap")
+    let froxel_id = find_resource_id(g, "froxel_integrated")
+    let hdr_id = find_resource_id(g, "hdr_color")
+    let motion_id = find_resource_id(g, "motion_vectors")
+    let bloom_id = find_resource_id(g, "bloom_tex")
+    let history_next_id = find_resource_id(g, "history_next")
+    let display_id = find_resource_id(g, "display_rgba8")
+
+    let pixels = cfg.width.to_u64() * cfg.height.to_u64()
+    assert g.resources[csm_id.to_u64()].byte_size == 2048u64 * 2048u64 * 3u64 * 4u64
+    assert g.resources[voxel_gi_id.to_u64()].byte_size == 64u64 * 64u64 * 64u64 * 8u64
+    assert g.resources[froxel_id.to_u64()].byte_size == 160u64 * 90u64 * 64u64 * 8u64
+    assert g.resources[bloom_id.to_u64()].byte_size == 2u64 * pixels
+    assert g.resources[prev_depth_id.to_u64()].byte_size == 4u64 * pixels
+    assert clusters_id != 0xFFFF_FFFFu32
+
+    // Every single pass (0..9) must emit at least one barrier transition.
+    let per_pass_counts: Vec<u32> = Vec.filled(10u64, 0u32)
+    for i in 0..c.barriers.len() {
+        let b = c.barriers[i]
+        let p_i = b.pass_index.to_u64()
+        per_pass_counts[p_i] = per_pass_counts[p_i] + 1u32
+        // Never emit redundant read-after-read barriers.
+        assert b.before == .Undefined ||
+            resource_state_is_write(b.before) ||
+            resource_state_is_write(b.after)
+    }
+    for p in 0..10u64 {
+        assert per_pass_counts[p] > 0u32
+    }
+
+    // Verify exact producer -> consumer dependency barriers across the 10-pass DAG.
+    assert has_barrier(c.barriers, 0u32, instances_id, .CopyDst, .ComputeWrite)
+    assert has_barrier(c.barriers, 0u32, work_items_id, .CopyDst, .ComputeWrite)
+    assert has_barrier(c.barriers, 0u32, cull_indirect_id, .Undefined, .ComputeWrite)
+    assert has_barrier(c.barriers, 1u32, instances_id, .ComputeWrite, .MeshRead)
+    assert has_barrier(c.barriers, 1u32, csm_id, .Undefined, .DepthWrite)
+    assert has_barrier(c.barriers, 2u32, instances_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 2u32, work_items_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 2u32, cull_indirect_id, .ComputeWrite, .IndirectArg)
+    assert has_barrier(c.barriers, 3u32, visible_id, .ComputeWrite, .MeshRead)
+    assert has_barrier(c.barriers, 3u32, mesh_indirect_id, .ComputeWrite, .IndirectArg)
+    assert has_barrier(c.barriers, 4u32, depth_id, .DepthWrite, .DepthRead)
+    assert has_barrier(c.barriers, 5u32, csm_id, .DepthWrite, .DepthRead)
+    assert has_barrier(c.barriers, 6u32, froxel_id, .Undefined, .ComputeWrite)
+    assert has_barrier(c.barriers, 7u32, visible_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 7u32, vis_buf_id, .ColorWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 7u32, voxel_gi_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 7u32, froxel_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 8u32, hdr_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 9u32, motion_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 9u32, bloom_id, .ComputeWrite, .ComputeRead)
+    assert has_barrier(c.barriers, 9u32, history_next_id, .Undefined, .ComputeWrite)
+    assert has_barrier(c.barriers, 9u32, display_id, .Undefined, .ComputeWrite)
+
+    // Replay compiled barriers tracking last_write_state + synced_readers bitmask to prove
+    // zero unbarriered cross-stage RAW, WAR, WAW, or Undefined hazards.
+    let sim_last_write: Vec<ResourceState> = Vec.with_capacity(g.resources.len())
+    let sim_readers: Vec<u32> = Vec.with_capacity(g.resources.len())
+    for r in 0..g.resources.len() {
+        let init = g.resources[r].initial_state
+        sim_last_write.push(init)
+        sim_readers.push(resource_read_stage_bit(init))
+    }
+    let b_cursor = 0u64
+    for p in 0..g.passes.len() {
+        while b_cursor < c.barriers.len() && c.barriers[b_cursor].pass_index == p.to_u32() {
+            let b = c.barriers[b_cursor]
+            let rid = b.resource_id.to_u64()
+            if resource_state_is_write(b.after) {
+                sim_last_write[rid] = b.after
+                sim_readers[rid] = 0u32
+            } else {
+                assert sim_last_write[rid] == b.before
+                if sim_last_write[rid] == .Undefined {
+                    sim_last_write[rid] = b.after
+                }
+                sim_readers[rid] = sim_readers[rid] | resource_read_stage_bit(b.after)
+            }
+            b_cursor = b_cursor + 1u64
+        }
+        for u in 0..g.passes[p].uses.len() {
+            let use_desc = g.passes[p].uses[u]
+            let rid = use_desc.resource_id.to_u64()
+            let cur = sim_last_write[rid]
+            assert cur != .Undefined
+            if resource_state_is_write(use_desc.state) {
+                assert cur == use_desc.state
+                assert sim_readers[rid] == 0u32
+            } else if resource_state_is_write(cur) {
+                assert (sim_readers[rid] & resource_read_stage_bit(use_desc.state)) != 0u32
+            }
+        }
+    }
+    assert b_cursor == c.barriers.len()
+
+    // Fallback device selects indexed path with identical 10 passes & 31 barriers.
+    let g_fb = build_m9_photoreal_frame_graph(device_caps_vulkan_rdna_fallback(), cfg)
+    let c_fb = render_graph_compile(g_fb)
+    assert c_fb.pass_count == 10u32
+    assert !c_fb.uses_mesh_shaders
+    assert c_fb.barriers.len() == 31u64
+    assert g_fb.passes[3].name == "vis_indexed_fallback"
+}
+
+test "render_graph_compile emits cross-stage multi-reader RAW barriers without redundant RAR barriers" {
+    let g = render_graph_new()
+    let buf = render_graph_add_resource(mut g, "shared_buf", 4096u64, .Undefined)
+
+    let _ = render_graph_add_pass(mut g, "produce", .ComputeCull, [
+        ResourceUse { resource_id: buf, state: .ComputeWrite },
+    ])
+    let _ = render_graph_add_pass(mut g, "mesh_consume_1", .MeshVisibility, [
+        ResourceUse { resource_id: buf, state: .MeshRead },
+    ])
+    let _ = render_graph_add_pass(mut g, "compute_consume_1", .ComputeCull, [
+        ResourceUse { resource_id: buf, state: .ComputeRead },
+    ])
+    let _ = render_graph_add_pass(mut g, "compute_consume_2", .ShadeVisibility, [
+        ResourceUse { resource_id: buf, state: .ComputeRead },
+    ])
+    let _ = render_graph_add_pass(mut g, "mesh_consume_2", .MeshVisibility, [
+        ResourceUse { resource_id: buf, state: .MeshRead },
+    ])
+
+    let c = render_graph_compile(g)
+    // Pass 0: Undefined -> ComputeWrite
+    // Pass 1: ComputeWrite -> MeshRead
+    // Pass 2: ComputeWrite -> ComputeRead (distinct reader stage after single write!)
+    // Pass 3 & 4: repeated ComputeRead / MeshRead -> zero redundant RAR barriers.
+    assert c.barriers.len() == 3u64
+    assert has_barrier(c.barriers, 0u32, buf, .Undefined, .ComputeWrite)
+    assert has_barrier(c.barriers, 1u32, buf, .ComputeWrite, .MeshRead)
+    assert has_barrier(c.barriers, 2u32, buf, .ComputeWrite, .ComputeRead)
+}
+
+test "m9 photoreal render graph compiles with zero heap allocations" {
+    let g = build_m9_photoreal_frame_graph(device_caps_apple_silicon(), graph_config_1440p())
+    let states: Vec<ResourceState> = Vec.with_capacity(g.resources.len())
+    let out_barriers: Vec<Barrier> = Vec.with_capacity(64u64)
+
+    let uses_mesh = compile_graph_zero_alloc(g, mut states, mut out_barriers)
+    assert uses_mesh
+    assert out_barriers.len() == 31u64
 }

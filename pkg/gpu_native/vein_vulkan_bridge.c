@@ -30,6 +30,7 @@
     X(vkCmdDispatch) \
     X(vkCmdDispatchIndirect) \
     X(vkCmdEndRendering) \
+    X(vkCmdFillBuffer) \
     X(vkCmdPipelineBarrier2) \
     X(vkCmdResetQueryPool) \
     X(vkCmdSetScissor) \
@@ -159,6 +160,7 @@ static VkResult vein_vk_create_instance(
 #define vkCmdDispatch (*vein_pfn_vkCmdDispatch)
 #define vkCmdDispatchIndirect (*vein_pfn_vkCmdDispatchIndirect)
 #define vkCmdEndRendering (*vein_pfn_vkCmdEndRendering)
+#define vkCmdFillBuffer (*vein_pfn_vkCmdFillBuffer)
 #define vkCmdPipelineBarrier2 (*vein_pfn_vkCmdPipelineBarrier2)
 #define vkCmdResetQueryPool (*vein_pfn_vkCmdResetQueryPool)
 #define vkCmdSetScissor (*vein_pfn_vkCmdSetScissor)

@@ -26,7 +26,7 @@ compile_pair() {
     -o "$OUT/${tag}.metal"
 }
 
-echo "Compiling all 10 Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
+echo "Compiling all 16 Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
 compile_pair "hiz_reduce.slang" "hizReduceMinMain" "compute" "hiz"
 compile_pair "cull_clusters.slang" "cullClustersMain" "compute" "cull"
 compile_pair "vis_meshlet.slang" "visMeshletMain" "mesh" "vis_mesh"
@@ -37,6 +37,12 @@ compile_pair "vox_raymarch.slang" "voxRaymarchMain" "compute" "vox"
 compile_pair "shade_visibility.slang" "shadeVisibilityMain" "compute" "shade"
 compile_pair "scatter_groundcover.slang" "scatterGroundcoverMain" "compute" "scatter"
 compile_pair "taa_resolve.slang" "taaResolveMain" "compute" "taa"
+compile_pair "voxel_gi.slang" "voxelGiInjectMain" "compute" "voxel_gi_inject"
+compile_pair "voxel_gi.slang" "voxelGiSmoothMain" "compute" "voxel_gi_smooth"
+compile_pair "volumetric_fog.slang" "froxelScatterMain" "compute" "froxel_scatter"
+compile_pair "volumetric_fog.slang" "froxelAccumulateMain" "compute" "froxel_accumulate"
+compile_pair "post_bloom.slang" "bloomDownsampleMain" "compute" "bloom_downsample"
+compile_pair "post_bloom.slang" "bloomUpsampleMain" "compute" "bloom_upsample"
 
 # Verify reflection strides, uniform layouts, matrix layout, SPIR-V capabilities, and exact SPIR-V + Metal 3 binding slots.
 python3 - "$OUT" <<'PY'
@@ -86,6 +92,10 @@ expected_scatter = {
     "gCullDispatchArgs": (12, {"x": 0, "y": 4, "z": 8}),
 }
 
+expected_voxel_gi = {
+    "gBricks": expected_vox["gBricks"],
+}
+
 expected_uniforms = [
     ("hiz", "uHiZ", 16, {
         "srcWidth": 0, "srcHeight": 4, "dstWidth": 8, "dstHeight": 12,
@@ -116,6 +126,9 @@ expected_uniforms = [
         "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
         "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
     }),
+    ("shade", "uM9", 64, {
+        "originSize": 0, "fogParams": 32, "control": 48,
+    }),
     ("vox", "uVox", 112, {
         "invViewProj": 0, "cameraPos": 64, "sunDir": 80,
         "screenWidth": 96, "screenHeight": 100, "brickCount": 104, "pad0": 108,
@@ -130,6 +143,41 @@ expected_uniforms = [
     ("taa", "uTaa", 176, {
         "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
         "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
+    }),
+    ("voxel_gi_inject", "uShade", 384, {
+        "viewProj": 0, "sunDirAndIntensity": 64, "skyColorAndAmbient": 80,
+        "cameraPosAndTime": 96, "windDirAndStrength": 112, "fogColorAndGroundY": 128,
+        "screenWidth": 144, "screenHeight": 148, "debugView": 152, "nearPlane": 156,
+        "lightVP": 160, "cascadeSplits": 352, "cascadeTexelDepthScale": 368,
+    }),
+    ("voxel_gi_inject", "uM9", 64, {
+        "originSize": 0, "fogParams": 32, "control": 48,
+    }),
+    ("froxel_scatter", "uShade", 384, {
+        "viewProj": 0, "sunDirAndIntensity": 64, "skyColorAndAmbient": 80,
+        "cameraPosAndTime": 96, "windDirAndStrength": 112, "fogColorAndGroundY": 128,
+        "screenWidth": 144, "screenHeight": 148, "debugView": 152, "nearPlane": 156,
+        "lightVP": 160, "cascadeSplits": 352, "cascadeTexelDepthScale": 368,
+    }),
+    ("froxel_scatter", "uM9", 64, {
+        "originSize": 0, "fogParams": 32, "control": 48,
+    }),
+    ("froxel_scatter", "uTaa", 176, {
+        "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
+        "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
+    }),
+    ("froxel_accumulate", "uM9", 64, {
+        "originSize": 0, "fogParams": 32, "control": 48,
+    }),
+    ("froxel_accumulate", "uTaa", 176, {
+        "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
+        "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
+    }),
+    ("bloom_downsample", "uBloom", 16, {
+        "invSourceSize": 0, "destinationSize": 8,
+    }),
+    ("bloom_upsample", "uBloom", 16, {
+        "invSourceSize": 0, "destinationSize": 8,
     }),
 ]
 
@@ -190,6 +238,10 @@ expected_spv_bindings = {
         "gMaterialSampler": ("descriptorTableSlot", 13),
         "gMotion": ("descriptorTableSlot", 14),
         "uTaa": ("descriptorTableSlot", 15),
+        "gVoxelGiClipmap": ("descriptorTableSlot", 16),
+        "gVolumetricFog": ("descriptorTableSlot", 17),
+        "gLinearClamp": ("descriptorTableSlot", 18),
+        "uM9": ("descriptorTableSlot", 19),
     },
     "vox": {
         "uVox": ("descriptorTableSlot", 0),
@@ -218,6 +270,67 @@ expected_spv_bindings = {
         "gNextHistoryHdr": ("descriptorTableSlot", 6),
         "gOutDisplay": ("descriptorTableSlot", 7),
         "gPrevDepth": ("descriptorTableSlot", 8),
+        "gBloomTex": ("descriptorTableSlot", 9),
+    },
+    "voxel_gi_inject": {
+        "uShade": ("descriptorTableSlot", 0),
+        "uM9": ("descriptorTableSlot", 1),
+        "gBricks": ("descriptorTableSlot", 2),
+        "gVoxelAttrs": ("descriptorTableSlot", 3),
+        "gCellBrickLookup": ("descriptorTableSlot", 4),
+        "gClipmapOut": ("descriptorTableSlot", 5),
+        "gClipmapSrc": ("descriptorTableSlot", 6),
+        "gShadowMap": ("descriptorTableSlot", 9),
+        "gShadowCmp": ("descriptorTableSlot", 10),
+    },
+    "voxel_gi_smooth": {
+        "uShade": ("descriptorTableSlot", 0),
+        "uM9": ("descriptorTableSlot", 1),
+        "gBricks": ("descriptorTableSlot", 2),
+        "gVoxelAttrs": ("descriptorTableSlot", 3),
+        "gCellBrickLookup": ("descriptorTableSlot", 4),
+        "gClipmapOut": ("descriptorTableSlot", 5),
+        "gClipmapSrc": ("descriptorTableSlot", 6),
+        "gShadowMap": ("descriptorTableSlot", 9),
+        "gShadowCmp": ("descriptorTableSlot", 10),
+    },
+    "froxel_scatter": {
+        "uShade": ("descriptorTableSlot", 0),
+        "uM9": ("descriptorTableSlot", 1),
+        "uTaa": ("descriptorTableSlot", 2),
+        "gPrevScatter": ("descriptorTableSlot", 3),
+        "gScatterOut": ("descriptorTableSlot", 4),
+        "gScatterSrc": ("descriptorTableSlot", 5),
+        "gIntegratedOut": ("descriptorTableSlot", 6),
+        "gLinearClamp": ("descriptorTableSlot", 7),
+        "gShadowMap": ("descriptorTableSlot", 9),
+        "gShadowCmp": ("descriptorTableSlot", 10),
+    },
+    "froxel_accumulate": {
+        "uShade": ("descriptorTableSlot", 0),
+        "uM9": ("descriptorTableSlot", 1),
+        "uTaa": ("descriptorTableSlot", 2),
+        "gPrevScatter": ("descriptorTableSlot", 3),
+        "gScatterOut": ("descriptorTableSlot", 4),
+        "gScatterSrc": ("descriptorTableSlot", 5),
+        "gIntegratedOut": ("descriptorTableSlot", 6),
+        "gLinearClamp": ("descriptorTableSlot", 7),
+        "gShadowMap": ("descriptorTableSlot", 9),
+        "gShadowCmp": ("descriptorTableSlot", 10),
+    },
+    "bloom_downsample": {
+        "uBloom": ("descriptorTableSlot", 0),
+        "gSrcTex": ("descriptorTableSlot", 1),
+        "gFinerTex": ("descriptorTableSlot", 2),
+        "gLinearClamp": ("descriptorTableSlot", 3),
+        "gDstTex": ("descriptorTableSlot", 4),
+    },
+    "bloom_upsample": {
+        "uBloom": ("descriptorTableSlot", 0),
+        "gSrcTex": ("descriptorTableSlot", 1),
+        "gFinerTex": ("descriptorTableSlot", 2),
+        "gLinearClamp": ("descriptorTableSlot", 3),
+        "gDstTex": ("descriptorTableSlot", 4),
     },
 }
 
@@ -280,6 +393,10 @@ expected_metal_bindings = {
         "gMaterialSampler": ("samplerState", 1),
         "gMotion": ("shaderResource", 6),
         "uTaa": ("constantBuffer", 6),
+        "gVoxelGiClipmap": ("shaderResource", 7),
+        "gVolumetricFog": ("shaderResource", 8),
+        "gLinearClamp": ("samplerState", 2),
+        "uM9": ("constantBuffer", 7),
     },
     "vox": {
         "uVox": ("constantBuffer", 0),
@@ -308,6 +425,67 @@ expected_metal_bindings = {
         "gNextHistoryHdr": ("shaderResource", 4),
         "gOutDisplay": ("shaderResource", 5),
         "gPrevDepth": ("shaderResource", 6),
+        "gBloomTex": ("shaderResource", 7),
+    },
+    "voxel_gi_inject": {
+        "uShade": ("constantBuffer", 0),
+        "uM9": ("constantBuffer", 1),
+        "gBricks": ("constantBuffer", 2),
+        "gVoxelAttrs": ("constantBuffer", 3),
+        "gCellBrickLookup": ("constantBuffer", 4),
+        "gClipmapOut": ("shaderResource", 0),
+        "gClipmapSrc": ("shaderResource", 1),
+        "gShadowMap": ("shaderResource", 2),
+        "gShadowCmp": ("samplerState", 0),
+    },
+    "voxel_gi_smooth": {
+        "uShade": ("constantBuffer", 0),
+        "uM9": ("constantBuffer", 1),
+        "gBricks": ("constantBuffer", 2),
+        "gVoxelAttrs": ("constantBuffer", 3),
+        "gCellBrickLookup": ("constantBuffer", 4),
+        "gClipmapOut": ("shaderResource", 0),
+        "gClipmapSrc": ("shaderResource", 1),
+        "gShadowMap": ("shaderResource", 2),
+        "gShadowCmp": ("samplerState", 0),
+    },
+    "froxel_scatter": {
+        "uShade": ("constantBuffer", 0),
+        "uM9": ("constantBuffer", 1),
+        "uTaa": ("constantBuffer", 2),
+        "gPrevScatter": ("shaderResource", 0),
+        "gScatterOut": ("shaderResource", 1),
+        "gScatterSrc": ("shaderResource", 2),
+        "gIntegratedOut": ("shaderResource", 3),
+        "gLinearClamp": ("samplerState", 0),
+        "gShadowMap": ("shaderResource", 4),
+        "gShadowCmp": ("samplerState", 1),
+    },
+    "froxel_accumulate": {
+        "uShade": ("constantBuffer", 0),
+        "uM9": ("constantBuffer", 1),
+        "uTaa": ("constantBuffer", 2),
+        "gPrevScatter": ("shaderResource", 0),
+        "gScatterOut": ("shaderResource", 1),
+        "gScatterSrc": ("shaderResource", 2),
+        "gIntegratedOut": ("shaderResource", 3),
+        "gLinearClamp": ("samplerState", 0),
+        "gShadowMap": ("shaderResource", 4),
+        "gShadowCmp": ("samplerState", 1),
+    },
+    "bloom_downsample": {
+        "uBloom": ("constantBuffer", 0),
+        "gSrcTex": ("shaderResource", 0),
+        "gFinerTex": ("shaderResource", 1),
+        "gLinearClamp": ("samplerState", 0),
+        "gDstTex": ("shaderResource", 2),
+    },
+    "bloom_upsample": {
+        "uBloom": ("constantBuffer", 0),
+        "gSrcTex": ("shaderResource", 0),
+        "gFinerTex": ("shaderResource", 1),
+        "gLinearClamp": ("samplerState", 0),
+        "gDstTex": ("shaderResource", 2),
     },
 }
 
@@ -360,12 +538,18 @@ verify_struct_buffers(os.path.join(out, "vox.spv.reflect.json"), expected_vox)
 verify_struct_buffers(os.path.join(out, "vox.metal.reflect.json"), expected_vox)
 verify_struct_buffers(os.path.join(out, "scatter.spv.reflect.json"), expected_scatter)
 verify_struct_buffers(os.path.join(out, "scatter.metal.reflect.json"), expected_scatter)
+verify_struct_buffers(os.path.join(out, "voxel_gi_inject.spv.reflect.json"), expected_voxel_gi)
+verify_struct_buffers(os.path.join(out, "voxel_gi_inject.metal.reflect.json"), expected_voxel_gi)
 
 for tag, uname, sz, fields in expected_uniforms:
     verify_uniform(os.path.join(out, f"{tag}.spv.reflect.json"), uname, sz, fields)
     verify_uniform(os.path.join(out, f"{tag}.metal.reflect.json"), uname, sz, fields)
 
-for tag in ("hiz", "cull", "vis_mesh", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa"):
+for tag in (
+    "hiz", "cull", "vis_mesh", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa",
+    "voxel_gi_inject", "voxel_gi_smooth", "froxel_scatter", "froxel_accumulate",
+    "bloom_downsample", "bloom_upsample",
+):
     verify_bindings(os.path.join(out, f"{tag}.spv.reflect.json"), expected_spv_bindings[tag])
     verify_bindings(os.path.join(out, f"{tag}.metal.reflect.json"), expected_metal_bindings[tag])
 
@@ -385,16 +569,20 @@ def verify_no_formatless_storage_image(spv_path):
             assert cap not in (55, 56), f"{spv_path}: forbidden StorageImage*WithoutFormat capability ({cap})"
         i += wc
 
-for tag in ("hiz", "cull", "vis_mesh", "vis_frag", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa"):
+for tag in (
+    "hiz", "cull", "vis_mesh", "vis_frag", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa",
+    "voxel_gi_inject", "voxel_gi_smooth", "froxel_scatter", "froxel_accumulate",
+    "bloom_downsample", "bloom_upsample",
+):
     verify_no_formatless_storage_image(os.path.join(out, f"{tag}.spv"))
-print("Verified ZERO StorageImage*WithoutFormat capabilities across all 10 SPIR-V shaders.")
+print("Verified ZERO StorageImage*WithoutFormat capabilities across all 16 SPIR-V shaders.")
 
 # Assert explicit column-major matrix storage in Metal 3 output (never row-major default).
-for tag in ("cull", "vis_mesh", "shadow_mesh", "shade", "vox", "taa"):
+for tag in ("cull", "vis_mesh", "shadow_mesh", "shade", "vox", "taa", "voxel_gi_inject", "froxel_scatter", "froxel_accumulate"):
     msl = open(os.path.join(out, f"{tag}.metal")).read()
     assert "_MatrixStorage_float4x4_ColMajor" in msl, f"{tag}.metal: expected column_major float4x4 storage"
     assert "_MatrixStorage_float4x4_RowMajor" not in msl, f"{tag}.metal: unexpected row_major float4x4 storage"
-print("Column-major matrix layout verified for cull.metal, vis_mesh.metal, shadow_mesh.metal, shade.metal, vox.metal, and taa.metal.")
+print("Column-major matrix layout verified for cull, vis_mesh, shadow_mesh, shade, vox, taa, voxel_gi_inject, froxel_scatter, and froxel_accumulate Metal outputs.")
 PY
 
-echo "All 10 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."
+echo "All 16 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."

@@ -4,26 +4,10 @@ import abi;
 // GPU wind sync, 2-fetch dominant-axis GPU-synthesized PBR texture arrays (layers 0..5),
 // energy-conserving GGX BRDF, 3-cascade Reverse-Z CSM with 8-tap rotated Poisson PCF,
 // 6-step Reverse-Z screen-space contact shadows, backlit foliage SSS,
-// Reverse-Z SSAO x baked vertex AO x micro-AO, hemispherical sky + forest bounce,
-// seamless Henyey-Greenstein Mie scattering + analytic height-fog integral,
+// Reverse-Z SSAO x baked vertex AO x micro-AO, 5-cone diffuse Voxel GI clipmap,
+// Rayleigh+Mie+Ozone physical sky, 160x90x64 froxel volumetrics / analytic height fog,
 // linear RGBA16F HDR output + analytical wind-aware RG16F motion vectors (for TAA + AgX),
 // and 6 agent diagnostic views (0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO).
-
-struct ShadeUniforms {
-    column_major float4x4 viewProj;           //   0 (64B)
-    float4 sunDirAndIntensity;                //  64 (16B)
-    float4 skyColorAndAmbient;                //  80 (16B)
-    float4 cameraPosAndTime;                  //  96 (16B) xyz = camera world pos, w = timeSec
-    float4 windDirAndStrength;                // 112 (16B) xyz = unit horizontal wind dir, w = wind strength 0..1.5
-    float4 fogColorAndGroundY;                // 128 (16B) rgb = linear fog color, w = ground elevation Y
-    uint screenWidth;                         // 144 (4B)
-    uint screenHeight;                        // 148 (4B)
-    uint debugView;                           // 152 (4B) 0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO
-    float nearPlane;                          // 156 (4B)
-    column_major float4x4 lightVP[3];         // 160 (192B) 3 x Reverse-Z ortho cascade view-projection
-    float4 cascadeSplits;                     // 352 (16B) xyz = 20, 90, 400; w = enableCSM (0 or 1)
-    float4 cascadeTexelDepthScale;            // 368 (16B) xyz = texelWorld / depthRange; w = shadowMapSize
-};
 
 [[vk::binding(0, 0)]] ConstantBuffer<ShadeUniforms> uShade;
 [[vk::binding(1, 0)]] Texture2D<uint> gVisBuffer;
@@ -41,6 +25,10 @@ struct ShadeUniforms {
 [[vk::binding(13, 0)]] SamplerState gMaterialSampler;
 [[vk::binding(14, 0)]] [format("rg16f")] RWTexture2D<float2> gMotion;
 [[vk::binding(15, 0)]] ConstantBuffer<TaaUniforms> uTaa;
+[[vk::binding(16, 0)]] Texture3D<float4> gVoxelGiClipmap;
+[[vk::binding(17, 0)]] Texture3D<float4> gVolumetricFog;
+[[vk::binding(18, 0)]] SamplerState gLinearClamp;
+[[vk::binding(19, 0)]] ConstantBuffer<M9Uniforms> uM9;
 
 float3 hashColor(uint id) {
     uint h = id * 0x27D4EB2Du;
@@ -265,6 +253,117 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
     return baseColor * T + S * (1.0 - T);
 }
 
+// Sample a single cascade of the stacked 2-cascade 64x64x64 voxel GI clipmap clamped strictly
+// within its half-texel Z bounds (0.5..31.5 / 64 for cascade 0, 32.5..63.5 / 64 for cascade 1),
+// returning normalized edge distance in [0, 1+] for smooth cross-cascade blending.
+float4 sampleVoxelGiLevel(
+    float3 worldPos,
+    uint cascade,
+    M9Uniforms m9,
+    Texture3D<float4> clipmap,
+    SamplerState linearClamp,
+    out float maxEdge
+) {
+    float4 os = m9.originSize[cascade];
+    float vs = max(os.w, 1e-4);
+    float3 g = (worldPos - os.xyz) / vs;
+    float3 normDist = abs(g / float3(64.0, 32.0, 64.0) - 0.5) * 2.0;
+    maxEdge = max(normDist.x, max(normDist.y, normDist.z));
+    if (g.x < 0.5 || g.x > 63.5 || g.y < 0.5 || g.y > 31.5 || g.z < 0.5 || g.z > 63.5) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float zBase = float(cascade) * 32.0;
+    float3 uvw = float3(
+        clamp(g.x / 64.0, 0.5 / 64.0, 63.5 / 64.0),
+        clamp(g.z / 64.0, 0.5 / 64.0, 63.5 / 64.0),
+        clamp((zBase + g.y) / 64.0, (zBase + 0.5) / 64.0, (zBase + 31.5) / 64.0)
+    );
+    return clipmap.SampleLevel(linearClamp, uvw, 0.0);
+}
+
+float4 sampleVoxelGiBlended(
+    float3 worldPos,
+    M9Uniforms m9,
+    Texture3D<float4> clipmap,
+    SamplerState linearClamp
+) {
+    float maxEdge0;
+    float4 s0 = sampleVoxelGiLevel(worldPos, 0u, m9, clipmap, linearClamp, maxEdge0);
+    float blend = smoothstep(0.75, 0.98, maxEdge0);
+    if (blend <= 0.0) {
+        return s0;
+    }
+    float maxEdge1;
+    float4 s1 = sampleVoxelGiLevel(worldPos, 1u, m9, clipmap, linearClamp, maxEdge1);
+    s1 *= (1.0 - smoothstep(0.85, 1.0, maxEdge1));
+    return lerp(s0, s1, blend);
+}
+
+float4 sampleVoxelGiCoarse(
+    float3 worldPos,
+    M9Uniforms m9,
+    Texture3D<float4> clipmap,
+    SamplerState linearClamp
+) {
+    float maxEdge1;
+    float4 s1 = sampleVoxelGiLevel(worldPos, 1u, m9, clipmap, linearClamp, maxEdge1);
+    return s1 * (1.0 - smoothstep(0.85, 1.0, maxEdge1));
+}
+
+// 5-cone diffuse Voxel Cone Tracing: returns (indirectBounce.rgb, skyTransmittance).
+// Fine steps (0.5..2.75m) sample cascade 0 with smooth cross-cascade blend into cascade 1;
+// coarse steps (3.5..9.0m) sample cascade 1 to match wider cone footprints without popping.
+float4 evaluateVoxelGI(
+    float3 worldPos,
+    float3 geomN,
+    M9Uniforms m9,
+    Texture3D<float4> clipmap,
+    SamplerState linearClamp
+) {
+    float3 up = (abs(geomN.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 T = normalize(cross(up, geomN));
+    float3 B = cross(geomN, T);
+
+    float3 dirs[5] = {
+        geomN,
+        normalize(geomN + T),
+        normalize(geomN - T),
+        normalize(geomN + B),
+        normalize(geomN - B),
+    };
+    static const float WEIGHTS[5] = { 1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0 };
+    static const float FINE_DISTS[4] = { 0.5, 1.0, 1.75, 2.75 };
+    static const float COARSE_DISTS[3] = { 3.5, 6.0, 9.0 };
+
+    float3 startPos = worldPos + geomN * (max(m9.originSize[0].w, 0.25) * 0.5);
+    float3 giC = float3(0.0, 0.0, 0.0);
+    float giT = 0.0;
+
+    [unroll]
+    for (int c = 0; c < 5; ++c) {
+        float3 coneColor = float3(0.0, 0.0, 0.0);
+        float coneAlpha = 0.0;
+        [unroll]
+        for (int s = 0; s < 4; ++s) {
+            float4 samp = sampleVoxelGiBlended(startPos + dirs[c] * FINE_DISTS[s], m9, clipmap, linearClamp);
+            float a = saturate(samp.a);
+            coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
+            coneAlpha += (1.0 - coneAlpha) * a;
+        }
+        [unroll]
+        for (int s = 0; s < 3; ++s) {
+            float4 samp = sampleVoxelGiCoarse(startPos + dirs[c] * COARSE_DISTS[s], m9, clipmap, linearClamp);
+            float a = saturate(samp.a);
+            coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
+            coneAlpha += (1.0 - coneAlpha) * a;
+        }
+        giC += coneColor * WEIGHTS[c];
+        giT += (1.0 - coneAlpha) * WEIGHTS[c];
+    }
+
+    return float4(giC, saturate(giT));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
@@ -286,10 +385,16 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             gMotion[tid.xy] = float2(0.0, 0.0);
             return;
         }
-        // Sky background (Reverse-Z clear value is 0.0) sharing the exact atmospheric integral.
+        // Sky background (Reverse-Z clear value is 0.0) using Rayleigh+Mie+Ozone physical sky.
         float3 R = computeSkyRay(tid.xy);
-        float3 zenithSky = uShade.skyColorAndAmbient.rgb * 0.9;
-        float3 skyHdr = applyAtmosphere(zenithSky, R, -1.0, L, sunLight);
+        float3 physSky = evaluatePhysicalSky(R, L, uShade.sunDirAndIntensity.w);
+        float3 skyHdr;
+        if (uM9.control.z != 0u) {
+            float4 skyFog = gVolumetricFog.SampleLevel(gLinearClamp, float3(pixelUv, 63.5 / 64.0), 0.0);
+            skyHdr = physSky * skyFog.a + skyFog.rgb;
+        } else {
+            skyHdr = applyAtmosphere(physSky, R, -1.0, L, sunLight);
+        }
         gOutHdr[tid.xy] = float4(skyHdr, 1.0);
 
         // Reconstruct far world ray via uTaa.invVP and project with uTaa.prevVP for sky velocity.
@@ -592,17 +697,35 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         sss = leafTint * sunLight * sssTerm * lerp(0.45, 1.0, vertexAO);
     }
 
-    // Hemispherical sky + forest-green ground bounce modulated by SSAO x baked vertex AO x micro-AO.
+    // Indirect ambient: 5-cone Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
     float skyFactor = saturate(worldN.y * 0.5 + 0.5);
     float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
     float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
-    float3 ambient = albedo * (skyBounce + groundBounce) * ao;
+    float3 ambient;
+    if (uM9.control.y != 0u) {
+        float4 gi = evaluateVoxelGI(worldPos, geomN, uM9, gVoxelGiClipmap, gLinearClamp);
+        ambient = albedo * ao * (gi.rgb + gi.a * skyBounce);
+    } else {
+        ambient = albedo * (skyBounce + groundBounce) * ao;
+    }
     float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * shadow)) * ao;
 
     float3 litColor = (direct + sss) * shadow + ambient + sheen;
 
-    // Seamless Henyey-Greenstein Mie scattering + analytic height-fog integral.
-    float3 hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
+    // Volumetric froxel god-rays & fog when enabled, otherwise analytic Mie height fog.
+    float3 hdrColor;
+    if (uM9.control.z != 0u) {
+        float fogNear = max(uM9.fogParams.x, 1e-3);
+        float fogFar = max(uM9.fogParams.y, fogNear + 1.0);
+        float viewZ = max(uShade.nearPlane, 1e-4) / max(depth, 1e-8);
+        float fogW = clamp(log(max(viewZ, fogNear) / fogNear) / log(fogFar / fogNear) - 0.5 / 64.0, 0.0, 63.5 / 64.0);
+        float4 fog = gVolumetricFog.SampleLevel(gLinearClamp, float3(pixelUv, fogW), 0.0);
+        float nearFade = saturate(viewZ / fogNear);
+        fog = lerp(float4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
+        hdrColor = litColor * fog.a + fog.rgb;
+    } else {
+        hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
+    }
 
     // Analytical wind-aware motion vector: replay previous-frame wind only for animated vertices.
     float3 prevWorldPos = worldPos;

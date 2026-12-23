@@ -82,7 +82,7 @@ pub struct NativeShaderBlob {
     pub size: std.ffi.CSize
 }
 
-/// Matches `VeinShaderBundleDesc` in `native/gpu/vein_gpu_abi.h` (144 bytes).
+/// Matches `VeinShaderBundleDesc` in `native/gpu/vein_gpu_abi.h` (240 bytes).
 @repr(C)
 pub struct NativeShaderBundleDesc {
     pub cull_clusters: NativeShaderBlob
@@ -94,6 +94,41 @@ pub struct NativeShaderBundleDesc {
     pub shadow_mesh: NativeShaderBlob
     pub scatter_groundcover: NativeShaderBlob
     pub taa_resolve: NativeShaderBlob
+    pub voxel_gi_inject: NativeShaderBlob
+    pub voxel_gi_smooth: NativeShaderBlob
+    pub froxel_scatter: NativeShaderBlob
+    pub froxel_accumulate: NativeShaderBlob
+    pub bloom_downsample: NativeShaderBlob
+    pub bloom_upsample: NativeShaderBlob
+}
+
+/// Matches `VeinGroundcoverSpecies` in `native/gpu/vein_gpu_abi.h` (16 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct NativeGroundcoverSpecies {
+    pub asset_id: u32
+    pub first_cluster: u32
+    pub cluster_count: u32
+    pub material_id: u32
+}
+
+/// Matches `VeinGroundcoverDesc` in `native/gpu/vein_gpu_abi.h` (56 bytes).
+// Blood lowers all `@repr(C)` `extern service` read params as `const T *` (`ptr readonly`);
+// keep `@derive(Copy)` so `blood lint` (`unmarked_copy`, <= 64B threshold) stays clean.
+@repr(C)
+@derive(Copy)
+pub struct NativeGroundcoverDesc {
+    pub terrain_height_normals_rgba32f: std.ffi.Ptr<f32>
+    pub terrain_res: u32
+    pub origin_x: f32
+    pub origin_z: f32
+    pub inv_step: f32
+    pub species: std.ffi.Ptr<NativeGroundcoverSpecies>
+    pub species_count: u32
+    pub instance_base: u32
+    pub work_base: u32
+    pub capacity: u32
+    pub seed: u32
 }
 
 /// Matches `VeinSceneUploadDesc` in `native/gpu/vein_gpu_abi.h` (80 bytes).
@@ -119,6 +154,11 @@ pub extern service VeinGpuFfi {
     fn load_shaders(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, bundle: NativeShaderBundleDesc) -> i32 = "vein_gpu_load_shaders";
     fn upload_scene(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, desc: NativeSceneUploadDesc) -> Option<std.ffi.MutPtr<NativeGpuScene>> = "vein_gpu_upload_scene";
     fn destroy_scene(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, scene: Option<std.ffi.MutPtr<NativeGpuScene>>) = "vein_gpu_destroy_scene";
+    fn configure_groundcover(
+        dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+        scene: Option<std.ffi.MutPtr<NativeGpuScene>>,
+        desc: NativeGroundcoverDesc,
+    ) -> i32 = "vein_gpu_configure_groundcover";
     fn render_headless(
         dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
         scene: Option<std.ffi.Ptr<NativeGpuScene>>,
@@ -193,6 +233,28 @@ pub fn native_shader_bundle_empty() -> NativeShaderBundleDesc {
         shadow_mesh: empty,
         scatter_groundcover: empty,
         taa_resolve: empty,
+        voxel_gi_inject: empty,
+        voxel_gi_smooth: empty,
+        froxel_scatter: empty,
+        froxel_accumulate: empty,
+        bloom_downsample: empty,
+        bloom_upsample: empty,
+    }
+}
+
+pub fn native_groundcover_desc_empty() -> NativeGroundcoverDesc {
+    NativeGroundcoverDesc {
+        terrain_height_normals_rgba32f: std.ffi.Ptr.null(),
+        terrain_res: 0u32,
+        origin_x: 0.0,
+        origin_z: 0.0,
+        inv_step: 0.0,
+        species: std.ffi.Ptr.null(),
+        species_count: 0u32,
+        instance_base: 0u32,
+        work_base: 0u32,
+        capacity: 0u32,
+        seed: 0u32,
     }
 }
 
@@ -225,7 +287,7 @@ pub fn render_headless_checked(
     mut out_timings: NativeFrameTimings,
 ) -> i32 needs { VeinGpuFfi } {
     let pixels = width.to_u64() * height.to_u64()
-    if width == 0u32 || height == 0u32 || pixels > (0xFFFF_FFFF_FFFF_FFFFu64 / 4u64) {
+    if width == 0u32 || height == 0u32 || pixels > 0xFFFF_FFFFu64 {
         return -1i32
     }
     if out_rgba8.len() < pixels * 4u64 {

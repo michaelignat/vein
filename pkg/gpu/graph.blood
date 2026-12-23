@@ -101,43 +101,270 @@ pub fn build_visibility_frame_graph(caps: DeviceCaps, config: GraphConfig) -> Re
     g
 }
 
-/// Compiles the render graph, emitting barriers only on write hazards (RAW/WAR/WAW)
-/// or initial transitions out of `Undefined` (never redundant read-after-read barriers).
-pub fn render_graph_compile(g: RenderGraph) -> CompiledGraph {
+/// Builds the full 10-pass M9 photorealism frame graph:
+///   1. groundcover_scatter (Compute: GPU groundcover scatter into instances/work_items/cull_indirect_args)
+///   2. csm_shadow_pass     (Graphics: 3-cascade 2048^2 Reverse-Z CSM depth array)
+///   3. cull_clusters       (Compute: Hi-Z + frustum + normal-cone + CLOD DAG cull)
+///   4. vis_meshlet         (Graphics: visibility buffer R32U + Reverse-Z depth D32F, or indexed fallback)
+///   5. hiz_reduce          (Compute: Reverse-Z min-reduction Hi-Z pyramid)
+///   6. voxel_gi_update     (Compute: 64^3 RGBA16F voxel GI clipmap inject + smooth)
+///   7. froxel_volumetrics  (Compute: 160x90x64 RGBA16F froxel scatter + accumulate)
+///   8. shade_visibility    (Compute: deferred PBR + CSM + Voxel GI + froxels -> HDR + motion vectors)
+///   9. bloom_pyramid       (Compute: Dual-Kawase HDR bloom downsample + upsample)
+///  10. taa_agx_resolve     (Compute: temporal anti-aliasing + bloom composite + AgX -> display RGBA8)
+pub fn build_m9_photoreal_frame_graph(caps: DeviceCaps, config: GraphConfig) -> RenderGraph {
+    let g = render_graph_new()
+    let pixels = config.width.to_u64() * config.height.to_u64()
+    let indirect_bytes = if caps.supports_mesh_shaders {
+        core.DISPATCH_INDIRECT_STRIDE
+    } else {
+        config.max_visible_clusters * core.DRAW_INDEXED_INDIRECT_STRIDE
+    }
+    let csm_bytes = 2048u64 * 2048u64 * 3u64 * 4u64
+    let voxel_gi_bytes = 64u64 * 64u64 * 64u64 * 8u64
+    let froxel_bytes = 160u64 * 90u64 * 64u64 * 8u64
+
+    let instances = render_graph_add_resource(mut g, "instances", core.INSTANCE_GPU_STRIDE * config.max_instances, .CopyDst)
+    let clusters = render_graph_add_resource(mut g, "clusters", core.CLUSTER_HEADER_STRIDE * config.max_clusters, .ComputeRead)
+    let work_items = render_graph_add_resource(mut g, "work_items", 8u64 * config.max_visible_clusters, .CopyDst)
+    let cull_indirect_args = render_graph_add_resource(mut g, "cull_indirect_args", core.DISPATCH_INDIRECT_STRIDE, .Undefined)
+    let csm_shadow_array = render_graph_add_resource(mut g, "csm_shadow_array", csm_bytes, .Undefined)
+    let hiz_prev = render_graph_add_resource(mut g, "hiz_prev", 4u64 * pixels, .ComputeRead)
+    let visible_clusters = render_graph_add_resource(mut g, "visible_clusters", 8u64 * config.max_visible_clusters, .Undefined)
+    let mesh_indirect_args = render_graph_add_resource(mut g, "mesh_indirect_args", indirect_bytes, .Undefined)
+    let vis_buffer = render_graph_add_resource(mut g, "vis_buffer", 4u64 * pixels, .Undefined)
+    let depth_rev_z = render_graph_add_resource(mut g, "depth_rev_z", 4u64 * pixels, .Undefined)
+    let prev_depth = render_graph_add_resource(mut g, "prev_depth", 4u64 * pixels, .DepthRead)
+    let hiz_pyramid = render_graph_add_resource(mut g, "hiz_pyramid", 4u64 * pixels, .Undefined)
+    let voxel_gi_clipmap = render_graph_add_resource(mut g, "voxel_gi_clipmap", voxel_gi_bytes, .Undefined)
+    let froxel_prev = render_graph_add_resource(mut g, "froxel_prev", froxel_bytes, .ComputeRead)
+    let froxel_integrated = render_graph_add_resource(mut g, "froxel_integrated", froxel_bytes, .Undefined)
+    let hdr_color = render_graph_add_resource(mut g, "hdr_color", 8u64 * pixels, .Undefined)
+    let motion_vectors = render_graph_add_resource(mut g, "motion_vectors", 4u64 * pixels, .Undefined)
+    let bloom_tex = render_graph_add_resource(mut g, "bloom_tex", 2u64 * pixels, .Undefined)
+    let history_prev = render_graph_add_resource(mut g, "history_prev", 8u64 * pixels, .ComputeRead)
+    let history_next = render_graph_add_resource(mut g, "history_next", 8u64 * pixels, .Undefined)
+    let display_rgba8 = render_graph_add_resource(mut g, "display_rgba8", 4u64 * pixels, .Undefined)
+
+    let geom_kind: PassKind = if caps.supports_mesh_shaders { .MeshVisibility } else { .IndexedFallback }
+    let vis_name = if caps.supports_mesh_shaders { "vis_meshlet" } else { "vis_indexed_fallback" }
+
+    // 1. GPU groundcover scatter
+    let _ = render_graph_add_pass(mut g, "groundcover_scatter", .ComputeCull, [
+        ResourceUse { resource_id: instances, state: .ComputeWrite },
+        ResourceUse { resource_id: work_items, state: .ComputeWrite },
+        ResourceUse { resource_id: cull_indirect_args, state: .ComputeWrite },
+    ])
+
+    // 2. 3-cascade CSM shadow pass
+    let _ = render_graph_add_pass(mut g, "csm_shadow_pass", geom_kind, [
+        ResourceUse { resource_id: instances, state: .MeshRead },
+        ResourceUse { resource_id: clusters, state: .MeshRead },
+        ResourceUse { resource_id: csm_shadow_array, state: .DepthWrite },
+    ])
+
+    // 3. GPU-driven cluster cull
+    let _ = render_graph_add_pass(mut g, "cull_clusters", .ComputeCull, [
+        ResourceUse { resource_id: hiz_prev, state: .ComputeRead },
+        ResourceUse { resource_id: instances, state: .ComputeRead },
+        ResourceUse { resource_id: clusters, state: .ComputeRead },
+        ResourceUse { resource_id: work_items, state: .ComputeRead },
+        ResourceUse { resource_id: cull_indirect_args, state: .IndirectArg },
+        ResourceUse { resource_id: visible_clusters, state: .ComputeWrite },
+        ResourceUse { resource_id: mesh_indirect_args, state: .ComputeWrite },
+    ])
+
+    // 4. Visibility buffer + Reverse-Z depth raster
+    let _ = render_graph_add_pass(mut g, vis_name, geom_kind, [
+        ResourceUse { resource_id: instances, state: .MeshRead },
+        ResourceUse { resource_id: clusters, state: .MeshRead },
+        ResourceUse { resource_id: visible_clusters, state: .MeshRead },
+        ResourceUse { resource_id: mesh_indirect_args, state: .IndirectArg },
+        ResourceUse { resource_id: vis_buffer, state: .ColorWrite },
+        ResourceUse { resource_id: depth_rev_z, state: .DepthWrite },
+    ])
+
+    // 5. Hi-Z min-reduction pyramid
+    let _ = render_graph_add_pass(mut g, "hiz_reduce", .HiZReduce, [
+        ResourceUse { resource_id: depth_rev_z, state: .DepthRead },
+        ResourceUse { resource_id: hiz_pyramid, state: .ComputeWrite },
+    ])
+
+    // 6. Voxel GI clipmap inject + smooth
+    let _ = render_graph_add_pass(mut g, "voxel_gi_update", .ShadeVisibility, [
+        ResourceUse { resource_id: csm_shadow_array, state: .DepthRead },
+        ResourceUse { resource_id: voxel_gi_clipmap, state: .ComputeWrite },
+    ])
+
+    // 7. Froxel volumetric scattering + accumulation
+    let _ = render_graph_add_pass(mut g, "froxel_volumetrics", .ShadeVisibility, [
+        ResourceUse { resource_id: csm_shadow_array, state: .DepthRead },
+        ResourceUse { resource_id: froxel_prev, state: .ComputeRead },
+        ResourceUse { resource_id: froxel_integrated, state: .ComputeWrite },
+    ])
+
+    // 8. Deferred visibility shading (HDR color + screen-space motion vectors)
+    let _ = render_graph_add_pass(mut g, "shade_visibility", .ShadeVisibility, [
+        ResourceUse { resource_id: instances, state: .ComputeRead },
+        ResourceUse { resource_id: clusters, state: .ComputeRead },
+        ResourceUse { resource_id: visible_clusters, state: .ComputeRead },
+        ResourceUse { resource_id: vis_buffer, state: .ComputeRead },
+        ResourceUse { resource_id: depth_rev_z, state: .DepthRead },
+        ResourceUse { resource_id: csm_shadow_array, state: .DepthRead },
+        ResourceUse { resource_id: voxel_gi_clipmap, state: .ComputeRead },
+        ResourceUse { resource_id: froxel_integrated, state: .ComputeRead },
+        ResourceUse { resource_id: hdr_color, state: .ComputeWrite },
+        ResourceUse { resource_id: motion_vectors, state: .ComputeWrite },
+    ])
+
+    // 9. HDR Dual-Kawase bloom pyramid
+    let _ = render_graph_add_pass(mut g, "bloom_pyramid", .ShadeVisibility, [
+        ResourceUse { resource_id: hdr_color, state: .ComputeRead },
+        ResourceUse { resource_id: bloom_tex, state: .ComputeWrite },
+    ])
+
+    // 10. TAA + bloom composite + AgX display resolve
+    let _ = render_graph_add_pass(mut g, "taa_agx_resolve", .ShadeVisibility, [
+        ResourceUse { resource_id: hdr_color, state: .ComputeRead },
+        ResourceUse { resource_id: motion_vectors, state: .ComputeRead },
+        ResourceUse { resource_id: depth_rev_z, state: .DepthRead },
+        ResourceUse { resource_id: prev_depth, state: .DepthRead },
+        ResourceUse { resource_id: bloom_tex, state: .ComputeRead },
+        ResourceUse { resource_id: history_prev, state: .ComputeRead },
+        ResourceUse { resource_id: history_next, state: .ComputeWrite },
+        ResourceUse { resource_id: display_rgba8, state: .ComputeWrite },
+    ])
+
+    g
+}
+
+priv fn resource_read_stage_bit(s: ResourceState) -> u32 {
+    match s {
+        .ComputeRead => 1u32
+        .IndirectArg => 2u32
+        .MeshRead => 4u32
+        .DepthRead => 8u32
+        _ => 0u32
+    }
+}
+
+priv fn emit_war_barriers(
+    pass_index: u32,
+    resource_id: u32,
+    reader_mask: u32,
+    after: ResourceState,
+    mut out_barriers: Vec<Barrier>,
+) {
+    if (reader_mask & 1u32) != 0u32 {
+        out_barriers.push(Barrier { pass_index: pass_index, resource_id: resource_id, before: .ComputeRead, after: after })
+    }
+    if (reader_mask & 2u32) != 0u32 {
+        out_barriers.push(Barrier { pass_index: pass_index, resource_id: resource_id, before: .IndirectArg, after: after })
+    }
+    if (reader_mask & 4u32) != 0u32 {
+        out_barriers.push(Barrier { pass_index: pass_index, resource_id: resource_id, before: .MeshRead, after: after })
+    }
+    if (reader_mask & 8u32) != 0u32 {
+        out_barriers.push(Barrier { pass_index: pass_index, resource_id: resource_id, before: .DepthRead, after: after })
+    }
+}
+
+/// Zero-allocation render graph compiler that writes transitions into caller-owned
+/// scratch buffers (`states` with capacity >= `g.resources.len()`, `out_barriers`
+/// with capacity >= total resource uses). Tracks each resource's `last_write_state`
+/// alongside a per-resource `synced_readers` bitmask so distinct read stages after a
+/// single write each receive their required RAW barrier while repeated same-stage
+/// reads emit zero redundant RAR barriers. Returns whether the graph uses mesh shaders.
+pub fn render_graph_compile_into(
+    g: RenderGraph,
+    mut states: Vec<ResourceState>,
+    mut out_barriers: Vec<Barrier>,
+) -> bool {
+    states.clear()
+    out_barriers.clear()
     let n_res = g.resources.len()
-    let states: Vec<ResourceState> = Vec.with_capacity(n_res)
+    let synced_readers: [u32; 256] = [0u32; 256]
     for i in 0..n_res {
-        states.push(g.resources[i].initial_state)
+        let init = g.resources[i].initial_state
+        states.push(init)
+        if i < 256u64 {
+            synced_readers[i] = resource_read_stage_bit(init)
+        }
     }
 
-    let barriers: Vec<Barrier> = []
     let uses_mesh = false
 
     for p_idx in 0..g.passes.len() {
         if g.passes[p_idx].kind == .MeshVisibility {
             uses_mesh = true
         }
+        let p_u32 = p_idx.to_u32()
         let u_len = g.passes[p_idx].uses.len()
         for u_idx in 0..u_len {
             let u = g.passes[p_idx].uses[u_idx]
             let r_i = u.resource_id.to_u64()
             if r_i < states.len() {
-                let prev = states[r_i]
-                let prev_w = resource_state_is_write(prev)
+                let last_w = states[r_i]
+                let last_w_is_write = resource_state_is_write(last_w)
                 let next_w = resource_state_is_write(u.state)
-                let needs_barrier = prev == .Undefined || prev_w || next_w
-                if needs_barrier && (prev != u.state || (prev_w && next_w)) {
-                    barriers.push(Barrier {
-                        pass_index: p_idx.to_u32(),
-                        resource_id: u.resource_id,
-                        before: prev,
-                        after: u.state,
-                    })
+                let mask = if r_i < 256u64 { synced_readers[r_i] } else { 0u32 }
+                if next_w {
+                    if mask != 0u32 {
+                        emit_war_barriers(p_u32, u.resource_id, mask, u.state, mut out_barriers)
+                    } else {
+                        out_barriers.push(Barrier {
+                            pass_index: p_u32,
+                            resource_id: u.resource_id,
+                            before: last_w,
+                            after: u.state,
+                        })
+                    }
                     states[r_i] = u.state
+                    if r_i < 256u64 {
+                        synced_readers[r_i] = 0u32
+                    }
+                } else {
+                    let stage_bit = resource_read_stage_bit(u.state)
+                    if last_w == .Undefined {
+                        out_barriers.push(Barrier {
+                            pass_index: p_u32,
+                            resource_id: u.resource_id,
+                            before: .Undefined,
+                            after: u.state,
+                        })
+                        states[r_i] = u.state
+                        if r_i < 256u64 {
+                            synced_readers[r_i] = stage_bit
+                        }
+                    } else if last_w_is_write {
+                        if stage_bit == 0u32 || (mask & stage_bit) == 0u32 {
+                            out_barriers.push(Barrier {
+                                pass_index: p_u32,
+                                resource_id: u.resource_id,
+                                before: last_w,
+                                after: u.state,
+                            })
+                            if r_i < 256u64 {
+                                synced_readers[r_i] = mask | stage_bit
+                            }
+                        }
+                    } else if r_i < 256u64 {
+                        synced_readers[r_i] = mask | stage_bit
+                    }
                 }
             }
         }
     }
+
+    uses_mesh
+}
+
+/// Compiles the render graph, emitting barriers only on write hazards (RAW/WAR/WAW)
+/// or initial transitions out of `Undefined` (never redundant read-after-read barriers).
+pub fn render_graph_compile(g: RenderGraph) -> CompiledGraph {
+    let states: Vec<ResourceState> = Vec.with_capacity(g.resources.len())
+    let barriers: Vec<Barrier> = []
+    let uses_mesh = render_graph_compile_into(g, mut states, mut barriers)
 
     CompiledGraph {
         pass_count: g.passes.len().to_u32(),

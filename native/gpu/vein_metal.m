@@ -25,6 +25,12 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> shadowPso;
 @property (nonatomic, strong) id<MTLComputePipelineState> scatterPso;
 @property (nonatomic, strong) id<MTLComputePipelineState> taaPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> voxelGiInjectPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> voxelGiSmoothPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> froxelScatterPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> froxelAccumPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> bloomDownPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> bloomUpPso;
 @property (nonatomic, assign) uint32_t pipelinesReady;
 
 @property (nonatomic, strong) id<MTLSamplerState> shadowCmpSampler;
@@ -35,6 +41,21 @@
 @property (nonatomic, assign) uint32_t pbrTexSize;
 @property (nonatomic, strong) id<MTLTexture> shadowMapTex;
 @property (nonatomic, assign) uint32_t shadowMapSize;
+
+@property (nonatomic, strong) id<MTLTexture> fallback3dZeroTex;
+@property (nonatomic, strong) id<MTLTexture> fallbackBloomZeroTex;
+@property (nonatomic, strong) id<MTLTexture> vgiClipmapRawTex;
+@property (nonatomic, strong) id<MTLTexture> vgiClipmapSmoothTex;
+@property (nonatomic, strong) id<MTLBuffer> vgiDummyBricksBuf;
+@property (nonatomic, strong) id<MTLBuffer> vgiDummyAttrsBuf;
+@property (nonatomic, strong) id<MTLBuffer> vgiCellLookupBuf;
+@property (nonatomic, strong) id<MTLTexture> froxelScatterTex0;
+@property (nonatomic, strong) id<MTLTexture> froxelScatterTex1;
+@property (nonatomic, strong) id<MTLTexture> froxelIntegratedTex;
+@property (nonatomic, strong) NSArray<id<MTLTexture>> *bloomDownTex;
+@property (nonatomic, strong) NSArray<id<MTLTexture>> *bloomUpTex;
+@property (nonatomic, assign) uint32_t bloomRtWidth;
+@property (nonatomic, assign) uint32_t bloomRtHeight;
 
 @property (nonatomic, assign) uint32_t rtWidth;
 @property (nonatomic, assign) uint32_t rtHeight;
@@ -82,9 +103,19 @@
 @property (nonatomic, assign) uint32_t gcWorkBase;
 @property (nonatomic, assign) uint32_t gcCapacity;
 @property (nonatomic, assign) uint32_t gcSeed;
+
+@property (nonatomic, strong) id<MTLBuffer> voxelBricks;
+@property (nonatomic, strong) id<MTLBuffer> voxelAttrs;
+@property (nonatomic, assign) VeinVoxelBrickHeader *voxelBricksCpu;
+@property (nonatomic, assign) uint32_t voxelBrickCount;
+@property (nonatomic, assign) uint32_t voxelAttrCount;
 @end
 
 @implementation VeinMetalScene
+- (void)dealloc {
+    free(_voxelBricksCpu);
+    _voxelBricksCpu = NULL;
+}
 @end
 
 // ARC forbids Objective-C object pointers directly inside C structs;
@@ -207,6 +238,142 @@ static int32_t init_metal_fallback_pbr_textures(VeinMetalDevice *m) {
     m.albedoAoTex = albedoTex;
     m.normalRhTex = normalTex;
     m.pbrTexSize = 1u;
+    return 0;
+}
+
+static int32_t init_metal_fallback_m9_textures(VeinMetalDevice *m) {
+    MTLTextureDescriptor *d3 = [[MTLTextureDescriptor alloc] init];
+    d3.textureType = MTLTextureType3D;
+    d3.pixelFormat = MTLPixelFormatRGBA16Float;
+    d3.width = 1u;
+    d3.height = 1u;
+    d3.depth = 1u;
+    d3.mipmapLevelCount = 1u;
+    d3.usage = MTLTextureUsageShaderRead;
+    d3.storageMode = MTLStorageModeShared;
+    id<MTLTexture> zero3d = [m.device newTextureWithDescriptor:d3];
+
+    MTLTextureDescriptor *d2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                  width:1u
+                                                                                 height:1u
+                                                                              mipmapped:NO];
+    d2.usage = MTLTextureUsageShaderRead;
+    d2.storageMode = MTLStorageModeShared;
+    id<MTLTexture> zero2d = [m.device newTextureWithDescriptor:d2];
+    if (!zero3d || !zero2d) {
+        return -1;
+    }
+
+    const uint16_t zeros[4] = { 0u, 0u, 0u, 0u };
+    [zero3d replaceRegion:MTLRegionMake3D(0u, 0u, 0u, 1u, 1u, 1u)
+              mipmapLevel:0u
+                    slice:0u
+                withBytes:zeros
+              bytesPerRow:8u
+            bytesPerImage:8u];
+    [zero2d replaceRegion:MTLRegionMake2D(0u, 0u, 1u, 1u)
+              mipmapLevel:0u
+                withBytes:zeros
+              bytesPerRow:8u];
+
+    m.fallback3dZeroTex = zero3d;
+    m.fallbackBloomZeroTex = zero2d;
+    return 0;
+}
+
+static int32_t ensure_metal_voxel_gi_resources(VeinMetalDevice *m) {
+    if (m.vgiClipmapRawTex != nil && m.vgiClipmapSmoothTex != nil && m.vgiCellLookupBuf != nil) {
+        return 0;
+    }
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    desc.textureType = MTLTextureType3D;
+    desc.pixelFormat = MTLPixelFormatRGBA16Float;
+    desc.width = VEIN_VOXEL_GI_DIM_XZ;
+    desc.height = VEIN_VOXEL_GI_DIM_XZ;
+    desc.depth = VEIN_VOXEL_GI_DEPTH;
+    desc.mipmapLevelCount = 1u;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    desc.storageMode = MTLStorageModePrivate;
+
+    id<MTLTexture> rawTex = [m.device newTextureWithDescriptor:desc];
+    id<MTLTexture> smoothTex = [m.device newTextureWithDescriptor:desc];
+    id<MTLBuffer> bricksBuf = create_shared_buffer(m.device, NULL, sizeof(VeinVoxelBrickHeader));
+    id<MTLBuffer> attrsBuf = create_shared_buffer(m.device, NULL, sizeof(uint32_t) * 2u);
+    id<MTLBuffer> lookupBuf = create_shared_buffer(m.device, NULL, (size_t)VEIN_VOXEL_GI_CELLS * sizeof(uint32_t));
+    if (!rawTex || !smoothTex || !bricksBuf || !attrsBuf || !lookupBuf) {
+        return -1;
+    }
+    memset(lookupBuf.contents, 0xFF, (size_t)VEIN_VOXEL_GI_CELLS * sizeof(uint32_t));
+
+    m.vgiClipmapRawTex = rawTex;
+    m.vgiClipmapSmoothTex = smoothTex;
+    m.vgiDummyBricksBuf = bricksBuf;
+    m.vgiDummyAttrsBuf = attrsBuf;
+    m.vgiCellLookupBuf = lookupBuf;
+    return 0;
+}
+
+static int32_t ensure_metal_froxel_resources(VeinMetalDevice *m) {
+    if (m.froxelScatterTex0 != nil && m.froxelScatterTex1 != nil && m.froxelIntegratedTex != nil) {
+        return 0;
+    }
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    desc.textureType = MTLTextureType3D;
+    desc.pixelFormat = MTLPixelFormatRGBA16Float;
+    desc.width = VEIN_FROXEL_WIDTH;
+    desc.height = VEIN_FROXEL_HEIGHT;
+    desc.depth = VEIN_FROXEL_DEPTH;
+    desc.mipmapLevelCount = 1u;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    desc.storageMode = MTLStorageModePrivate;
+
+    id<MTLTexture> s0 = [m.device newTextureWithDescriptor:desc];
+    id<MTLTexture> s1 = [m.device newTextureWithDescriptor:desc];
+    id<MTLTexture> integ = [m.device newTextureWithDescriptor:desc];
+    if (!s0 || !s1 || !integ) {
+        return -1;
+    }
+
+    m.froxelScatterTex0 = s0;
+    m.froxelScatterTex1 = s1;
+    m.froxelIntegratedTex = integ;
+    return 0;
+}
+
+static int32_t ensure_metal_bloom_targets(VeinMetalDevice *m, uint32_t width, uint32_t height) {
+    if (m.bloomRtWidth == width && m.bloomRtHeight == height && m.bloomDownTex != nil && m.bloomUpTex != nil) {
+        return 0;
+    }
+    uint32_t bw[VEIN_BLOOM_MIP_COUNT], bh[VEIN_BLOOM_MIP_COUNT];
+    vein_compute_bloom_mip_sizes(width, height, bw, bh);
+
+    NSMutableArray<id<MTLTexture>> *downArr = [NSMutableArray arrayWithCapacity:VEIN_BLOOM_MIP_COUNT];
+    NSMutableArray<id<MTLTexture>> *upArr = [NSMutableArray arrayWithCapacity:VEIN_BLOOM_MIP_COUNT - 1u];
+    for (uint32_t i = 0u; i < VEIN_BLOOM_MIP_COUNT; ++i) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:bw[i]
+                                                                                     height:bh[i]
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dTex = [m.device newTextureWithDescriptor:td];
+        if (!dTex) {
+            return -1;
+        }
+        [downArr addObject:dTex];
+        if (i + 1u < VEIN_BLOOM_MIP_COUNT) {
+            id<MTLTexture> uTex = [m.device newTextureWithDescriptor:td];
+            if (!uTex) {
+                return -1;
+            }
+            [upArr addObject:uTex];
+        }
+    }
+
+    m.bloomDownTex = downArr;
+    m.bloomUpTex = upArr;
+    m.bloomRtWidth = width;
+    m.bloomRtHeight = height;
     return 0;
 }
 
@@ -465,6 +632,7 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
 
         if (init_metal_samplers(m) != 0 ||
             init_metal_fallback_pbr_textures(m) != 0 ||
+            init_metal_fallback_m9_textures(m) != 0 ||
             ensure_metal_shadow_map(m, 1u) != 0) {
             return NULL;
         }
@@ -549,6 +717,12 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         m.shadowPso = nil;
         m.scatterPso = nil;
         m.taaPso = nil;
+        m.voxelGiInjectPso = nil;
+        m.voxelGiSmoothPso = nil;
+        m.froxelScatterPso = nil;
+        m.froxelAccumPso = nil;
+        m.bloomDownPso = nil;
+        m.bloomUpPso = nil;
         vein_taa_history_reset(&dev->taa_state);
         id<MTLLibrary> cullLib = load_metal_library(m.device, bundle->cull_clusters, "cull_clusters");
         id<MTLLibrary> meshLib = load_metal_library(m.device, bundle->vis_mesh, "vis_mesh");
@@ -563,12 +737,28 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         const uint32_t wantShadow = (bundle->shadow_mesh.data != NULL && bundle->shadow_mesh.size > 0u) ? 1u : 0u;
         const uint32_t wantScatter = (bundle->scatter_groundcover.data != NULL && bundle->scatter_groundcover.size > 0u) ? 1u : 0u;
         const uint32_t wantTaa = (bundle->taa_resolve.data != NULL && bundle->taa_resolve.size > 0u) ? 1u : 0u;
+        const uint32_t wantVgiInject = (bundle->voxel_gi_inject.data != NULL && bundle->voxel_gi_inject.size > 0u) ? 1u : 0u;
+        const uint32_t wantVgiSmooth = (bundle->voxel_gi_smooth.data != NULL && bundle->voxel_gi_smooth.size > 0u) ? 1u : 0u;
+        const uint32_t wantFroxelScatter = (bundle->froxel_scatter.data != NULL && bundle->froxel_scatter.size > 0u) ? 1u : 0u;
+        const uint32_t wantFroxelAccum = (bundle->froxel_accumulate.data != NULL && bundle->froxel_accumulate.size > 0u) ? 1u : 0u;
+        const uint32_t wantBloomDown = (bundle->bloom_downsample.data != NULL && bundle->bloom_downsample.size > 0u) ? 1u : 0u;
+        const uint32_t wantBloomUp = (bundle->bloom_upsample.data != NULL && bundle->bloom_upsample.size > 0u) ? 1u : 0u;
+
         id<MTLLibrary> synthLib = wantSynth ? load_metal_library(m.device, bundle->synth_pbr_compute, "synth_pbr_compute") : nil;
         id<MTLLibrary> shadowLib = wantShadow ? load_metal_library(m.device, bundle->shadow_mesh, "shadow_mesh") : nil;
         id<MTLLibrary> scatterLib = wantScatter ? load_metal_library(m.device, bundle->scatter_groundcover, "scatter_groundcover") : nil;
         id<MTLLibrary> taaLib = wantTaa ? load_metal_library(m.device, bundle->taa_resolve, "taa_resolve") : nil;
+        id<MTLLibrary> vgiInjectLib = wantVgiInject ? load_metal_library(m.device, bundle->voxel_gi_inject, "voxel_gi_inject") : nil;
+        id<MTLLibrary> vgiSmoothLib = wantVgiSmooth ? load_metal_library(m.device, bundle->voxel_gi_smooth, "voxel_gi_smooth") : nil;
+        id<MTLLibrary> froxelScatterLib = wantFroxelScatter ? load_metal_library(m.device, bundle->froxel_scatter, "froxel_scatter") : nil;
+        id<MTLLibrary> froxelAccumLib = wantFroxelAccum ? load_metal_library(m.device, bundle->froxel_accumulate, "froxel_accumulate") : nil;
+        id<MTLLibrary> bloomDownLib = wantBloomDown ? load_metal_library(m.device, bundle->bloom_downsample, "bloom_downsample") : nil;
+        id<MTLLibrary> bloomUpLib = wantBloomUp ? load_metal_library(m.device, bundle->bloom_upsample, "bloom_upsample") : nil;
         if ((wantSynth && !synthLib) || (wantShadow && !shadowLib) ||
-            (wantScatter && !scatterLib) || (wantTaa && !taaLib)) {
+            (wantScatter && !scatterLib) || (wantTaa && !taaLib) ||
+            (wantVgiInject && !vgiInjectLib) || (wantVgiSmooth && !vgiSmoothLib) ||
+            (wantFroxelScatter && !froxelScatterLib) || (wantFroxelAccum && !froxelAccumLib) ||
+            (wantBloomDown && !bloomDownLib) || (wantBloomUp && !bloomUpLib)) {
             return -1;
         }
 
@@ -581,14 +771,19 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         id<MTLFunction> shadowFn = wantShadow ? [shadowLib newFunctionWithName:@"shadowMeshletMain"] : nil;
         id<MTLFunction> scatterFn = wantScatter ? [scatterLib newFunctionWithName:@"scatterGroundcoverMain"] : nil;
         id<MTLFunction> taaFn = wantTaa ? [taaLib newFunctionWithName:@"taaResolveMain"] : nil;
+        id<MTLFunction> vgiInjectFn = wantVgiInject ? [vgiInjectLib newFunctionWithName:@"voxelGiInjectMain"] : nil;
+        id<MTLFunction> vgiSmoothFn = wantVgiSmooth ? [vgiSmoothLib newFunctionWithName:@"voxelGiSmoothMain"] : nil;
+        id<MTLFunction> froxelScatterFn = wantFroxelScatter ? [froxelScatterLib newFunctionWithName:@"froxelScatterMain"] : nil;
+        id<MTLFunction> froxelAccumFn = wantFroxelAccum ? [froxelAccumLib newFunctionWithName:@"froxelAccumulateMain"] : nil;
+        id<MTLFunction> bloomDownFn = wantBloomDown ? [bloomDownLib newFunctionWithName:@"bloomDownsampleMain"] : nil;
+        id<MTLFunction> bloomUpFn = wantBloomUp ? [bloomUpLib newFunctionWithName:@"bloomUpsampleMain"] : nil;
         if (!cullFn || !visMeshFn || !visFragFn || !hizFn || !shadeFn ||
             (wantSynth && !synthFn) || (wantShadow && !shadowFn) ||
-            (wantScatter && !scatterFn) || (wantTaa && !taaFn)) {
-            fprintf(stderr, "vein_metal: missing entrypoint function (cull=%p visMesh=%p visFrag=%p hiz=%p shade=%p synth=%p shadow=%p scatter=%p taa=%p)\n",
-                    (__bridge void *)cullFn, (__bridge void *)visMeshFn, (__bridge void *)visFragFn,
-                    (__bridge void *)hizFn, (__bridge void *)shadeFn,
-                    (__bridge void *)synthFn, (__bridge void *)shadowFn,
-                    (__bridge void *)scatterFn, (__bridge void *)taaFn);
+            (wantScatter && !scatterFn) || (wantTaa && !taaFn) ||
+            (wantVgiInject && !vgiInjectFn) || (wantVgiSmooth && !vgiSmoothFn) ||
+            (wantFroxelScatter && !froxelScatterFn) || (wantFroxelAccum && !froxelAccumFn) ||
+            (wantBloomDown && !bloomDownFn) || (wantBloomUp && !bloomUpFn)) {
+            fprintf(stderr, "vein_metal: missing entrypoint function\n");
             return -1;
         }
 
@@ -685,6 +880,72 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
             }
         }
 
+        id<MTLComputePipelineState> voxelGiInjectPso = nil;
+        if (wantVgiInject) {
+            err = nil;
+            voxelGiInjectPso = [m.device newComputePipelineStateWithFunction:vgiInjectFn error:&err];
+            if (!voxelGiInjectPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(voxelGiInjectMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> voxelGiSmoothPso = nil;
+        if (wantVgiSmooth) {
+            err = nil;
+            voxelGiSmoothPso = [m.device newComputePipelineStateWithFunction:vgiSmoothFn error:&err];
+            if (!voxelGiSmoothPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(voxelGiSmoothMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> froxelScatterPso = nil;
+        if (wantFroxelScatter) {
+            err = nil;
+            froxelScatterPso = [m.device newComputePipelineStateWithFunction:froxelScatterFn error:&err];
+            if (!froxelScatterPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(froxelScatterMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> froxelAccumPso = nil;
+        if (wantFroxelAccum) {
+            err = nil;
+            froxelAccumPso = [m.device newComputePipelineStateWithFunction:froxelAccumFn error:&err];
+            if (!froxelAccumPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(froxelAccumulateMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> bloomDownPso = nil;
+        if (wantBloomDown) {
+            err = nil;
+            bloomDownPso = [m.device newComputePipelineStateWithFunction:bloomDownFn error:&err];
+            if (!bloomDownPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(bloomDownsampleMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> bloomUpPso = nil;
+        if (wantBloomUp) {
+            err = nil;
+            bloomUpPso = [m.device newComputePipelineStateWithFunction:bloomUpFn error:&err];
+            if (!bloomUpPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(bloomUpsampleMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
         m.cullPso = cullPso;
         m.visPso = visPso;
         m.hizPso = hizPso;
@@ -693,6 +954,12 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         m.shadowPso = shadowPso;
         m.scatterPso = scatterPso;
         m.taaPso = taaPso;
+        m.voxelGiInjectPso = voxelGiInjectPso;
+        m.voxelGiSmoothPso = voxelGiSmoothPso;
+        m.froxelScatterPso = froxelScatterPso;
+        m.froxelAccumPso = froxelAccumPso;
+        m.bloomDownPso = bloomDownPso;
+        m.bloomUpPso = bloomUpPso;
 
         if (wantSynth) {
             if (run_metal_synth_pbr_textures(m, VEIN_PBR_TEX_SIZE) != 0) {
@@ -706,6 +973,35 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
 
         if (ensure_metal_shadow_map(m, wantShadow ? VEIN_SHADOW_MAP_SIZE : 1u) != 0) {
             return -1;
+        }
+
+        if (wantVgiInject && wantVgiSmooth) {
+            if (ensure_metal_voxel_gi_resources(m) != 0) {
+                return -1;
+            }
+        } else {
+            m.vgiClipmapRawTex = nil;
+            m.vgiClipmapSmoothTex = nil;
+            m.vgiDummyBricksBuf = nil;
+            m.vgiDummyAttrsBuf = nil;
+            m.vgiCellLookupBuf = nil;
+        }
+
+        if (wantFroxelScatter && wantFroxelAccum) {
+            if (ensure_metal_froxel_resources(m) != 0) {
+                return -1;
+            }
+        } else {
+            m.froxelScatterTex0 = nil;
+            m.froxelScatterTex1 = nil;
+            m.froxelIntegratedTex = nil;
+        }
+
+        if (!(wantBloomDown && wantBloomUp)) {
+            m.bloomDownTex = nil;
+            m.bloomUpTex = nil;
+            m.bloomRtWidth = 0u;
+            m.bloomRtHeight = 0u;
         }
 
         m.pipelinesReady = 1u;
@@ -874,6 +1170,64 @@ int32_t vein_gpu_configure_groundcover(
     }
 }
 
+int32_t vein_gpu_upload_voxels(
+    VeinGpuDevice *dev,
+    VeinGpuScene *scene,
+    const VeinVoxelBrickHeader *bricks,
+    uint32_t brick_count,
+    const uint64_t *attrs,
+    uint32_t attr_count
+) {
+    if (!dev || !dev->impl || !scene || !scene->impl ||
+        vein_validate_voxel_upload(bricks, brick_count, attrs, attr_count) != 0) {
+        return -1;
+    }
+    @autoreleasepool {
+        VeinMetalDevice *m = (__bridge VeinMetalDevice *)dev->impl;
+        VeinMetalScene *s = (__bridge VeinMetalScene *)scene->impl;
+
+        free(s.voxelBricksCpu);
+        s.voxelBricksCpu = NULL;
+        s.voxelBricks = nil;
+        s.voxelAttrs = nil;
+        s.voxelBrickCount = 0u;
+        s.voxelAttrCount = 0u;
+
+        if (brick_count == 0u) {
+            if (dev->taa_state.last_scene == scene) {
+                vein_taa_history_reset(&dev->taa_state);
+            }
+            return 0;
+        }
+
+        VeinVoxelBrickHeader *cpuCopy =
+            (VeinVoxelBrickHeader *)malloc((size_t)brick_count * sizeof(VeinVoxelBrickHeader));
+        if (!cpuCopy) {
+            return -1;
+        }
+        memcpy(cpuCopy, bricks, (size_t)brick_count * sizeof(VeinVoxelBrickHeader));
+
+        id<MTLBuffer> bricksBuf = create_shared_buffer(
+            m.device, bricks, (size_t)brick_count * sizeof(VeinVoxelBrickHeader));
+        id<MTLBuffer> attrsBuf = create_shared_buffer(
+            m.device, attrs, (size_t)attr_count * sizeof(uint64_t));
+        if (!bricksBuf || !attrsBuf) {
+            free(cpuCopy);
+            return -1;
+        }
+
+        s.voxelBricksCpu = cpuCopy;
+        s.voxelBricks = bricksBuf;
+        s.voxelAttrs = attrsBuf;
+        s.voxelBrickCount = brick_count;
+        s.voxelAttrCount = attr_count;
+        if (dev->taa_state.last_scene == scene) {
+            vein_taa_history_reset(&dev->taa_state);
+        }
+        return 0;
+    }
+}
+
 void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene) {
     if (dev && dev->taa_state.last_scene == scene) {
         vein_taa_history_reset(&dev->taa_state);
@@ -927,6 +1281,23 @@ int32_t vein_gpu_render_headless(
         const uint32_t enable_csm = (m.shadowPso != nil) ? 1u : 0u;
         const uint32_t enable_taa = (m.taaPso != nil) ? 1u : 0u;
         const uint32_t enable_scatter = (s.gcEnabled != 0u && m.scatterPso != nil) ? 1u : 0u;
+        const uint32_t enable_vgi = (m.voxelGiInjectPso != nil &&
+                                     m.voxelGiSmoothPso != nil &&
+                                     m.vgiClipmapSmoothTex != nil &&
+                                     s.voxelBrickCount > 0u &&
+                                     debug_view == 0u) ? 1u : 0u;
+        const uint32_t enable_froxel = (m.froxelScatterPso != nil &&
+                                        m.froxelAccumPso != nil &&
+                                        m.froxelIntegratedTex != nil &&
+                                        debug_view == 0u) ? 1u : 0u;
+        const uint32_t enable_bloom = (enable_taa != 0u &&
+                                       debug_view == 0u &&
+                                       m.bloomDownPso != nil &&
+                                       m.bloomUpPso != nil) ? 1u : 0u;
+
+        if (enable_bloom != 0u && ensure_metal_bloom_targets(m, width, height) != 0) {
+            return -1;
+        }
 
         if (enable_scatter != 0u) {
             VeinDispatchIndirectArgs *scArgs = (VeinDispatchIndirectArgs *)s.gcDispatchArgs.contents;
@@ -938,6 +1309,8 @@ int32_t vein_gpu_render_headless(
             scCounters[1] = 0u;
         }
 
+        const uint32_t histReset = vein_taa_should_reset(&dev->taa_state, camera, scene, debug_view);
+
         // Automatic 8-frame Halton(2, 3) sub-pixel jitter when TAA is active and caller didn't pre-jitter.
         float curJitter[2] = { 0.0f, 0.0f };
         vein_extract_taa_jitter_col_major(camera->view, camera->view_proj, width, height, &curJitter[0], &curJitter[1]);
@@ -945,8 +1318,7 @@ int32_t vein_gpu_render_headless(
         memcpy(activeVP, camera->view_proj, sizeof(activeVP));
         if (enable_taa != 0u && debug_view == 0u &&
             fabsf(curJitter[0]) < 1e-7f && fabsf(curJitter[1]) < 1e-7f) {
-            const uint32_t taaReset = (!dev->taa_state.valid || dev->taa_state.last_scene != scene) ? 1u : 0u;
-            const uint32_t jitterFrameIdx = taaReset ? 0u : dev->taa_state.frame_index;
+            const uint32_t jitterFrameIdx = histReset ? 0u : dev->taa_state.frame_index;
             vein_halton_jitter_8(jitterFrameIdx, width, height, &curJitter[0], &curJitter[1]);
             vein_apply_taa_jitter_to_vp_col_major(camera->view_proj, curJitter[0], curJitter[1], activeVP);
         }
@@ -977,8 +1349,20 @@ int32_t vein_gpu_render_headless(
         VeinTaaUniforms taaU;
         vein_fill_taa_uniforms(&taaU, &dev->taa_state, camera, activeVP, curJitter, scene, width, height, debug_view);
         if (!enable_taa) {
-            taaU.reset = 1u;
+            taaU.reset = VEIN_TAA_RESET_BIT;
         }
+        if (enable_bloom != 0u) {
+            taaU.reset |= VEIN_TAA_BLOOM_BIT;
+        }
+
+        const uint32_t m9Reset = histReset;
+        const uint32_t m9Frame = m9Reset ? 0u : dev->taa_state.frame_index;
+        VeinM9Uniforms m9U;
+        vein_fill_m9_uniforms(
+            &m9U, camera, m9Frame,
+            enable_vgi,
+            enable_froxel,
+            m9Reset);
 
         VeinScatterUniforms scatterU;
         if (enable_scatter != 0u) {
@@ -1193,8 +1577,79 @@ int32_t vein_gpu_render_headless(
             [cenc endEncoding];
         }
 
+        // Pass 3.5a: Optional M9 2-cascade Voxel GI injection + 6-neighbor diffusion
+        if (enable_vgi != 0u) {
+            vein_build_voxel_gi_lookup(
+                s.voxelBricksCpu, s.voxelBrickCount, &m9U,
+                (uint32_t *)m.vgiCellLookupBuf.contents);
+            {
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.voxelGiInjectPso];
+                [cenc setBytes:&shadeU length:sizeof(shadeU) atIndex:0];
+                [cenc setBytes:&m9U length:sizeof(m9U) atIndex:1];
+                [cenc setBuffer:(s.voxelBricks ? s.voxelBricks : m.vgiDummyBricksBuf) offset:0 atIndex:2];
+                [cenc setBuffer:(s.voxelAttrs ? s.voxelAttrs : m.vgiDummyAttrsBuf) offset:0 atIndex:3];
+                [cenc setBuffer:m.vgiCellLookupBuf offset:0 atIndex:4];
+                [cenc setTexture:m.vgiClipmapRawTex atIndex:0];
+                [cenc setTexture:m.shadowMapTex atIndex:2];
+                [cenc setSamplerState:m.shadowCmpSampler atIndex:0];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(VEIN_VOXEL_GI_DIM_XZ, 4u),
+                                                       vein_div_ceil_u32(VEIN_VOXEL_GI_DIM_XZ, 4u),
+                                                       vein_div_ceil_u32(VEIN_VOXEL_GI_DEPTH, 4u))
+                     threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+                [cenc endEncoding];
+            }
+            {
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.voxelGiSmoothPso];
+                [cenc setTexture:m.vgiClipmapSmoothTex atIndex:0];
+                [cenc setTexture:m.vgiClipmapRawTex atIndex:1];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(VEIN_VOXEL_GI_DIM_XZ, 4u),
+                                                       vein_div_ceil_u32(VEIN_VOXEL_GI_DIM_XZ, 4u),
+                                                       vein_div_ceil_u32(VEIN_VOXEL_GI_DEPTH, 4u))
+                     threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+                [cenc endEncoding];
+            }
+        }
+
+        // Pass 3.5b: Optional M9 160x90x64 Froxel volumetric scatter + Beer-Lambert front-to-back integration
+        if (enable_froxel != 0u) {
+            id<MTLTexture> readFroxelTex = (dev->taa_state.history_idx & 1u) ? m.froxelScatterTex1 : m.froxelScatterTex0;
+            id<MTLTexture> writeFroxelTex = (dev->taa_state.history_idx & 1u) ? m.froxelScatterTex0 : m.froxelScatterTex1;
+            {
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.froxelScatterPso];
+                [cenc setBytes:&shadeU length:sizeof(shadeU) atIndex:0];
+                [cenc setBytes:&m9U length:sizeof(m9U) atIndex:1];
+                [cenc setBytes:&taaU length:sizeof(taaU) atIndex:2];
+                [cenc setTexture:readFroxelTex atIndex:0];
+                [cenc setTexture:writeFroxelTex atIndex:1];
+                [cenc setTexture:m.shadowMapTex atIndex:4];
+                [cenc setSamplerState:m.linearClampSampler atIndex:0];
+                [cenc setSamplerState:m.shadowCmpSampler atIndex:1];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(VEIN_FROXEL_WIDTH, 4u),
+                                                       vein_div_ceil_u32(VEIN_FROXEL_HEIGHT, 4u),
+                                                       vein_div_ceil_u32(VEIN_FROXEL_DEPTH, 4u))
+                     threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+                [cenc endEncoding];
+            }
+            {
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.froxelAccumPso];
+                [cenc setBytes:&m9U length:sizeof(m9U) atIndex:1];
+                [cenc setBytes:&taaU length:sizeof(taaU) atIndex:2];
+                [cenc setTexture:writeFroxelTex atIndex:2];
+                [cenc setTexture:m.froxelIntegratedTex atIndex:3];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(VEIN_FROXEL_WIDTH, 8u),
+                                                       vein_div_ceil_u32(VEIN_FROXEL_HEIGHT, 8u),
+                                                       1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc endEncoding];
+            }
+        }
+
         // Pass 4: shadeVisibilityMain -> linear RGBA16Float HDR + RG16Float motion vectors
-        // (buffers 0..6, textures 0..6, samplers 0..1)
+        // (buffers 0..7, textures 0..8, samplers 0..2)
         {
             MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
             if (m.tsSampleBuffer) {
@@ -1211,6 +1666,7 @@ int32_t vein_gpu_render_headless(
             [cenc setBuffer:s.vertices offset:0 atIndex:4];
             [cenc setBuffer:s.triangles offset:0 atIndex:5];
             [cenc setBytes:&taaU length:sizeof(taaU) atIndex:6];
+            [cenc setBytes:&m9U length:sizeof(m9U) atIndex:7];
             [cenc setTexture:m.visTex atIndex:0];
             [cenc setTexture:m.depthTex atIndex:1];
             [cenc setTexture:m.outHdrTex atIndex:2];
@@ -1218,17 +1674,67 @@ int32_t vein_gpu_render_headless(
             [cenc setTexture:m.albedoAoTex atIndex:4];
             [cenc setTexture:m.normalRhTex atIndex:5];
             [cenc setTexture:m.motionTex atIndex:6];
+            [cenc setTexture:(enable_vgi != 0u ? m.vgiClipmapSmoothTex : m.fallback3dZeroTex) atIndex:7];
+            [cenc setTexture:(enable_froxel != 0u ? m.froxelIntegratedTex : m.fallback3dZeroTex) atIndex:8];
             [cenc setSamplerState:m.shadowCmpSampler atIndex:0];
             [cenc setSamplerState:m.materialSampler atIndex:1];
+            [cenc setSamplerState:m.linearClampSampler atIndex:2];
             [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1)
                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [cenc endEncoding];
+        }
+
+        // Pass 4.5: Optional M9 4-mip Karis Bloom downsample + 9-tap tent upsample pyramid
+        if (enable_bloom != 0u) {
+            uint32_t bw[VEIN_BLOOM_MIP_COUNT], bh[VEIN_BLOOM_MIP_COUNT];
+            vein_compute_bloom_mip_sizes(width, height, bw, bh);
+
+            for (uint32_t mip = 0u; mip < VEIN_BLOOM_MIP_COUNT; ++mip) {
+                const uint32_t sw = (mip == 0u) ? width : bw[mip - 1u];
+                const uint32_t sh = (mip == 0u) ? height : bh[mip - 1u];
+                VeinBloomUniforms bu;
+                vein_fill_bloom_uniforms(&bu, sw, sh, bw[mip], bh[mip], (mip == 0u) ? 1u : 0u);
+                id<MTLTexture> srcTex = (mip == 0u) ? m.outHdrTex : m.bloomDownTex[mip - 1u];
+                id<MTLTexture> dstTex = m.bloomDownTex[mip];
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.bloomDownPso];
+                [cenc setBytes:&bu length:sizeof(bu) atIndex:0];
+                [cenc setTexture:srcTex atIndex:0];
+                [cenc setTexture:dstTex atIndex:2];
+                [cenc setSamplerState:m.linearClampSampler atIndex:0];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(bw[mip], 8u),
+                                                       vein_div_ceil_u32(bh[mip], 8u), 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc endEncoding];
+            }
+
+            for (int32_t mip = (int32_t)VEIN_BLOOM_MIP_COUNT - 2; mip >= 0; --mip) {
+                VeinBloomUniforms bu;
+                vein_fill_bloom_uniforms(&bu, bw[mip + 1], bh[mip + 1], bw[mip], bh[mip], 0u);
+                id<MTLTexture> srcTex = (mip == (int32_t)VEIN_BLOOM_MIP_COUNT - 2)
+                    ? m.bloomDownTex[VEIN_BLOOM_MIP_COUNT - 1u]
+                    : m.bloomUpTex[(NSUInteger)(mip + 1)];
+                id<MTLTexture> finerTex = m.bloomDownTex[(NSUInteger)mip];
+                id<MTLTexture> dstTex = m.bloomUpTex[(NSUInteger)mip];
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.bloomUpPso];
+                [cenc setBytes:&bu length:sizeof(bu) atIndex:0];
+                [cenc setTexture:srcTex atIndex:0];
+                [cenc setTexture:finerTex atIndex:1];
+                [cenc setTexture:dstTex atIndex:2];
+                [cenc setSamplerState:m.linearClampSampler atIndex:0];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(bw[mip], 8u),
+                                                       vein_div_ceil_u32(bh[mip], 8u), 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc endEncoding];
+            }
         }
 
         // Pass 5: taaResolveMain -> shared RGBA8 display + ping-ponged linear HDR history + prev depth copy
         if (enable_taa != 0u) {
             id<MTLTexture> readHistTex = (dev->taa_state.history_idx & 1u) ? m.historyHdrTex1 : m.historyHdrTex0;
             id<MTLTexture> writeHistTex = (dev->taa_state.history_idx & 1u) ? m.historyHdrTex0 : m.historyHdrTex1;
+            id<MTLTexture> bloomTex = (enable_bloom != 0u && m.bloomUpTex != nil) ? m.bloomUpTex[0] : m.fallbackBloomZeroTex;
             {
                 id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
                 [cenc setComputePipelineState:m.taaPso];
@@ -1240,6 +1746,7 @@ int32_t vein_gpu_render_headless(
                 [cenc setTexture:writeHistTex atIndex:4];
                 [cenc setTexture:m.displayTex atIndex:5];
                 [cenc setTexture:m.prevDepthTex atIndex:6];
+                [cenc setTexture:bloomTex atIndex:7];
                 [cenc setSamplerState:m.linearClampSampler atIndex:0];
                 [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1)
                      threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -1268,7 +1775,9 @@ int32_t vein_gpu_render_headless(
             return -1;
         }
 
-        vein_taa_history_commit(&dev->taa_state, activeVP, camera, scene, curJitter, debug_view, enable_taa);
+        vein_taa_history_commit(
+            &dev->taa_state, activeVP, camera, scene, curJitter, debug_view,
+            (enable_taa != 0u || enable_froxel != 0u) ? 1u : 0u);
 
         if (out_rgba8) {
             if (enable_taa != 0u) {

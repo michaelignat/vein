@@ -95,9 +95,24 @@ int main(void) {
     assert(offsetof(VeinTaaUniforms, height) == 168u);
     assert(offsetof(VeinTaaUniforms, reset) == 172u);
 
-    assert(sizeof(VeinShaderBundleDesc) == 144u);
+    assert(sizeof(VeinM9Uniforms) == 64u);
+    assert(offsetof(VeinM9Uniforms, origin_size) == 0u);
+    assert(offsetof(VeinM9Uniforms, fog_params) == 32u);
+    assert(offsetof(VeinM9Uniforms, control) == 48u);
+
+    assert(sizeof(VeinBloomUniforms) == 16u);
+    assert(offsetof(VeinBloomUniforms, inv_source_size) == 0u);
+    assert(offsetof(VeinBloomUniforms, destination_size) == 8u);
+
+    assert(sizeof(VeinShaderBundleDesc) == 240u);
     assert(offsetof(VeinShaderBundleDesc, scatter_groundcover) == 112u);
     assert(offsetof(VeinShaderBundleDesc, taa_resolve) == 128u);
+    assert(offsetof(VeinShaderBundleDesc, voxel_gi_inject) == 144u);
+    assert(offsetof(VeinShaderBundleDesc, voxel_gi_smooth) == 160u);
+    assert(offsetof(VeinShaderBundleDesc, froxel_scatter) == 176u);
+    assert(offsetof(VeinShaderBundleDesc, froxel_accumulate) == 192u);
+    assert(offsetof(VeinShaderBundleDesc, bloom_downsample) == 208u);
+    assert(offsetof(VeinShaderBundleDesc, bloom_upsample) == 224u);
 
     assert(sizeof(VeinCamera) == 336u);
     assert(offsetof(VeinCamera, time_sec) == 292u);
@@ -305,6 +320,39 @@ int main(void) {
         vein_taa_history_commit(&hist_st, base_vp, &default_cam, &dummy_scene_b, j0, 0u, 1u);
         assert(hist_st.frame_index == 1u && hist_st.last_scene == &dummy_scene_b);
 
+        // Sun-shift and camera-cut (>8m) temporal history reset tests.
+        VeinCamera moved_cam = default_cam;
+        // Small camera move (1m < 8m) with identical sun -> keep history.
+        moved_cam.camera_pos_and_lod_scale[0] += 1.0f;
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &moved_cam, base_vp, j1, &dummy_scene_b, W, H, 0u);
+        assert(taa_u.reset == 0u);
+        // Large camera cut (9m > 8m, disp_sq = 81 > 64) -> force reset.
+        VeinCamera cut_cam = default_cam;
+        cut_cam.camera_pos_and_lod_scale[0] += 9.0f;
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &cut_cam, base_vp, j1, &dummy_scene_b, W, H, 0u);
+        assert(taa_u.reset == 1u);
+        vein_taa_history_commit(&hist_st, base_vp, &cut_cam, &dummy_scene_b, j1, 0u, 1u);
+        assert(hist_st.frame_index == 1u);
+        // Advance one steady frame so frame_index == 2.
+        vein_taa_history_commit(&hist_st, base_vp, &cut_cam, &dummy_scene_b, j0, 0u, 1u);
+        assert(hist_st.frame_index == 2u);
+        // Tiny sun wobble (dot >= 0.9995) -> keep history.
+        VeinCamera sun_tiny = cut_cam;
+        sun_tiny.sun_dir_and_intensity[0] = 0.45f;
+        sun_tiny.sun_dir_and_intensity[1] = 0.80f;
+        sun_tiny.sun_dir_and_intensity[2] = 0.39f;
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &sun_tiny, base_vp, j1, &dummy_scene_b, W, H, 0u);
+        assert(taa_u.reset == 0u);
+        // Significant sun direction shift (dot < 0.9995) -> force reset & frame_index reset on commit.
+        VeinCamera sun_shift = cut_cam;
+        sun_shift.sun_dir_and_intensity[0] = -0.35f;
+        sun_shift.sun_dir_and_intensity[1] = 0.85f;
+        sun_shift.sun_dir_and_intensity[2] = 0.39f;
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &sun_shift, base_vp, j1, &dummy_scene_b, W, H, 0u);
+        assert(taa_u.reset == 1u);
+        vein_taa_history_commit(&hist_st, base_vp, &sun_shift, &dummy_scene_b, j1, 0u, 1u);
+        assert(hist_st.frame_index == 1u);
+
         // Verify 4x4 matrix inversion on infinite Reverse-Z projection matrix.
         float inv_proj[16];
         assert(vein_invert_mat4_col_major(jit_proj, inv_proj) == 0);
@@ -449,6 +497,136 @@ int main(void) {
     assert(vein_gpu_configure_groundcover(NULL, NULL, NULL) != 0);
     assert(vein_gpu_configure_groundcover(NULL, NULL, &gc_desc) != 0);
 
+    // M9 uniform & bloom pyramid helper tests.
+    {
+        VeinCamera m9_cam;
+        memset(&m9_cam, 0, sizeof(m9_cam));
+        m9_cam.camera_pos_and_lod_scale[0] = 10.3f;
+        m9_cam.camera_pos_and_lod_scale[1] = 4.7f;
+        m9_cam.camera_pos_and_lod_scale[2] = -7.2f;
+        m9_cam.proj_params[2] = 0.25f;
+
+        VeinM9Uniforms m9_u;
+        vein_fill_m9_uniforms(&m9_u, &m9_cam, 5u, 1u, 1u, 0u);
+        assert(m9_u.origin_size[0][3] == VEIN_VOXEL_GI_SIZE_C0);
+        assert(m9_u.origin_size[1][3] == VEIN_VOXEL_GI_SIZE_C1);
+        // Cascade origins must snap cleanly to exact integer multiples of voxel size.
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            const float vs = m9_u.origin_size[c][3];
+            for (uint32_t a = 0u; a < 3u; ++a) {
+                const float q = m9_u.origin_size[c][a] / vs;
+                assert(fabsf(q - roundf(q)) < 1e-6f);
+            }
+        }
+        assert(m9_u.fog_params[0] >= 0.5f && m9_u.fog_params[1] > m9_u.fog_params[0]);
+        assert(m9_u.fog_params[2] > 0.0f && m9_u.fog_params[3] > 0.0f && m9_u.fog_params[3] <= 1.0f);
+        assert(m9_u.control[0] == 5u && m9_u.control[1] == 1u && m9_u.control[2] == 1u && m9_u.control[3] == 0u);
+
+        uint32_t bw[VEIN_BLOOM_MIP_COUNT], bh[VEIN_BLOOM_MIP_COUNT];
+        vein_compute_bloom_mip_sizes(1280u, 720u, bw, bh);
+        assert(bw[0] == 640u && bh[0] == 360u);
+        assert(bw[1] == 320u && bh[1] == 180u);
+        assert(bw[2] == 160u && bh[2] == 90u);
+        assert(bw[3] == 80u  && bh[3] == 45u);
+        vein_compute_bloom_mip_sizes(3u, 1u, bw, bh);
+        assert(bw[0] == 1u && bh[0] == 1u && bw[3] == 1u && bh[3] == 1u);
+
+        VeinBloomUniforms bu;
+        vein_fill_bloom_uniforms(&bu, 1280u, 720u, 640u, 360u, 1u);
+        assert(fabsf(bu.inv_source_size[0] - (1.0f / 1280.0f)) < 1e-7f);
+        assert(fabsf(bu.inv_source_size[1] - (1.0f / 720.0f)) < 1e-7f);
+        assert(bu.destination_size[0] == 640u);
+        assert((bu.destination_size[1] & VEIN_BLOOM_KARIS_FLAG) != 0u);
+        assert((bu.destination_size[1] & 0x7FFFFFFFu) == 360u);
+
+        VeinBloomUniforms bu_mip1;
+        vein_fill_bloom_uniforms(&bu_mip1, 640u, 360u, 320u, 180u, 0u);
+        assert(bu_mip1.destination_size[0] == 320u);
+        assert((bu_mip1.destination_size[1] & VEIN_BLOOM_KARIS_FLAG) == 0u);
+        assert(bu_mip1.destination_size[1] == 180u);
+
+        // Voxel GI lookup builder + upload validation unit tests.
+        uint32_t *lookup = (uint32_t *)malloc((size_t)VEIN_VOXEL_GI_CELLS * sizeof(uint32_t));
+        assert(lookup != NULL);
+
+        VeinCamera zero_cam;
+        memset(&zero_cam, 0, sizeof(zero_cam));
+        VeinM9Uniforms m9_zero;
+        vein_fill_m9_uniforms(&m9_zero, &zero_cam, 0u, 1u, 1u, 1u);
+        assert(m9_zero.origin_size[0][0] == -16.0f && m9_zero.origin_size[0][1] == -8.0f && m9_zero.origin_size[0][2] == -16.0f);
+        assert(m9_zero.origin_size[1][0] == -64.0f && m9_zero.origin_size[1][1] == -32.0f && m9_zero.origin_size[1][2] == -64.0f);
+
+        // Empty brick list clears all 262,144 cells to 0xFFFFFFFFu.
+        vein_build_voxel_gi_lookup(NULL, 0u, &m9_zero, lookup);
+        for (uint32_t i = 0u; i < VEIN_VOXEL_GI_CELLS; ++i) {
+            assert(lookup[i] == 0xFFFFFFFFu);
+        }
+
+        // Brick 0 at [0, 2)^3 (0.5m voxels) stamps 4x4x4 cells in cascade 0 and 1 cell in cascade 1.
+        // Brick 1 at [24, 26)^3 (outside cascade 0, inside cascade 1) stamps only cascade 1.
+        // Brick 2 has 0 occupancy and must be skipped.
+        VeinVoxelBrickHeader test_bricks[3];
+        memset(test_bricks, 0, sizeof(test_bricks));
+        test_bricks[0].occupancy_lo = 0x00000003u; // 2 occupied voxels
+        test_bricks[0].attribute_offset = 0u;
+        test_bricks[0].origin_x = 0.0f;
+        test_bricks[0].origin_y = 0.0f;
+        test_bricks[0].origin_z = 0.0f;
+        test_bricks[0].voxel_size = 0.5f;
+
+        test_bricks[1].occupancy_hi = 0x00000001u; // 1 occupied voxel
+        test_bricks[1].attribute_offset = 2u;
+        test_bricks[1].origin_x = 24.0f;
+        test_bricks[1].origin_y = 0.0f;
+        test_bricks[1].origin_z = 0.0f;
+        test_bricks[1].voxel_size = 0.5f;
+
+        test_bricks[2].occupancy_lo = 0u;
+        test_bricks[2].occupancy_hi = 0u;
+        test_bricks[2].origin_x = -4.0f;
+        test_bricks[2].origin_y = 0.0f;
+        test_bricks[2].origin_z = -4.0f;
+        test_bricks[2].voxel_size = 0.5f;
+
+        const uint64_t test_attrs[3] = { 1u, 2u, 3u };
+        assert(vein_validate_voxel_upload(test_bricks, 3u, test_attrs, 3u) == 0);
+        assert(vein_validate_voxel_upload(test_bricks, 3u, test_attrs, 2u) != 0);
+        assert(vein_validate_voxel_upload(NULL, 1u, test_attrs, 3u) != 0);
+        assert(vein_validate_voxel_upload(test_bricks, 0u, NULL, 0u) == 0);
+        assert(vein_gpu_upload_voxels(NULL, NULL, NULL, 0u, NULL, 0u) != 0);
+        assert(vein_gpu_upload_voxels(NULL, NULL, test_bricks, 3u, test_attrs, 3u) != 0);
+
+        vein_build_voxel_gi_lookup(test_bricks, 3u, &m9_zero, lookup);
+        uint32_t c0_brick0_count = 0u, c1_brick0_count = 0u;
+        uint32_t c0_brick1_count = 0u, c1_brick1_count = 0u;
+        uint32_t any_brick2_count = 0u;
+        for (uint32_t z = 0u; z < VEIN_VOXEL_GI_DEPTH; ++z) {
+            for (uint32_t y = 0u; y < VEIN_VOXEL_GI_DIM_XZ; ++y) {
+                for (uint32_t x = 0u; x < VEIN_VOXEL_GI_DIM_XZ; ++x) {
+                    const uint32_t v = lookup[x + y * 64u + z * 4096u];
+                    if (v == 0u) {
+                        if (z < 32u) ++c0_brick0_count; else ++c1_brick0_count;
+                    } else if (v == 1u) {
+                        if (z < 32u) ++c0_brick1_count; else ++c1_brick1_count;
+                    } else if (v == 2u) {
+                        ++any_brick2_count;
+                    } else {
+                        assert(v == 0xFFFFFFFFu);
+                    }
+                }
+            }
+        }
+        assert(c0_brick0_count == 64u && c1_brick0_count == 1u);
+        assert(c0_brick1_count == 0u && c1_brick1_count == 1u);
+        assert(any_brick2_count == 0u);
+        // Verify exact cell index for brick 0 in cascade 0 (32, 32, 16) and cascade 1 (32, 32, 48).
+        assert(lookup[32u + 32u * 64u + 16u * 4096u] == 0u);
+        assert(lookup[32u + 32u * 64u + 48u * 4096u] == 0u);
+        // Verify exact cell index for brick 1 in cascade 1: x=(24 - (-64))/2 = 44, z=32, y=32+16=48.
+        assert(lookup[44u + 32u * 64u + 48u * 4096u] == 1u);
+        free(lookup);
+    }
+
     // Null-guard API safety (no physical GPU required).
     VeinDeviceCaps caps;
     memset(&caps, 0, sizeof(caps));
@@ -494,13 +672,14 @@ int main(void) {
     }
 #endif
 
-    printf("Vein C23 GPU ABI, CSM, TAA/Halton, FP16->AgX & null-guard harness passed "
+    printf("Vein C23 GPU ABI, CSM, TAA/Halton, M9, FP16->AgX & null-guard harness passed "
            "(CullUniforms=%zuB ViewUniforms=%zuB HiZUniforms=%zuB SynthPbrUniforms=%zuB "
-           "ShadeUniforms=%zuB ScatterUniforms=%zuB TaaUniforms=%zuB ShaderBundleDesc=%zuB "
-           "Camera=%zuB Timings=%zuB)\n",
+           "ShadeUniforms=%zuB ScatterUniforms=%zuB TaaUniforms=%zuB M9Uniforms=%zuB "
+           "BloomUniforms=%zuB ShaderBundleDesc=%zuB Camera=%zuB Timings=%zuB)\n",
            sizeof(VeinCullUniforms), sizeof(VeinViewUniforms), sizeof(VeinHiZUniforms),
            sizeof(VeinSynthPbrUniforms), sizeof(VeinShadeUniforms),
-           sizeof(VeinScatterUniforms), sizeof(VeinTaaUniforms), sizeof(VeinShaderBundleDesc),
+           sizeof(VeinScatterUniforms), sizeof(VeinTaaUniforms), sizeof(VeinM9Uniforms),
+           sizeof(VeinBloomUniforms), sizeof(VeinShaderBundleDesc),
            sizeof(VeinCamera), sizeof(VeinFrameTimings));
     return 0;
 }

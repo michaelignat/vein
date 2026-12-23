@@ -20,6 +20,21 @@
 #define VEIN_SCATTER_MIN_SPECIES 5u
 #define VEIN_CULL_DYNAMIC_WORK_FLAG 0x80000000u
 
+#define VEIN_VOXEL_GI_DIM_XZ 64u
+#define VEIN_VOXEL_GI_DIM_Y 32u
+#define VEIN_VOXEL_GI_DEPTH 64u
+#define VEIN_VOXEL_GI_CELLS (VEIN_VOXEL_GI_DIM_XZ * VEIN_VOXEL_GI_DIM_XZ * VEIN_VOXEL_GI_DEPTH)
+#define VEIN_VOXEL_GI_SIZE_C0 0.5f
+#define VEIN_VOXEL_GI_SIZE_C1 2.0f
+#define VEIN_FROXEL_WIDTH 160u
+#define VEIN_FROXEL_HEIGHT 90u
+#define VEIN_FROXEL_DEPTH 64u
+#define VEIN_BLOOM_MIP_COUNT 4u
+#define VEIN_BLOOM_PASS_COUNT 7u
+#define VEIN_TAA_RESET_BIT 1u
+#define VEIN_TAA_BLOOM_BIT 2u
+#define VEIN_BLOOM_KARIS_FLAG 0x80000000u
+
 typedef struct VeinCsmCascades {
     float light_vp[VEIN_CSM_CASCADE_COUNT][16];
     float frustum_planes[VEIN_CSM_CASCADE_COUNT][24]; // 6 inward-facing unit planes per cascade
@@ -317,6 +332,31 @@ static inline void vein_normalize3(const float v[3], const float fallback[3], fl
         out[1] = fallback[1];
         out[2] = fallback[2];
     }
+}
+
+static inline void vein_resolve_sun_dir(const VeinCamera *camera, float out_dir[3]) {
+    const float default_sun_raw[3] = { 0.45f, 0.80f, 0.39f };
+    float default_sun[3];
+    vein_normalize3(default_sun_raw, default_sun_raw, default_sun);
+    if (!camera) {
+        out_dir[0] = default_sun[0];
+        out_dir[1] = default_sun[1];
+        out_dir[2] = default_sun[2];
+        return;
+    }
+    vein_normalize3(camera->sun_dir_and_intensity, default_sun, out_dir);
+}
+
+static inline void vein_resolve_cam_pos(const VeinCamera *camera, float out_pos[3]) {
+    if (!camera) {
+        out_pos[0] = 0.0f;
+        out_pos[1] = 0.0f;
+        out_pos[2] = 0.0f;
+        return;
+    }
+    out_pos[0] = camera->camera_pos_and_lod_scale[0];
+    out_pos[1] = camera->camera_pos_and_lod_scale[1];
+    out_pos[2] = camera->camera_pos_and_lod_scale[2];
 }
 
 // Texel-snapped 3-cascade Reverse-Z orthographic shadow projections ([near,20], [18,90], [81,400]).
@@ -617,12 +657,37 @@ typedef struct VeinTaaHistoryState {
     float prev_jitter[2];
     float prev_wind[4];
     float prev_time_sec;
+    float prev_sun_dir[3];
+    float prev_cam_pos[3];
 } VeinTaaHistoryState;
 
 static inline void vein_taa_history_reset(VeinTaaHistoryState *st) {
     st->valid = 0u;
     st->frame_index = 0u;
     st->last_scene = NULL;
+}
+
+static inline uint32_t vein_taa_should_reset(
+    const VeinTaaHistoryState *st,
+    const VeinCamera *camera,
+    const void *scene_key,
+    uint32_t debug_view
+) {
+    if (!st || !st->valid || st->last_scene != scene_key || debug_view != 0u) {
+        return 1u;
+    }
+    float cur_sun[3], cur_pos[3];
+    vein_resolve_sun_dir(camera, cur_sun);
+    vein_resolve_cam_pos(camera, cur_pos);
+    const float sun_dot = vein_dot3(cur_sun, st->prev_sun_dir);
+    const float dx = cur_pos[0] - st->prev_cam_pos[0];
+    const float dy = cur_pos[1] - st->prev_cam_pos[1];
+    const float dz = cur_pos[2] - st->prev_cam_pos[2];
+    const float disp_sq = dx * dx + dy * dy + dz * dz;
+    if (sun_dot < 0.9995f || disp_sq > 64.0f) {
+        return 1u;
+    }
+    return 0u;
 }
 
 static inline void vein_fill_taa_uniforms(
@@ -642,7 +707,7 @@ static inline void vein_fill_taa_uniforms(
     float cur_wind[4];
     vein_resolve_wind(camera, cur_wind);
 
-    const uint32_t reset = (!st->valid || st->last_scene != scene_key || debug_view != 0u) ? 1u : 0u;
+    const uint32_t reset = vein_taa_should_reset(st, camera, scene_key, debug_view);
     if (reset) {
         memcpy(out->prev_vp, active_vp, sizeof(out->prev_vp));
         out->jitter_uv[0] = cur_jitter[0];
@@ -675,7 +740,7 @@ static inline void vein_taa_history_commit(
     uint32_t taa_active
 ) {
     if (taa_active && debug_view == 0u) {
-        const uint32_t was_reset = (!st->valid || st->last_scene != scene_key) ? 1u : 0u;
+        const uint32_t was_reset = vein_taa_should_reset(st, camera, scene_key, debug_view);
         st->history_idx ^= 1u;
         st->valid = 1u;
         st->frame_index = was_reset ? 1u : (st->frame_index + 1u);
@@ -685,6 +750,8 @@ static inline void vein_taa_history_commit(
         st->prev_jitter[1] = cur_jitter[1];
         vein_resolve_wind(camera, st->prev_wind);
         st->prev_time_sec = camera->time_sec;
+        vein_resolve_sun_dir(camera, st->prev_sun_dir);
+        vein_resolve_cam_pos(camera, st->prev_cam_pos);
     } else {
         vein_taa_history_reset(st);
     }
@@ -813,6 +880,195 @@ static inline void vein_convert_hdr16f_to_agx_rgba8(
         out_rgba8[i * 4u + 2u] = (uint8_t)(sb * 255.0f + 0.5f);
         out_rgba8[i * 4u + 3u] = 255u;
     }
+}
+
+static inline void vein_fill_m9_uniforms(
+    VeinM9Uniforms *out,
+    const VeinCamera *camera,
+    uint32_t frame,
+    uint32_t enable_gi,
+    uint32_t enable_fog,
+    uint32_t reset
+) {
+    memset(out, 0, sizeof(*out));
+    const float cam_x = camera ? camera->camera_pos_and_lod_scale[0] : 0.0f;
+    const float cam_y = camera ? camera->camera_pos_and_lod_scale[1] : 0.0f;
+    const float cam_z = camera ? camera->camera_pos_and_lod_scale[2] : 0.0f;
+    const float sizes[2] = { VEIN_VOXEL_GI_SIZE_C0, VEIN_VOXEL_GI_SIZE_C1 };
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        const float vs = sizes[c];
+        const float half_xz = 0.5f * (float)VEIN_VOXEL_GI_DIM_XZ * vs;
+        const float half_y  = 0.5f * (float)VEIN_VOXEL_GI_DIM_Y * vs;
+        out->origin_size[c][0] = floorf((cam_x - half_xz) / vs) * vs;
+        out->origin_size[c][1] = floorf((cam_y - half_y) / vs) * vs;
+        out->origin_size[c][2] = floorf((cam_z - half_xz) / vs) * vs;
+        out->origin_size[c][3] = vs;
+    }
+    const float near_z = (camera && camera->proj_params[2] > 0.05f) ? camera->proj_params[2] : 0.5f;
+    out->fog_params[0] = fmaxf(near_z, 0.5f);
+    out->fog_params[1] = 160.0f;
+    out->fog_params[2] = 0.008f;
+    out->fog_params[3] = 0.85f;
+    out->control[0] = frame;
+    out->control[1] = enable_gi ? 1u : 0u;
+    out->control[2] = enable_fog ? 1u : 0u;
+    out->control[3] = reset ? 1u : 0u;
+}
+
+static inline void vein_compute_bloom_mip_sizes(
+    uint32_t width,
+    uint32_t height,
+    uint32_t out_w[VEIN_BLOOM_MIP_COUNT],
+    uint32_t out_h[VEIN_BLOOM_MIP_COUNT]
+) {
+    uint32_t w = width;
+    uint32_t h = height;
+    for (uint32_t i = 0u; i < VEIN_BLOOM_MIP_COUNT; ++i) {
+        w = (w > 1u) ? (w >> 1u) : 1u;
+        h = (h > 1u) ? (h >> 1u) : 1u;
+        out_w[i] = w;
+        out_h[i] = h;
+    }
+}
+
+static inline uint32_t vein_popcount_u32(uint32_t x) {
+    x = x - ((x >> 1u) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2u) & 0x33333333u);
+    return (((x + (x >> 4u)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24u;
+}
+
+static inline int32_t vein_validate_voxel_upload(
+    const VeinVoxelBrickHeader *bricks,
+    uint32_t brick_count,
+    const uint64_t *attrs,
+    uint32_t attr_count
+) {
+    if (brick_count == 0u) {
+        return (attr_count > 0u && !attrs) ? -1 : 0;
+    }
+    if (!bricks || (attr_count > 0u && !attrs)) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < brick_count; ++i) {
+        const uint64_t occ = (uint64_t)vein_popcount_u32(bricks[i].occupancy_lo) +
+                             (uint64_t)vein_popcount_u32(bricks[i].occupancy_hi);
+        if (occ > 0u && (uint64_t)bricks[i].attribute_offset + occ > (uint64_t)attr_count) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline void vein_build_voxel_gi_lookup(
+    const VeinVoxelBrickHeader *bricks,
+    uint32_t brick_count,
+    const VeinM9Uniforms *m9,
+    uint32_t *out_lookup_262144
+) {
+    if (!out_lookup_262144) {
+        return;
+    }
+    memset(out_lookup_262144, 0xFF, (size_t)VEIN_VOXEL_GI_CELLS * sizeof(uint32_t));
+    if (!bricks || brick_count == 0u || !m9) {
+        return;
+    }
+
+    const float dim_xz_f = (float)VEIN_VOXEL_GI_DIM_XZ;
+    const float dim_y_f = (float)VEIN_VOXEL_GI_DIM_Y;
+
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        const float orig_x = m9->origin_size[c][0];
+        const float orig_y = m9->origin_size[c][1];
+        const float orig_z = m9->origin_size[c][2];
+        const float vs = m9->origin_size[c][3];
+        if (!(vs > 0.0f)) {
+            continue;
+        }
+        const float inv_vs = 1.0f / vs;
+        const float max_wx = orig_x + dim_xz_f * vs;
+        const float max_wy = orig_y + dim_y_f * vs;
+        const float max_wz = orig_z + dim_xz_f * vs;
+        const uint32_t z_base = c * VEIN_VOXEL_GI_DIM_Y;
+
+        for (uint32_t b = 0u; b < brick_count; ++b) {
+            const VeinVoxelBrickHeader *br = &bricks[b];
+            if (!(br->voxel_size > 0.0f) || (br->occupancy_lo == 0u && br->occupancy_hi == 0u)) {
+                continue;
+            }
+            const float ext = 4.0f * br->voxel_size;
+            const float bmin_x = br->origin_x;
+            const float bmin_y = br->origin_y;
+            const float bmin_z = br->origin_z;
+            const float bmax_x = bmin_x + ext;
+            const float bmax_y = bmin_y + ext;
+            const float bmax_z = bmin_z + ext;
+
+            if (bmax_x <= orig_x || bmin_x >= max_wx ||
+                bmax_y <= orig_y || bmin_y >= max_wy ||
+                bmax_z <= orig_z || bmin_z >= max_wz) {
+                continue;
+            }
+
+            const float eps = 1e-4f * br->voxel_size;
+            const float fx0 = ceilf((bmin_x - orig_x) * inv_vs - 0.5f);
+            const float fx1 = floorf((bmax_x - eps - orig_x) * inv_vs - 0.5f);
+            const float fy0 = ceilf((bmin_y - orig_y) * inv_vs - 0.5f);
+            const float fy1 = floorf((bmax_y - eps - orig_y) * inv_vs - 0.5f);
+            const float fz0 = ceilf((bmin_z - orig_z) * inv_vs - 0.5f);
+            const float fz1 = floorf((bmax_z - eps - orig_z) * inv_vs - 0.5f);
+
+            const int32_t x0 = (fx0 < 0.0f) ? 0 : ((fx0 > dim_xz_f - 1.0f) ? (int32_t)VEIN_VOXEL_GI_DIM_XZ : (int32_t)fx0);
+            const int32_t x1 = (fx1 < 0.0f) ? -1 : ((fx1 > dim_xz_f - 1.0f) ? (int32_t)(VEIN_VOXEL_GI_DIM_XZ - 1u) : (int32_t)fx1);
+            const int32_t y0 = (fy0 < 0.0f) ? 0 : ((fy0 > dim_y_f - 1.0f) ? (int32_t)VEIN_VOXEL_GI_DIM_Y : (int32_t)fy0);
+            const int32_t y1 = (fy1 < 0.0f) ? -1 : ((fy1 > dim_y_f - 1.0f) ? (int32_t)(VEIN_VOXEL_GI_DIM_Y - 1u) : (int32_t)fy1);
+            const int32_t z0 = (fz0 < 0.0f) ? 0 : ((fz0 > dim_xz_f - 1.0f) ? (int32_t)VEIN_VOXEL_GI_DIM_XZ : (int32_t)fz0);
+            const int32_t z1 = (fz1 < 0.0f) ? -1 : ((fz1 > dim_xz_f - 1.0f) ? (int32_t)(VEIN_VOXEL_GI_DIM_XZ - 1u) : (int32_t)fz1);
+
+            uint32_t stamped_bounds = 0u;
+            for (int32_t iy = y0; iy <= y1; ++iy) {
+                const uint32_t tex_z = z_base + (uint32_t)iy;
+                const uint32_t z_off = tex_z * (VEIN_VOXEL_GI_DIM_XZ * VEIN_VOXEL_GI_DIM_XZ);
+                for (int32_t iz = z0; iz <= z1; ++iz) {
+                    const uint32_t yz_off = z_off + (uint32_t)iz * VEIN_VOXEL_GI_DIM_XZ;
+                    for (int32_t ix = x0; ix <= x1; ++ix) {
+                        out_lookup_262144[yz_off + (uint32_t)ix] = b;
+                        stamped_bounds = 1u;
+                    }
+                }
+            }
+
+            if (!stamped_bounds) {
+                const float fcx = floorf(((bmin_x + 0.5f * ext) - orig_x) * inv_vs);
+                const float fcy = floorf(((bmin_y + 0.5f * ext) - orig_y) * inv_vs);
+                const float fcz = floorf(((bmin_z + 0.5f * ext) - orig_z) * inv_vs);
+                if (fcx >= 0.0f && fcx < dim_xz_f &&
+                    fcy >= 0.0f && fcy < dim_y_f &&
+                    fcz >= 0.0f && fcz < dim_xz_f) {
+                    const uint32_t idx = (uint32_t)fcx +
+                                         (uint32_t)fcz * VEIN_VOXEL_GI_DIM_XZ +
+                                         (z_base + (uint32_t)fcy) * (VEIN_VOXEL_GI_DIM_XZ * VEIN_VOXEL_GI_DIM_XZ);
+                    if (out_lookup_262144[idx] == 0xFFFFFFFFu) {
+                        out_lookup_262144[idx] = b;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static inline void vein_fill_bloom_uniforms(
+    VeinBloomUniforms *out,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint32_t use_karis
+) {
+    out->inv_source_size[0] = 1.0f / (float)(src_w > 0u ? src_w : 1u);
+    out->inv_source_size[1] = 1.0f / (float)(src_h > 0u ? src_h : 1u);
+    out->destination_size[0] = dst_w > 0u ? dst_w : 1u;
+    const uint32_t clamped_h = (dst_h > 0u ? dst_h : 1u) & 0x7FFFFFFFu;
+    out->destination_size[1] = clamped_h | (use_karis ? VEIN_BLOOM_KARIS_FLAG : 0u);
 }
 
 #endif // VEIN_GPU_COMMON_H

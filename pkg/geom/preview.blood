@@ -70,6 +70,8 @@ struct PreviewRenderContext {
     fog_color: core.Vec3
     fog_density: f32
     fog_rho: f32
+    ground_y: f32
+    volumetric_fog: bool
     width: u32
     height: u32
     srgb_lut: Vec<f32>
@@ -101,6 +103,11 @@ const PREVIEW_EXPOSURE: f32 = 1.15
 const PREVIEW_MIE_G: f32 = 0.76
 const PREVIEW_FOG_FALLOFF: f32 = 0.045
 const PREVIEW_SCENE_FOG_DENSITY: f32 = 0.008
+const PREVIEW_VOL_START_M: f32 = 1.5
+const PREVIEW_VOL_MAX_DIST_M: f32 = 72.0
+const PREVIEW_VOL_STEPS: u32 = 16u32
+const PREVIEW_VOL_SIGMA_T: f32 = 0.0075
+const PREVIEW_BLOOM_MIX: f32 = 0.04
 
 @inline(always)
 priv fn preview_sat(x: f32) -> f32 {
@@ -359,14 +366,19 @@ priv fn preview_default_fog_color(sky_color: core.Vec3) -> core.Vec3 {
 }
 
 @inline(always)
-priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w: f32, inv_h: f32) -> core.Vec3 {
-    let rx = (((px.to_f32() + 0.5) * inv_w - basis.jitter_uv.x) * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
-    let ry = (1.0 - ((py.to_f32() + 0.5) * inv_h - basis.jitter_uv.y) * 2.0) * basis.tan_half_y
+priv fn preview_pixel_ray_dir_f(basis: PreviewCameraBasis, px_f: f32, py_f: f32, inv_w: f32, inv_h: f32) -> core.Vec3 {
+    let rx = (((px_f + 0.5) * inv_w - basis.jitter_uv.x) * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
+    let ry = (1.0 - ((py_f + 0.5) * inv_h - basis.jitter_uv.y) * 2.0) * basis.tan_half_y
     core.vec3_normalize(core.vec3(
         basis.forward.x + basis.right.x * rx + basis.up.x * ry,
         basis.forward.y + basis.right.y * rx + basis.up.y * ry,
         basis.forward.z + basis.right.z * rx + basis.up.z * ry,
     ))
+}
+
+@inline(always)
+priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w: f32, inv_h: f32) -> core.Vec3 {
+    preview_pixel_ray_dir_f(basis, px.to_f32(), py.to_f32(), inv_w, inv_h)
 }
 
 // ============================================================================
@@ -512,7 +524,7 @@ priv fn preview_sample_shadow_pcf(sm: PreviewShadowMap, world_pos: core.Vec3, su
     )
     let proj = preview_shadow_project(sm, sp)
     let size_f = sm.size.to_f32()
-    if proj.x < 0.0 || proj.x >= size_f || proj.y < 0.0 || proj.y >= size_f || proj.z <= 0.0 || proj.z >= 1.0 {
+    if !(proj.x >= 0.0 && proj.x < size_f && proj.y >= 0.0 && proj.y < size_f && proj.z > 0.0 && proj.z < 1.0) {
         return 1.0
     }
     let z_bias = (0.25 + 0.55 * slope) * sm.texel_world * sm.inv_span_z
@@ -544,8 +556,36 @@ priv fn preview_sample_shadow_pcf(sm: PreviewShadowMap, world_pos: core.Vec3, su
     lit * 0.25
 }
 
+/// Fast single-tap shadow visibility test for volumetric light-shaft raymarching.
+@inline(always)
+priv fn preview_sample_shadow_point(sm: PreviewShadowMap, world_pos: core.Vec3) -> f32 {
+    if !sm.enabled || sm.size == 0u32 {
+        return 1.0
+    }
+    let proj = preview_shadow_project(sm, world_pos)
+    let size_f = sm.size.to_f32()
+    if !(proj.x >= 0.0 && proj.x < size_f && proj.y >= 0.0 && proj.y < size_f && proj.z > 0.0) {
+        return 1.0
+    }
+    let tx = std.f32.floor(proj.x).to_u32()
+    let ty = std.f32.floor(proj.y).to_u32()
+    let idx = ty.to_u64() * sm.size.to_u64() + tx.to_u64()
+    let map_depth = sm.depth[idx]
+    let raw_vis: f32 = if proj.z >= 1.0 {
+        if map_depth >= 1.0 { 1.0 } else { 0.0 }
+    } else {
+        let z_bias = 0.5 * sm.texel_world * sm.inv_span_z
+        if proj.z - z_bias <= map_depth { 1.0 } else { 0.0 }
+    }
+    let inv_size = 1.0 / size_f
+    let nx = std.f32.abs(proj.x * inv_size * 2.0 - 1.0)
+    let ny = std.f32.abs(proj.y * inv_size * 2.0 - 1.0)
+    let border_fade = geom_smoothstep(0.88, 1.0, std.f32.max(nx, ny))
+    std.f32.lerp(raw_vis, 1.0, border_fade)
+}
+
 // ============================================================================
-// Atmosphere (Henyey-Greenstein g = 0.76 Mie In-Scattering + Analytic Height Fog)
+// Atmosphere (Physical Rayleigh + Mie + Ozone Sky & Analytic Height Fog)
 // ============================================================================
 
 @inline(always)
@@ -553,6 +593,80 @@ priv fn preview_henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g
     let k = std.f32.max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4)
     (1.0 - g2) / (12.56637061 * k * std.f32.sqrt(k))
+}
+
+@inline(always)
+priv fn preview_sky_channel_path(beta_ext: f32, m_view: f32, m_sun: f32) -> (f32, f32, f32) {
+    let tau_v = std.f32.min(beta_ext * m_view, 80.0)
+    let tau_s = std.f32.min(beta_ext * m_sun, 80.0)
+    let t_v = std.f32.exp(-tau_v)
+    let t_s = std.f32.exp(-tau_s)
+    let du = tau_v - tau_s
+    let path = if std.f32.abs(du) < 1.0e-4 {
+        m_view * t_v * (1.0 + 0.5 * du)
+    } else {
+        m_view * (t_s - t_v) / du
+    }
+    (std.f32.max(path, 0.0), t_v, t_s)
+}
+
+/// Exact analytic Rayleigh + Mie + Ozone single-scattering atmosphere matching Astra's M9
+/// physical sky (`r = (0.046, 0.108, 0.265)`, `b = 0.024`, `o = (0.003, 0.009, 0.0004)`,
+/// `m(v) = 1.0 / sqrt(max(v.y, 0.0)^2 + 0.0016)`, Henyey-Greenstein `g = 0.76`, soft solar disk).
+priv fn preview_eval_physical_sky(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3) -> core.Vec3 {
+    let sun_luma = 0.2126 * std.f32.max(sun_color.x, 0.0) +
+        0.7152 * std.f32.max(sun_color.y, 0.0) +
+        0.0722 * std.f32.max(sun_color.z, 0.0)
+    let twilight = geom_smoothstep(-0.12, 0.04, sun_dir.y)
+    let e_sun = (22.0 * (sun_luma / (sun_luma + 0.8)) + std.f32.min(sun_luma, 10.0) * 0.5) * twilight
+    let night_w = 1.0 - preview_sat(e_sun * 0.25)
+    if e_sun <= 1.0e-5 {
+        return core.vec3(0.012, 0.022, 0.040)
+    }
+
+    let r_r: f32 = 0.046
+    let r_g: f32 = 0.108
+    let r_b: f32 = 0.265
+    let mie_b: f32 = 0.024
+    let ext_r = r_r + mie_b + 0.003
+    let ext_g = r_g + mie_b + 0.009
+    let ext_b = r_b + mie_b + 0.0004
+
+    let vy = std.f32.max(rd.y, 0.0)
+    let sy = std.f32.max(sun_dir.y, 0.0)
+    let m_view = 1.0 / std.f32.sqrt(vy * vy + 0.0016)
+    let m_sun = 1.0 / std.f32.sqrt(sy * sy + 0.0016)
+
+    let cos_theta = std.f32.clamp(core.vec3_dot(rd, sun_dir), -1.0, 1.0)
+    let phase_r = (3.0 / (16.0 * std.f32.PI)) * (1.0 + cos_theta * cos_theta)
+    let phase_m = preview_henyey_greenstein(cos_theta, PREVIEW_MIE_G)
+
+    let (path_r, tv_r, ts_r) = preview_sky_channel_path(ext_r, m_view, m_sun)
+    let (path_g, tv_g, ts_g) = preview_sky_channel_path(ext_g, m_view, m_sun)
+    let (path_b, tv_b, ts_b) = preview_sky_channel_path(ext_b, m_view, m_sun)
+
+    let mie_scat = mie_b * 0.9 * phase_m
+    let scat_r = (r_r * phase_r + mie_scat) * path_r * e_sun
+    let scat_g = (r_g * phase_r + mie_scat) * path_g * e_sun
+    let scat_b = (r_b * phase_r + mie_scat) * path_b * e_sun
+
+    // Subtle isotropic multi-scattering fill so zenith and twilight skies stay luminous.
+    let ms_scale = e_sun * 0.028
+    let ms_r = r_r * (1.0 - tv_r) * ms_scale
+    let ms_g = r_g * (1.0 - tv_g) * ms_scale
+    let ms_b = r_b * (1.0 - tv_b) * ms_scale
+
+    // Soft golden solar disk + Mie aureole faded smoothly at the horizon for zero pitch seam.
+    let disk_fade = geom_smoothstep(-0.02, 0.03, rd.y)
+    let disk = geom_smoothstep(0.9985, 0.9997, cos_theta) * 14.0
+    let aureole = std.f32.pow(preview_sat(cos_theta), 128.0) * 1.1
+    let sun_term = (disk + aureole) * (e_sun * 0.05) * disk_fade
+
+    core.vec3(
+        scat_r + ms_r + ts_r * sun_term + 0.012 * night_w,
+        scat_g + ms_g + ts_g * sun_term + 0.022 * night_w,
+        scat_b + ms_b + ts_b * sun_term + 0.040 * night_w,
+    )
 }
 
 @inline(always)
@@ -574,24 +688,36 @@ priv fn preview_compute_fog_rho(eye_y: f32, ground_y: f32, fog_density: f32) -> 
 
 /// Shared Henyey-Greenstein Mie scattering + analytic exponential height-fog integral
 /// matching `shaders/shade_visibility.slang` (`applyAtmosphere`). Pass `dist < 0.0` for
-/// sky rays so horizon radiance matches distant fogged geometry seamlessly.
+/// sky rays so horizon radiance matches distant fogged geometry seamlessly. When
+/// `ctx.volumetric_fog` is true, integrates only the far tail beyond `PREVIEW_VOL_MAX_DIST_M`
+/// so `[0..PREVIEW_VOL_MAX_DIST_M]` is attenuated once by the shadowed volumetric march.
 @inline(always)
 priv fn preview_apply_atmosphere(base_color: core.Vec3, rd: core.Vec3, dist: f32, ctx: PreviewRenderContext) -> core.Vec3 {
     if ctx.fog_density <= 1.0e-6 {
         return base_color
     }
+    if ctx.volumetric_fog && dist >= 0.0 && dist <= PREVIEW_VOL_MAX_DIST_M {
+        return base_color
+    }
     let inscatter = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
-    let rho = ctx.fog_rho
-    let trans = if dist < 0.0 {
-        if rd.y > 0.0005 { std.f32.exp(-std.f32.min(rho / (PREVIEW_FOG_FALLOFF * rd.y), 80.0)) } else { 0.0 }
+    let (rho, seg_dist) = if ctx.volumetric_fog {
+        let start_y = ctx.basis.eye.y + rd.y * PREVIEW_VOL_MAX_DIST_M
+        let tail_rho = preview_compute_fog_rho(start_y, ctx.ground_y, ctx.fog_density)
+        let tail_dist = if dist < 0.0 { -1.0 } else { dist - PREVIEW_VOL_MAX_DIST_M }
+        (tail_rho, tail_dist)
     } else {
-        let x = PREVIEW_FOG_FALLOFF * rd.y * dist
+        (ctx.fog_rho, dist)
+    }
+    let trans = if seg_dist < 0.0 {
+        if rd.y > 1.0e-6 { std.f32.exp(-std.f32.min(rho / (PREVIEW_FOG_FALLOFF * rd.y), 80.0)) } else { 0.0 }
+    } else {
+        let x = PREVIEW_FOG_FALLOFF * rd.y * seg_dist
         let integral = if std.f32.abs(x) < 0.001 {
             1.0 - 0.5 * x
         } else {
             (1.0 - std.f32.exp(std.f32.clamp(-x, -80.0, 40.0))) / x
         }
-        let tau = std.f32.max(rho * dist * integral, 0.0)
+        let tau = std.f32.max(rho * seg_dist * integral, 0.0)
         std.f32.exp(-std.f32.min(tau, 80.0))
     }
     let inv_t = 1.0 - trans
@@ -602,29 +728,38 @@ priv fn preview_apply_atmosphere(base_color: core.Vec3, rd: core.Vec3, dist: f32
     )
 }
 
-/// Evaluates seamless Mie-scattered sky + horizon haze plus an earthy forest-moss studio
-/// ground disc with real PCF cast shadows and contact AO beneath single assets.
+/// Evaluates seamless physical Rayleigh + Mie + Ozone sky + horizon haze plus an earthy
+/// forest-moss studio ground disc with real PCF cast shadows and contact AO beneath single assets.
 priv fn preview_eval_background(
     rd: core.Vec3,
     ctx: PreviewRenderContext,
     ground: PreviewGroundBackdrop,
 ) -> core.Vec3 {
-    let horizon = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
-    let zenith = core.vec3(ctx.light.sky_color.x * 0.34, ctx.light.sky_color.y * 0.56, ctx.light.sky_color.z * 0.88)
-    let cos_sun = core.vec3_dot(rd, ctx.sun_dir)
-    let bg = if rd.y >= 0.0 {
-        let sky = if ctx.fog_density > 1.0e-6 {
-            let zenith_base = preview_vec3_lerp(core.vec3_scale(ctx.light.sky_color, 0.72), zenith, preview_sat(rd.y * 1.6))
-            preview_apply_atmosphere(zenith_base, rd, -1.0, ctx)
+    let nadir = core.vec3(
+        ctx.light.ground_color.x * 0.45 + 0.022,
+        ctx.light.ground_color.y * 0.50 + 0.030,
+        ctx.light.ground_color.z * 0.44 + 0.020,
+    )
+    let bg = if ctx.fog_density > 1.0e-6 {
+        if rd.y >= 0.0 {
+            let phys_sky = preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
+            preview_apply_atmosphere(phys_sky, rd, -1.0, ctx)
         } else {
-            let elev = preview_sat(rd.y * 2.4)
-            preview_vec3_lerp(horizon, zenith, 1.0 - (1.0 - elev) * (1.0 - elev))
+            let horizon = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
+            preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
         }
-        let sun_disc = geom_smoothstep(0.9972, 0.9995, cos_sun)
-        core.vec3_add(sky, core.vec3_scale(ctx.light.sun_color, sun_disc * 0.55))
+    } else if rd.y >= 0.0 {
+        preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
     } else {
-        let nadir = core.vec3(ctx.light.ground_color.x * 0.45 + 0.022, ctx.light.ground_color.y * 0.50 + 0.030, ctx.light.ground_color.z * 0.44 + 0.020)
-        preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
+        let h_len_sq = rd.x * rd.x + rd.z * rd.z
+        let h_rd = if h_len_sq > 1.0e-10 {
+            let inv_h = 1.0 / std.f32.sqrt(h_len_sq)
+            core.vec3(rd.x * inv_h, 0.0, rd.z * inv_h)
+        } else {
+            core.vec3(1.0, 0.0, 0.0)
+        }
+        let horizon_sky = preview_eval_physical_sky(h_rd, ctx.sun_dir, ctx.light.sun_color)
+        preview_vec3_lerp(horizon_sky, nadir, preview_sat(-rd.y * 3.8))
     }
 
     if ground.has_asset && rd.y < -1.0e-5 && ctx.basis.eye.y > ground.min_y {
@@ -771,6 +906,66 @@ priv fn preview_duff_height(x: f32, z: f32) -> f32 {
     fine_litter * 0.55 + needle_grain * 0.45
 }
 
+/// Shadow-aware multi-bounce forest canopy GI replacing flat constant ground fill:
+/// - Sky dome attenuated by canopy sky visibility,
+/// - Warm emerald-ochre sunlit ground bounce upward into shadowed tree undersides, logs, and boulders,
+/// - Deep emerald under-canopy occlusion when `shadow < 0.5` and `ao < 0.7` for dramatic sunlit vs pocket contrast.
+priv fn preview_eval_forest_bounce_gi(
+    n: core.Vec3,
+    eff_ao: f32,
+    shadow: f32,
+    direct_scale: f32,
+    is_foliage: bool,
+    ctx: PreviewRenderContext,
+) -> core.Vec3 {
+    let sky_up = preview_sat(n.y * 0.5 + 0.5)
+    let ground_down = 1.0 - sky_up
+    let sky_vis = std.f32.lerp(0.55, 1.0, shadow) * std.f32.lerp(0.45, 1.0, eff_ao)
+
+    let sky_irr = core.vec3_scale(ctx.light.sky_color, 0.54 * sky_up * (0.55 + 0.45 * sky_vis))
+
+    let sun_elev = preview_sat(ctx.sun_dir.y)
+    let bounce_albedo = core.vec3(
+        ctx.light.ground_color.x * 1.15 + 0.055,
+        ctx.light.ground_color.y * 1.25 + 0.068,
+        ctx.light.ground_color.z * 0.72 + 0.022,
+    )
+    let sun_bounce = preview_vec3_mul(
+        bounce_albedo,
+        core.vec3_scale(ctx.light.sun_color, sun_elev * std.f32.INV_PI * 0.24),
+    )
+    let bounce_vis = std.f32.lerp(0.40, 1.0, eff_ao) * (0.55 + 0.45 * sky_vis)
+    let ground_irr = core.vec3_scale(
+        core.vec3_add(core.vec3_scale(ctx.light.ground_color, 0.48), sun_bounce),
+        ground_down * bounce_vis,
+    )
+
+    let gi = core.vec3_add(sky_irr, ground_irr)
+
+    // Deep emerald under-canopy shadow pockets when shadow < 0.5 and ao < 0.7.
+    let sh_pocket = 1.0 - geom_smoothstep(0.0, 0.5, shadow)
+    let ao_pocket = 1.0 - geom_smoothstep(0.15, 0.7, eff_ao)
+    let pocket = sh_pocket * ao_pocket
+    if pocket > 1.0e-4 {
+        let emerald_atten = preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), core.vec3(0.42, 0.68, 0.56), pocket * 0.72)
+        gi = preview_vec3_mul(gi, emerald_atten)
+    }
+
+    if is_foliage {
+        let shade_w = (1.0 - direct_scale) * preview_sat(-n.y * 0.55 + 0.55)
+        let cool = core.vec3(
+            ctx.light.sky_color.x * 0.14,
+            ctx.light.sky_color.y * 0.26,
+            ctx.light.sky_color.z * 0.34,
+        )
+        gi = preview_vec3_lerp(gi, cool, shade_w * 0.62)
+        let canopy_bounce = core.vec3(0.022, 0.052, 0.016)
+        gi = core.vec3_add(gi, core.vec3_scale(canopy_bounce, sun_elev * (0.25 + 0.75 * shadow) * eff_ao))
+    }
+
+    gi
+}
+
 /// Shades a surface point using Vein's M7 visibility-buffer lighting model:
 /// world-space material micro-detail + analytical micro-normal bump perturbation,
 /// material + sub-material GGX microfacet BRDF (`D_GGX * Vis_SmithJointApprox * F_Schlick`),
@@ -898,12 +1093,26 @@ priv fn preview_shade_surface(
     let ndv = std.f32.max(core.vec3_dot(n, v), 1.0e-4)
     let ndl_raw = core.vec3_dot(n, ctx.sun_dir)
     let ndl = preview_sat(ndl_raw)
-    let geo_ndl = preview_sat(core.vec3_dot(geo_n, ctx.sun_dir))
-    let shadow = if ndl > 1.0e-4 {
-        preview_sample_shadow_pcf(ctx.shadow, world_pos, geo_n, geo_ndl)
+    let geo_ndl_raw = core.vec3_dot(geo_n, ctx.sun_dir)
+    let geo_ndl = preview_sat(geo_ndl_raw)
+    // Sample continuous canopy shadow visibility even when N.L <= 0 (with smooth upward/normal bias)
+    // so forest-bounce GI has no abrupt terminator crease across N.L = 0.
+    let canopy_vis = if ctx.shadow.enabled {
+        let neg_ndl = preview_sat(-geo_ndl_raw)
+        let sample_n = if neg_ndl > 1.0e-4 {
+            safe_normalize_up(core.vec3(
+                geo_n.x * (1.0 - 0.5 * neg_ndl),
+                std.f32.lerp(geo_n.y, 1.0, 0.65 * neg_ndl),
+                geo_n.z * (1.0 - 0.5 * neg_ndl),
+            ))
+        } else {
+            geo_n
+        }
+        preview_sample_shadow_pcf(ctx.shadow, world_pos, sample_n, geo_ndl)
     } else {
-        0.0
+        1.0
     }
+    let shadow = if ndl > 1.0e-4 { canopy_vis } else { 0.0 }
 
     // Guard half-vector normalize(L + V) against opposite-vector NaN.
     let h_raw = core.vec3_add(ctx.sun_dir, v)
@@ -935,15 +1144,8 @@ priv fn preview_shade_surface(
     }
 
     let sky_up = preview_sat(n.y * 0.5 + 0.5)
-    let hemi_base = preview_vec3_lerp(core.vec3_scale(ctx.light.ground_color, 0.65), core.vec3_scale(ctx.light.sky_color, 0.52), sky_up)
-    let hemi = if is_foliage {
-        let shade_w = (1.0 - direct_scale) * preview_sat(-n.y * 0.55 + 0.55)
-        let cool = core.vec3(ctx.light.sky_color.x * 0.16, ctx.light.sky_color.y * 0.24, ctx.light.sky_color.z * 0.36)
-        preview_vec3_lerp(hemi_base, cool, shade_w * 0.65)
-    } else {
-        hemi_base
-    }
-    let ambient = core.vec3_scale(preview_vec3_mul(albedo, hemi), eff_ao)
+    let gi_irr = preview_eval_forest_bounce_gi(n, eff_ao, canopy_vis, direct_scale, is_foliage, ctx)
+    let ambient = core.vec3_scale(preview_vec3_mul(albedo, gi_irr), eff_ao)
 
     let smooth_r = 1.0 - roughness
     let f_env = preview_f_schlick_roughness(ndv, f0, roughness)
@@ -952,7 +1154,7 @@ priv fn preview_shade_surface(
     let sheen = if mat_id == core.MAT_MOSS {
         let om = 1.0 - ndv
         let sheen_col = core.vec3(albedo.x * 0.45 + 0.012, albedo.y * 0.45 + 0.032, albedo.z * 0.45 + 0.006)
-        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(hemi, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), om * om * om * eff_ao)
+        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(gi_irr, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), om * om * om * eff_ao)
     } else {
         core.vec3_zero()
     }
@@ -1308,7 +1510,8 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
         fog_color: preview_default_fog_color(light.sky_color),
-        fog_density: 0.0, fog_rho: 0.0, width: width, height: height,
+        fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
     let pixel_count = width.to_u64() * height.to_u64()
@@ -1440,9 +1643,452 @@ priv fn preview_collect_visible_instances(
     draw_indices
 }
 
+// ============================================================================
+// 16-Step IGN-Jittered Volumetric Light Shafts (God Rays) + Depth-Aware Upsample
+// ============================================================================
+
+@inline(always)
+priv fn preview_ign(x: u32, y: u32) -> f32 {
+    let d = x.to_f32() * 0.06711056 + y.to_f32() * 0.00583715
+    let f = d - std.f32.floor(d)
+    let v = 52.9829189 * f
+    v - std.f32.floor(v)
+}
+
+@inline(always)
+priv fn preview_ray_hit_dist_f(
+    basis: PreviewCameraBasis,
+    px_f: f32,
+    py_f: f32,
+    inv_w: f32,
+    inv_h: f32,
+    z: f32,
+) -> f32 {
+    if z <= 1.0e-7 {
+        return PREVIEW_VOL_MAX_DIST_M
+    }
+    let rx = ((px_f + 0.5) * inv_w * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
+    let ry = (1.0 - (py_f + 0.5) * inv_h * 2.0) * basis.tan_half_y
+    let dist = (basis.near / z) * std.f32.sqrt(1.0 + rx * rx + ry * ry)
+    std.f32.min(dist, PREVIEW_VOL_MAX_DIST_M)
+}
+
+@inline(always)
+priv fn preview_ray_hit_dist(
+    basis: PreviewCameraBasis,
+    px: u32,
+    py: u32,
+    inv_w: f32,
+    inv_h: f32,
+    z: f32,
+) -> f32 {
+    preview_ray_hit_dist_f(basis, px.to_f32(), py.to_f32(), inv_w, inv_h, z)
+}
+
+priv fn preview_march_volumetric_ray(
+    ctx: PreviewRenderContext,
+    ground_y: f32,
+    rd: core.Vec3,
+    hit_dist: f32,
+    jitter: f32,
+) -> (core.Vec3, f32) {
+    let t_end = std.f32.min(hit_dist, PREVIEW_VOL_MAX_DIST_M)
+    if t_end <= PREVIEW_VOL_START_M + 0.05 {
+        return (core.vec3_zero(), 1.0)
+    }
+
+    let cos_theta = std.f32.clamp(core.vec3_dot(rd, ctx.sun_dir), -1.0, 1.0)
+    let hg = preview_henyey_greenstein(cos_theta, PREVIEW_MIE_G)
+    let sun_scat = core.vec3_scale(ctx.light.sun_color, hg * std.f32.INV_PI * 2.4)
+    let amb_scat = core.vec3_scale(
+        core.vec3_add(ctx.fog_color, core.vec3_scale(ctx.light.sky_color, 0.35)),
+        0.28,
+    )
+
+    let dt = (t_end - PREVIEW_VOL_START_M) / PREVIEW_VOL_STEPS.to_f32()
+    let eye = ctx.basis.eye
+    let ir: f32 = 0.0
+    let ig: f32 = 0.0
+    let ib: f32 = 0.0
+    let trans: f32 = 1.0
+
+    for s in 0u32..PREVIEW_VOL_STEPS {
+        if trans < 0.01 { break }
+        let t = PREVIEW_VOL_START_M + (s.to_f32() + jitter) * dt
+        let wp = core.vec3(eye.x + rd.x * t, eye.y + rd.y * t, eye.z + rd.z * t)
+        let alt = std.f32.max(wp.y - ground_y, 0.0)
+        let height_density = std.f32.exp(-PREVIEW_FOG_FALLOFF * alt)
+        let sigma_t = PREVIEW_VOL_SIGMA_T * height_density
+        let step_trans = std.f32.exp(-sigma_t * dt)
+        let vis = preview_sample_shadow_point(ctx.shadow, wp)
+
+        let weight = trans * (1.0 - step_trans)
+        ir += (sun_scat.x * vis + amb_scat.x) * weight
+        ig += (sun_scat.y * vis + amb_scat.y) * weight
+        ib += (sun_scat.z * vis + amb_scat.z) * weight
+        trans *= step_trans
+    }
+
+    (core.vec3(ir, ig, ib), trans)
+}
+
+/// Runs a half-resolution (quarter pixel count) 16-step IGN-jittered volumetric raymarch
+/// centered on `(2*vx + 0.5, 2*vy + 0.5)`, applies a 3x3 depth-weighted spatial blur to
+/// eliminate IGN stair-stepping, then composites `hdr = hdr * T + inscatter` using a
+/// symmetric-depth bilateral upsample with a direct-march fallback on sharp silhouettes.
+priv fn preview_apply_volumetric_godrays(
+    ctx: PreviewRenderContext,
+    ground_y: f32,
+    zbuf: [f32],
+    mut hdr: Vec<f32>,
+) {
+    if ctx.fog_density <= 1.0e-6 || ctx.width == 0u32 || ctx.height == 0u32 {
+        return
+    }
+    let vol_w = if ctx.width >= 2u32 { ctx.width / 2u32 } else { 1u32 }
+    let vol_h = if ctx.height >= 2u32 { ctx.height / 2u32 } else { 1u32 }
+    let vol_count = vol_w.to_u64() * vol_h.to_u64()
+    // Packed 5 floats per coarse cell: (inscatter_r, inscatter_g, inscatter_b, trans, hit_dist).
+    let vol_buf: Vec<f32> = Vec.filled(vol_count * 5u64, 0.0)
+
+    let inv_w = 1.0 / ctx.width.to_f32()
+    let inv_h = 1.0 / ctx.height.to_f32()
+    let max_xf = (ctx.width - 1u32).to_f32()
+    let max_yf = (ctx.height - 1u32).to_f32()
+    let w_u64 = ctx.width.to_u64()
+    let vw_u64 = vol_w.to_u64()
+
+    for vy in 0u32..vol_h {
+        let sy0 = if vy * 2u32 < ctx.height { vy * 2u32 } else { ctx.height - 1u32 }
+        let sy1 = if sy0 + 1u32 < ctx.height { sy0 + 1u32 } else { ctx.height - 1u32 }
+        let cy_f = std.f32.min((vy * 2u32).to_f32() + 0.5, max_yf)
+        let fine_row0 = sy0.to_u64() * w_u64
+        let fine_row1 = sy1.to_u64() * w_u64
+        let vol_row = vy.to_u64() * vw_u64
+        for vx in 0u32..vol_w {
+            let sx0 = if vx * 2u32 < ctx.width { vx * 2u32 } else { ctx.width - 1u32 }
+            let sx1 = if sx0 + 1u32 < ctx.width { sx0 + 1u32 } else { ctx.width - 1u32 }
+            let cx_f = std.f32.min((vx * 2u32).to_f32() + 0.5, max_xf)
+            let z00 = zbuf[fine_row0 + sx0.to_u64()]
+            let z10 = zbuf[fine_row0 + sx1.to_u64()]
+            let z01 = zbuf[fine_row1 + sx0.to_u64()]
+            let z11 = zbuf[fine_row1 + sx1.to_u64()]
+            let z = std.f32.max(std.f32.max(z00, z10), std.f32.max(z01, z11))
+            let hit_dist = preview_ray_hit_dist_f(ctx.basis, cx_f, cy_f, inv_w, inv_h, z)
+            let rd = preview_pixel_ray_dir_f(ctx.basis, cx_f, cy_f, inv_w, inv_h)
+            let jitter = preview_ign(vx, vy)
+            let (inscatter, trans) = preview_march_volumetric_ray(ctx, ground_y, rd, hit_dist, jitter)
+            let vo = (vol_row + vx.to_u64()) * 5u64
+            vol_buf[vo] = inscatter.x
+            vol_buf[vo + 1u64] = inscatter.y
+            vol_buf[vo + 2u64] = inscatter.z
+            vol_buf[vo + 3u64] = trans
+            vol_buf[vo + 4u64] = hit_dist
+        }
+    }
+
+    // Fast 3x3 depth-weighted spatial blur on the half-res volumetric buffer to erase IGN noise.
+    let blur_buf: Vec<f32> = Vec.filled(vol_count * 5u64, 0.0)
+    let max_vx_i = vol_w.to_i32() - 1
+    let max_vy_i = vol_h.to_i32() - 1
+    for vy in 0u32..vol_h {
+        let vy_i = vy.to_i32()
+        let vol_row = vy.to_u64() * vw_u64
+        for vx in 0u32..vol_w {
+            let vx_i = vx.to_i32()
+            let c_off = (vol_row + vx.to_u64()) * 5u64
+            let dc = vol_buf[c_off + 4u64]
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            let st: f32 = 0.0
+            let w_sum: f32 = 0.0
+            for oy_u in 0u32..3u32 {
+                let oy = oy_u.to_i32() - 1
+                let ny = if vy_i + oy < 0 { 0 } else if vy_i + oy > max_vy_i { max_vy_i } else { vy_i + oy }
+                let wy_s: f32 = if oy == 0 { 2.0 } else { 1.0 }
+                let n_row = ny.to_u64() * vw_u64
+                for ox_u in 0u32..3u32 {
+                    let ox = ox_u.to_i32() - 1
+                    let nx = if vx_i + ox < 0 { 0 } else if vx_i + ox > max_vx_i { max_vx_i } else { vx_i + ox }
+                    let wx_s: f32 = if ox == 0 { 2.0 } else { 1.0 }
+                    let n_off = (n_row + nx.to_u64()) * 5u64
+                    let dn = vol_buf[n_off + 4u64]
+                    let rel_dz = std.f32.abs(dn - dc) / std.f32.max(std.f32.max(dn, dc), 1.0)
+                    let w = (wx_s * wy_s) / (1.0 + rel_dz * rel_dz * 128.0)
+                    sr += vol_buf[n_off] * w
+                    sg += vol_buf[n_off + 1u64] * w
+                    sb += vol_buf[n_off + 2u64] * w
+                    st += vol_buf[n_off + 3u64] * w
+                    w_sum += w
+                }
+            }
+            let inv_ws = 1.0 / std.f32.max(w_sum, 1.0e-6)
+            blur_buf[c_off] = sr * inv_ws
+            blur_buf[c_off + 1u64] = sg * inv_ws
+            blur_buf[c_off + 2u64] = sb * inv_ws
+            blur_buf[c_off + 3u64] = st * inv_ws
+            blur_buf[c_off + 4u64] = dc
+        }
+    }
+
+    let max_hx = (vol_w - 1u32).to_f32()
+    let max_hy = (vol_h - 1u32).to_f32()
+    for py in 0u32..ctx.height {
+        let hy = std.f32.clamp((py.to_f32() - 0.5) * 0.5, 0.0, max_hy)
+        let vy0 = std.f32.floor(hy).to_u32()
+        let vy1 = if vy0 + 1u32 < vol_h { vy0 + 1u32 } else { vol_h - 1u32 }
+        let ty = preview_sat(hy - vy0.to_f32())
+        let fine_row = py.to_u64() * w_u64
+        let vrow0 = vy0.to_u64() * vw_u64
+        let vrow1 = vy1.to_u64() * vw_u64
+        for px in 0u32..ctx.width {
+            let pidx = fine_row + px.to_u64()
+            let fine_dist = preview_ray_hit_dist(ctx.basis, px, py, inv_w, inv_h, zbuf[pidx])
+            let hx = std.f32.clamp((px.to_f32() - 0.5) * 0.5, 0.0, max_hx)
+            let vx0 = std.f32.floor(hx).to_u32()
+            let vx1 = if vx0 + 1u32 < vol_w { vx0 + 1u32 } else { vol_w - 1u32 }
+            let tx = preview_sat(hx - vx0.to_f32())
+
+            let offs: [u64; 4] = [
+                (vrow0 + vx0.to_u64()) * 5u64,
+                (vrow0 + vx1.to_u64()) * 5u64,
+                (vrow1 + vx0.to_u64()) * 5u64,
+                (vrow1 + vx1.to_u64()) * 5u64,
+            ]
+            let bws: [f32; 4] = [
+                (1.0 - tx) * (1.0 - ty),
+                tx * (1.0 - ty),
+                (1.0 - tx) * ty,
+                tx * ty,
+            ]
+
+            let sr: f32 = 0.0
+            let sg: f32 = 0.0
+            let sb: f32 = 0.0
+            let st: f32 = 0.0
+            let w_sum: f32 = 0.0
+            let best_dz: f32 = 1.0e30
+            let best_off = offs[0]
+            for k in 0u64..4u64 {
+                let o = offs[k]
+                let dc = blur_buf[o + 4u64]
+                let rel_dz = std.f32.abs(fine_dist - dc) / std.f32.max(std.f32.max(fine_dist, dc), 1.0)
+                if rel_dz < best_dz {
+                    best_dz = rel_dz
+                    best_off = o
+                }
+                let w = bws[k] / (1.0 + rel_dz * rel_dz * 64.0)
+                sr += blur_buf[o] * w
+                sg += blur_buf[o + 1u64] * w
+                sb += blur_buf[o + 2u64] * w
+                st += blur_buf[o + 3u64] * w
+                w_sum += w
+            }
+            let (ir, ig, ib, tr) = if best_dz > 0.25 {
+                let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
+                let (direct_in, direct_tr) = preview_march_volumetric_ray(ctx, ground_y, rd, fine_dist, preview_ign(px, py))
+                (direct_in.x, direct_in.y, direct_in.z, direct_tr)
+            } else if w_sum > 1.0e-6 {
+                let inv_ws = 1.0 / w_sum
+                (sr * inv_ws, sg * inv_ws, sb * inv_ws, st * inv_ws)
+            } else {
+                (blur_buf[best_off], blur_buf[best_off + 1u64], blur_buf[best_off + 2u64], blur_buf[best_off + 3u64])
+            }
+            let ho = pidx * 3u64
+            hdr[ho] = hdr[ho] * tr + ir
+            hdr[ho + 1u64] = hdr[ho + 1u64] * tr + ig
+            hdr[ho + 2u64] = hdr[ho + 2u64] * tr + ib
+        }
+    }
+}
+
+// ============================================================================
+// Energy-Conserving Karis-Weighted 4-Mip Physical Bloom (Linear HDR)
+// ============================================================================
+
+@inline(always)
+priv fn preview_hdr_sanitize(x: f32) -> f32 {
+    if x == x && x > 0.0 && x < 1.0e20 { x } else { 0.0 }
+}
+
+@inline(always)
+priv fn preview_bloom_fetch_rgb(buf: [f32], w: u32, h: u32, x: i32, y: i32) -> core.Vec3 {
+    let cx = if x < 0 { 0u32 } else if x >= w.to_i32() { w - 1u32 } else { x.to_u32() }
+    let cy = if y < 0 { 0u32 } else if y >= h.to_i32() { h - 1u32 } else { y.to_u32() }
+    let off = (cy.to_u64() * w.to_u64() + cx.to_u64()) * 3u64
+    core.vec3(buf[off], buf[off + 1u64], buf[off + 2u64])
+}
+
+@inline(always)
+priv fn preview_bloom_sample_bilinear(buf: [f32], w: u32, h: u32, u: f32, v: f32) -> core.Vec3 {
+    let fx = std.f32.floor(u)
+    let fy = std.f32.floor(v)
+    let x0 = fx.to_i32()
+    let y0 = fy.to_i32()
+    let tx = u - fx
+    let ty = v - fy
+    let c00 = preview_bloom_fetch_rgb(buf, w, h, x0, y0)
+    let c10 = preview_bloom_fetch_rgb(buf, w, h, x0 + 1, y0)
+    let c01 = preview_bloom_fetch_rgb(buf, w, h, x0, y0 + 1)
+    let c11 = preview_bloom_fetch_rgb(buf, w, h, x0 + 1, y0 + 1)
+    let top = preview_vec3_lerp(c00, c10, tx)
+    let bot = preview_vec3_lerp(c01, c11, tx)
+    preview_vec3_lerp(top, bot, ty)
+}
+
+@inline(always)
+priv fn preview_bloom_sample_tent(buf: [f32], w: u32, h: u32, u: f32, v: f32) -> core.Vec3 {
+    let c00 = preview_bloom_sample_bilinear(buf, w, h, u - 1.0, v - 1.0)
+    let c10 = preview_bloom_sample_bilinear(buf, w, h, u,       v - 1.0)
+    let c20 = preview_bloom_sample_bilinear(buf, w, h, u + 1.0, v - 1.0)
+    let c01 = preview_bloom_sample_bilinear(buf, w, h, u - 1.0, v)
+    let c11 = preview_bloom_sample_bilinear(buf, w, h, u,       v)
+    let c21 = preview_bloom_sample_bilinear(buf, w, h, u + 1.0, v)
+    let c02 = preview_bloom_sample_bilinear(buf, w, h, u - 1.0, v + 1.0)
+    let c12 = preview_bloom_sample_bilinear(buf, w, h, u,       v + 1.0)
+    let c22 = preview_bloom_sample_bilinear(buf, w, h, u + 1.0, v + 1.0)
+    let inv16: f32 = 1.0 / 16.0
+    core.vec3(
+        (c00.x + 2.0 * c10.x + c20.x + 2.0 * c01.x + 4.0 * c11.x + 2.0 * c21.x + c02.x + 2.0 * c12.x + c22.x) * inv16,
+        (c00.y + 2.0 * c10.y + c20.y + 2.0 * c01.y + 4.0 * c11.y + 2.0 * c21.y + c02.y + 2.0 * c12.y + c22.y) * inv16,
+        (c00.z + 2.0 * c10.z + c20.z + 2.0 * c01.z + 4.0 * c11.z + 2.0 * c21.z + c02.z + 2.0 * c12.z + c22.z) * inv16,
+    )
+}
+
+priv fn preview_bloom_downsample_karis(src: [f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(dw.to_u64() * dh.to_u64() * 3u64, 0.0)
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    let dw_u64 = dw.to_u64()
+    for dy in 0u32..dh {
+        let v = (dy.to_f32() + 0.5) * sy_scale - 0.5
+        let row = dy.to_u64() * dw_u64
+        for dx in 0u32..dw {
+            let u = (dx.to_f32() + 0.5) * sx_scale - 0.5
+            let c0 = preview_bloom_sample_bilinear(src, sw, sh, u - 0.5, v - 0.5)
+            let c1 = preview_bloom_sample_bilinear(src, sw, sh, u + 0.5, v - 0.5)
+            let c2 = preview_bloom_sample_bilinear(src, sw, sh, u - 0.5, v + 0.5)
+            let c3 = preview_bloom_sample_bilinear(src, sw, sh, u + 0.5, v + 0.5)
+            let w0 = 1.0 / (1.0 + 0.2126 * c0.x + 0.7152 * c0.y + 0.0722 * c0.z)
+            let w1 = 1.0 / (1.0 + 0.2126 * c1.x + 0.7152 * c1.y + 0.0722 * c1.z)
+            let w2 = 1.0 / (1.0 + 0.2126 * c2.x + 0.7152 * c2.y + 0.0722 * c2.z)
+            let w3 = 1.0 / (1.0 + 0.2126 * c3.x + 0.7152 * c3.y + 0.0722 * c3.z)
+            let inv_w = 1.0 / std.f32.max(w0 + w1 + w2 + w3, 1.0e-5)
+            let off = (row + dx.to_u64()) * 3u64
+            dst[off] = (c0.x * w0 + c1.x * w1 + c2.x * w2 + c3.x * w3) * inv_w
+            dst[off + 1u64] = (c0.y * w0 + c1.y * w1 + c2.y * w2 + c3.y * w3) * inv_w
+            dst[off + 2u64] = (c0.z * w0 + c1.z * w1 + c2.z * w2 + c3.z * w3) * inv_w
+        }
+    }
+    dst
+}
+
+priv fn preview_bloom_downsample_box(src: [f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(dw.to_u64() * dh.to_u64() * 3u64, 0.0)
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    let dw_u64 = dw.to_u64()
+    for dy in 0u32..dh {
+        let v = (dy.to_f32() + 0.5) * sy_scale - 0.5
+        let row = dy.to_u64() * dw_u64
+        for dx in 0u32..dw {
+            let u = (dx.to_f32() + 0.5) * sx_scale - 0.5
+            let c0 = preview_bloom_sample_bilinear(src, sw, sh, u - 0.5, v - 0.5)
+            let c1 = preview_bloom_sample_bilinear(src, sw, sh, u + 0.5, v - 0.5)
+            let c2 = preview_bloom_sample_bilinear(src, sw, sh, u - 0.5, v + 0.5)
+            let c3 = preview_bloom_sample_bilinear(src, sw, sh, u + 0.5, v + 0.5)
+            let off = (row + dx.to_u64()) * 3u64
+            dst[off] = (c0.x + c1.x + c2.x + c3.x) * 0.25
+            dst[off + 1u64] = (c0.y + c1.y + c2.y + c3.y) * 0.25
+            dst[off + 2u64] = (c0.z + c1.z + c2.z + c3.z) * 0.25
+        }
+    }
+    dst
+}
+
+priv fn preview_bloom_upsample_tent_blend(coarse: [f32], cw: u32, ch: u32, mut fine: Vec<f32>, fw: u32, fh: u32) {
+    let sx_scale = cw.to_f32() / fw.to_f32()
+    let sy_scale = ch.to_f32() / fh.to_f32()
+    let fw_u64 = fw.to_u64()
+    for fy in 0u32..fh {
+        let v = (fy.to_f32() + 0.5) * sy_scale - 0.5
+        let row = fy.to_u64() * fw_u64
+        for fx in 0u32..fw {
+            let u = (fx.to_f32() + 0.5) * sx_scale - 0.5
+            let up = preview_bloom_sample_tent(coarse, cw, ch, u, v)
+            let off = (row + fx.to_u64()) * 3u64
+            fine[off] = std.f32.lerp(fine[off], up.x, 0.5)
+            fine[off + 1u64] = std.f32.lerp(fine[off + 1u64], up.y, 0.5)
+            fine[off + 2u64] = std.f32.lerp(fine[off + 2u64], up.z, 0.5)
+        }
+    }
+}
+
+/// Runs an energy-conserving 4-mip physical bloom pyramid (`1/2 -> 1/4 -> 1/8 -> 1/16`)
+/// with Karis firefly suppression on mip 0 -> 1, plain box averaging on mips 1..3,
+/// normalized `lerp(fine, tent, 0.5)` upsampling, and `lerp(hdr, bloom, 0.04)` compositing
+/// matching `shaders/post_bloom.slang` + `shaders/taa_resolve.slang`.
+priv fn preview_apply_karis_bloom(width: u32, height: u32, mut hdr: Vec<f32>) {
+    let n_floats = width.to_u64() * height.to_u64() * 3u64
+    if width < 2u32 || height < 2u32 || hdr.len() < n_floats {
+        return
+    }
+    // Sanitize HDR values once up front so mip pyramid fetches never repeat NaN/negative guards.
+    for i in 0..n_floats {
+        hdr[i] = preview_hdr_sanitize(hdr[i])
+    }
+
+    let w1 = if width / 2u32 > 0u32 { width / 2u32 } else { 1u32 }
+    let h1 = if height / 2u32 > 0u32 { height / 2u32 } else { 1u32 }
+    let w2 = if w1 / 2u32 > 0u32 { w1 / 2u32 } else { 1u32 }
+    let h2 = if h1 / 2u32 > 0u32 { h1 / 2u32 } else { 1u32 }
+    let w3 = if w2 / 2u32 > 0u32 { w2 / 2u32 } else { 1u32 }
+    let h3 = if h2 / 2u32 > 0u32 { h2 / 2u32 } else { 1u32 }
+    let w4 = if w3 / 2u32 > 0u32 { w3 / 2u32 } else { 1u32 }
+    let h4 = if h3 / 2u32 > 0u32 { h3 / 2u32 } else { 1u32 }
+
+    let mip1 = preview_bloom_downsample_karis(hdr, width, height, w1, h1)
+    let mip2 = preview_bloom_downsample_box(mip1, w1, h1, w2, h2)
+    let mip3 = preview_bloom_downsample_box(mip2, w2, h2, w3, h3)
+    let mip4 = preview_bloom_downsample_box(mip3, w3, h3, w4, h4)
+
+    preview_bloom_upsample_tent_blend(mip4, w4, h4, mut mip3, w3, h3)
+    preview_bloom_upsample_tent_blend(mip3, w3, h3, mut mip2, w2, h2)
+    preview_bloom_upsample_tent_blend(mip2, w2, h2, mut mip1, w1, h1)
+
+    let sx_scale = w1.to_f32() / width.to_f32()
+    let sy_scale = h1.to_f32() / height.to_f32()
+    let w_u64 = width.to_u64()
+    for py in 0u32..height {
+        let v = (py.to_f32() + 0.5) * sy_scale - 0.5
+        let row = py.to_u64() * w_u64
+        for px in 0u32..width {
+            let u = (px.to_f32() + 0.5) * sx_scale - 0.5
+            let bl = preview_bloom_sample_tent(mip1, w1, h1, u, v)
+            let ho = (row + px.to_u64()) * 3u64
+            hdr[ho] = std.f32.lerp(hdr[ho], bl.x, PREVIEW_BLOOM_MIX)
+            hdr[ho + 1u64] = std.f32.lerp(hdr[ho + 1u64], bl.y, PREVIEW_BLOOM_MIX)
+            hdr[ho + 2u64] = std.f32.lerp(hdr[ho + 2u64], bl.z, PREVIEW_BLOOM_MIX)
+        }
+    }
+}
+
+priv fn preview_finish_scene_hdr(
+    ctx: PreviewRenderContext,
+    ground_y: f32,
+    zbuf: [f32],
+    mut hdr: Vec<f32>,
+) -> Vec<u8> {
+    preview_apply_volumetric_godrays(ctx, ground_y, zbuf, mut hdr)
+    preview_apply_karis_bloom(ctx.width, ctx.height, mut hdr)
+    preview_tonemap_hdr_to_rgba(hdr, ctx.width.to_u64() * ctx.height.to_u64(), 1.0)
+}
+
 /// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
 /// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
-/// GGX microfacet shading + backlit foliage SSS, and seamless Henyey-Greenstein Mie height fog.
+/// GGX microfacet shading + forest canopy bounce GI + backlit foliage SSS, physical sky,
+/// 12-step volumetric light shafts, Karis 4-mip physical bloom, and AgX + IEC sRGB output.
 pub fn render_scene_preview(
     meshes: [RawMesh],
     instances: [PreviewInstance],
@@ -1463,6 +2109,7 @@ pub fn render_scene_preview(
         fog_color: fog_color,
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: ground_y, volumetric_fog: true,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -1479,12 +2126,13 @@ pub fn render_scene_preview(
         preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut hdr, mut zbuf)
     }
     preview_fill_background_hdr(ctx, no_disc, zbuf, mut hdr)
-    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
+    preview_finish_scene_hdr(ctx, ground_y, zbuf, mut hdr)
 }
 
 /// Renders a multi-instance scene with zero-mean centered rotated-grid sub-pixel anti-aliasing
 /// (`samples` clamped to `1..=4`). Reuses a single 512x512 shadow map across all sub-pixel
-/// passes, accumulates linear-HDR radiance per sample, and applies AgX + IEC sRGB once at the end.
+/// passes, accumulates linear-HDR radiance per sample, then applies volumetric light shafts,
+/// Karis 4-mip bloom, and AgX + IEC sRGB once on the resolved HDR buffer.
 pub fn render_scene_preview_aa(
     meshes: [RawMesh],
     instances: [PreviewInstance],
@@ -1510,6 +2158,7 @@ pub fn render_scene_preview_aa(
         fog_color: fog_color,
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(base_basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: ground_y, volumetric_fog: true,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -1518,6 +2167,7 @@ pub fn render_scene_preview_aa(
     let accum_hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let sample_hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let resolved_z: Vec<f32> = Vec.filled(pixel_count, 0.0)
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
     let inv_w = 1.0 / width.to_f32()
     let inv_h = 1.0 / height.to_f32()
@@ -1543,6 +2193,9 @@ pub fn render_scene_preview_aa(
                     accum_hdr[ho] += sample_hdr[ho]
                     accum_hdr[ho + 1u64] += sample_hdr[ho + 1u64]
                     accum_hdr[ho + 2u64] += sample_hdr[ho + 2u64]
+                    if zbuf[pidx] > resolved_z[pidx] {
+                        resolved_z[pidx] = zbuf[pidx]
+                    }
                     zbuf[pidx] = 0.0
                 } else {
                     let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
@@ -1555,7 +2208,12 @@ pub fn render_scene_preview_aa(
         }
     }
 
-    preview_tonemap_hdr_to_rgba(accum_hdr, pixel_count, 1.0 / n_samples.to_f32())
+    let inv_n = 1.0 / n_samples.to_f32()
+    for i in 0..(pixel_count * 3u64) {
+        accum_hdr[i] *= inv_n
+    }
+    ctx.basis = preview_make_camera_basis(cam, width, height)
+    preview_finish_scene_hdr(ctx, ground_y, resolved_z, mut accum_hdr)
 }
 
 /// Renders a cooked 64v/124t meshlet `CookedMesh` directly from 24-byte `ClusterVertex`
@@ -1610,7 +2268,8 @@ pub fn render_cooked_mesh_preview(
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
         fog_color: preview_default_fog_color(light.sky_color),
-        fog_density: 0.0, fog_rho: 0.0, width: width, height: height,
+        fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
     let pixel_count = width.to_u64() * height.to_u64()
@@ -1803,7 +2462,8 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
         fog_color: preview_default_fog_color(light.sky_color),
-        fog_density: 0.0, fog_rho: 0.0, width: width, height: height, srgb_lut: srgb_lut,
+        fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        width: width, height: height, srgb_lut: srgb_lut,
     }
     let ground = preview_ground_from_aabb(vox_box, has_vox)
     for py in 0..height {

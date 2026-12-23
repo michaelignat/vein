@@ -9,8 +9,12 @@ test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
     assert std.mem.align_of<NativeCamera>() == 4u64
     assert std.mem.size_of<NativeShaderBlob>() == 16u64
     assert std.mem.align_of<NativeShaderBlob>() == 8u64
-    assert std.mem.size_of<NativeShaderBundleDesc>() == 144u64
+    assert std.mem.size_of<NativeShaderBundleDesc>() == 240u64
     assert std.mem.align_of<NativeShaderBundleDesc>() == 8u64
+    assert std.mem.size_of<NativeGroundcoverSpecies>() == 16u64
+    assert std.mem.align_of<NativeGroundcoverSpecies>() == 4u64
+    assert std.mem.size_of<NativeGroundcoverDesc>() == 56u64
+    assert std.mem.align_of<NativeGroundcoverDesc>() == 8u64
     assert std.mem.size_of<NativeSceneUploadDesc>() == 80u64
     assert std.mem.align_of<NativeSceneUploadDesc>() == 8u64
 }
@@ -19,6 +23,7 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
     provide { VeinGpuFfi } {
         let caps = native_device_caps_empty()
         let bundle = native_shader_bundle_empty()
+        let groundcover = native_groundcover_desc_empty()
         let upload = native_scene_upload_empty()
         let cam = native_camera_empty()
         let timings = native_frame_timings_empty()
@@ -28,6 +33,7 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
         VeinGpuFfi.destroy_scene(.None, .None)
         assert VeinGpuFfi.query_caps(.None, mut caps) != 0i32
         assert VeinGpuFfi.load_shaders(.None, bundle) != 0i32
+        assert VeinGpuFfi.configure_groundcover(.None, .None, groundcover) != 0i32
         let uploaded = VeinGpuFfi.upload_scene(.None, upload)
         assert match uploaded {
             .None => true
@@ -82,6 +88,16 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
             cam,
             0xFFFF_FFFFu32,
             0xFFFF_FFFFu32,
+            NATIVE_DEBUG_SHADED,
+            mut px,
+            mut timings,
+        ) == -1i32
+        assert render_headless_checked(
+            .None,
+            .None,
+            cam,
+            65536u32,
+            65536u32,
             NATIVE_DEBUG_SHADED,
             mut px,
             mut timings,
