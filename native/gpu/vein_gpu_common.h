@@ -113,6 +113,23 @@ static inline void vein_fill_cull_uniforms(
     out->emit_indexed_fallback = emit_indexed_fallback;
 }
 
+static inline void vein_resolve_wind(const VeinCamera *camera, float out_wind[4]) {
+    float len_sq = camera->wind_dir[0] * camera->wind_dir[0] +
+                   camera->wind_dir[1] * camera->wind_dir[1] +
+                   camera->wind_dir[2] * camera->wind_dir[2];
+    if (len_sq > 1e-8f) {
+        out_wind[0] = camera->wind_dir[0];
+        out_wind[1] = camera->wind_dir[1];
+        out_wind[2] = camera->wind_dir[2];
+    } else {
+        // Default unit horizontal breeze vector (2/sqrt(5), 0, 1/sqrt(5)).
+        out_wind[0] = 0.89442719f;
+        out_wind[1] = 0.0f;
+        out_wind[2] = 0.44721360f;
+    }
+    out_wind[3] = camera->wind_strength;
+}
+
 static inline void vein_fill_view_uniforms(
     VeinViewUniforms *out,
     const VeinCamera *camera,
@@ -121,6 +138,8 @@ static inline void vein_fill_view_uniforms(
     memset(out, 0, sizeof(*out));
     memcpy(out->view_proj, camera->view_proj, sizeof(out->view_proj));
     out->visible_cluster_count = visible_cluster_count;
+    vein_resolve_wind(camera, out->wind_dir_and_strength);
+    out->time_sec = camera->time_sec;
 }
 
 static inline void vein_fill_shade_uniforms(
@@ -131,6 +150,7 @@ static inline void vein_fill_shade_uniforms(
     uint32_t debug_view
 ) {
     memset(out, 0, sizeof(*out));
+    memcpy(out->view_proj, camera->view_proj, sizeof(out->view_proj));
     float sun_sum = camera->sun_dir_and_intensity[0] * camera->sun_dir_and_intensity[0] +
                     camera->sun_dir_and_intensity[1] * camera->sun_dir_and_intensity[1] +
                     camera->sun_dir_and_intensity[2] * camera->sun_dir_and_intensity[2];
@@ -151,6 +171,22 @@ static inline void vein_fill_shade_uniforms(
         out->sky_color_and_ambient[2] = 0.85f;
         out->sky_color_and_ambient[3] = 0.25f;
     }
+    out->camera_pos_and_time[0] = camera->camera_pos_and_lod_scale[0];
+    out->camera_pos_and_time[1] = camera->camera_pos_and_lod_scale[1];
+    out->camera_pos_and_time[2] = camera->camera_pos_and_lod_scale[2];
+    out->camera_pos_and_time[3] = camera->time_sec;
+    vein_resolve_wind(camera, out->wind_dir_and_strength);
+    float fog_sum = camera->fog_color[0] + camera->fog_color[1] + camera->fog_color[2];
+    if (fog_sum > 1e-6f) {
+        out->fog_color_and_ground_y[0] = camera->fog_color[0];
+        out->fog_color_and_ground_y[1] = camera->fog_color[1];
+        out->fog_color_and_ground_y[2] = camera->fog_color[2];
+    } else {
+        out->fog_color_and_ground_y[0] = 0.38f;
+        out->fog_color_and_ground_y[1] = 0.48f;
+        out->fog_color_and_ground_y[2] = 0.54f;
+    }
+    out->fog_color_and_ground_y[3] = camera->ground_y;
     out->screen_width = width;
     out->screen_height = height;
     out->debug_view = debug_view;

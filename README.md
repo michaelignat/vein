@@ -25,16 +25,17 @@ blood build --opt 3 cli.main -o ./vein
 ./vein sim-frame
 ./vein agent-scene
 ./vein bench-parallel 1m
+./vein preview-assets /tmp/vein-assets.png
 ./vein write-test-png /tmp/vein.png
 ```
 
 ## Layout
 
-- `pkg/core` — zero-alloc CPU primitives (handles, pools, byte arena, SIMD8 math & multi-core `PoolTasks` culling, GPU-aligned 48B/32B ABI, SoA store, 32B-node Morton BVH, hashes, zero-dep PNG encoder, fixed clock, JSON telemetry)
+- `pkg/core` — zero-alloc CPU primitives (handles, pools, byte arena, SIMD8 math & multi-core `PoolTasks` culling, GPU-aligned 48B/32B/24B ABI, SoA store, 32B-node Morton BVH, hashes, zero-dep PNG encoder, fixed clock, JSON telemetry)
 - `pkg/gpu` — GPU-driven HAL types, frame render graph + barrier planner, deterministic `GpuSim`
-- `pkg/geom` — 64v/124t meshlet builder, crack-free CLOD DAG simplifier, 4³ sparse foliage voxelizer, SIMD8 procedural terrain & forest scatter
+- `pkg/geom` — 64v/124t meshlet builder, material-preserving CLOD DAG simplifier, multi-color 4³ sparse voxelizer, SIMD8 biome terrain, botanical forest assets (Douglas Fir, Norway Spruce, Mossy Boulder, Fern Clump, Fallen Log), and headless software preview rasterizer
 - `pkg/agent` — zero-alloc flat skeletal rig + biped crowd skinning, 16B `HorizonProxyGpu` + 3-tier distance classifier, deterministic weather & forest scene builder
-- `shaders` — single-source Slang (Hi-Z min-reduce, wave-compacted cluster culling, meshlet visibility, sparse voxel raymarch, visibility shading) compiling to both Metal 3 MSL and Vulkan 1.3 SPIR-V with automated ABI + slot reflection checks
+- `shaders` — single-source Slang (Hi-Z min-reduce, wave-compacted cluster culling, wind-animated meshlet visibility, 4³ voxel raymarch, perspective-correct visibility shading + backlit SSS + height fog + ACES) compiling to both Metal 3 MSL and Vulkan 1.3 SPIR-V with automated ABI + slot reflection checks
 - `native/gpu` — C23 ABI header (`_Static_assert` verified) + shared uniform/work-item helpers + headless 4-pass Vulkan 1.3 and Metal 3 backends
-- `cli` — headless `vein` runner emitting JSON metrics and PNG outputs
+- `cli` — headless `vein` runner emitting JSON metrics and PNG previews
 - `DECISIONS.md` — short list of settled architecture choices

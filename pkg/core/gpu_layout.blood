@@ -10,9 +10,22 @@ pub const MESHLET_MAX_TRIS: u32 = 124
 pub const INSTANCE_GPU_STRIDE: u64 = 48
 pub const CLUSTER_HEADER_STRIDE: u64 = 48
 pub const CLUSTER_GROUP_STRIDE: u64 = 32
+pub const CLUSTER_VERTEX_STRIDE: u64 = 24
 pub const VOXEL_BRICK_HEADER_STRIDE: u64 = 32
 pub const DRAW_INDEXED_INDIRECT_STRIDE: u64 = 20
 pub const DISPATCH_INDIRECT_STRIDE: u64 = 12
+
+// Material IDs packed into ClusterVertex.material_wind (bits 0..11).
+pub const MAT_TERRAIN: u32 = 0
+pub const MAT_BARK: u32 = 1
+pub const MAT_FOLIAGE: u32 = 2
+pub const MAT_ROCK: u32 = 3
+pub const MAT_MOSS: u32 = 4
+pub const MAT_FERN: u32 = 5
+pub const MAT_CHARACTER: u32 = 6
+
+pub const WIND_BEND_AMPLITUDE_M: f32 = 0.35
+pub const WIND_FLUTTER_AMPLITUDE_M: f32 = 0.045
 
 // Cutoff = +1.0 (0x7F in top byte) disables normal-cone backface culling (e.g., two-sided foliage).
 pub const NORMAL_CONE_DISABLED: u32 = 0x7F00_0000
@@ -163,6 +176,69 @@ pub fn unpack_normal_cone(word: u32) -> (Vec3, f32) {
     let z = snorm8_u8_to_f32(((word >> 16) & 0xFF).to_u8())
     let c = snorm8_u8_to_f32(((word >> 24) & 0xFF).to_u8())
     (vec3(x, y, z), c)
+}
+
+pub fn pack_normal_oct16(n: Vec3) -> u32 {
+    let u = vec3_normalize(n)
+    let l1 = std.f32.abs(u.x) + std.f32.abs(u.y) + std.f32.abs(u.z)
+    if l1 <= 1.0e-12 {
+        return pack_snorm16x2(0.0, 0.0)
+    }
+    let inv = 1.0 / l1
+    let ox = u.x * inv
+    let oy = u.y * inv
+    if u.z < 0.0 {
+        let sx: f32 = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy: f32 = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let fx = (1.0 - std.f32.abs(oy)) * sx
+        let fy = (1.0 - std.f32.abs(ox)) * sy
+        return pack_snorm16x2(fx, fy)
+    }
+    pack_snorm16x2(ox, oy)
+}
+
+pub fn unpack_normal_oct16(word: u32) -> Vec3 {
+    let (ox, oy) = unpack_snorm16x2(word)
+    let z = 1.0 - std.f32.abs(ox) - std.f32.abs(oy)
+    if z < 0.0 {
+        let sx: f32 = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy: f32 = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let fx = (1.0 - std.f32.abs(oy)) * sx
+        let fy = (1.0 - std.f32.abs(ox)) * sy
+        return vec3_normalize(vec3(fx, fy, z))
+    }
+    vec3_normalize(vec3(ox, oy, z))
+}
+
+/// Packs linear RGBA8 vertex tint and baked ambient occlusion (R8:G8:B8:AO8, LSB->MSB).
+pub fn pack_tint_ao(r: u8, g: u8, b: u8, ao: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (ao.to_u32() << 24)
+}
+
+pub fn unpack_tint_ao(word: u32) -> (u8, u8, u8, u8) {
+    (
+        (word & 0xFF).to_u8(),
+        ((word >> 8) & 0xFF).to_u8(),
+        ((word >> 16) & 0xFF).to_u8(),
+        ((word >> 24) & 0xFF).to_u8(),
+    )
+}
+
+/// Packs Material12:Sub4:Bend8:Flutter8 (LSB->MSB) for GPU shading and vertex wind animation.
+pub fn pack_material_wind(material: u32, sub: u32, bend: u8, flutter: u8) -> u32 {
+    (material & 0x0FFF) |
+        ((sub & 0xF) << 12) |
+        (bend.to_u32() << 16) |
+        (flutter.to_u32() << 24)
+}
+
+pub fn unpack_material_wind(word: u32) -> (u32, u32, u8, u8) {
+    (
+        word & 0x0FFF,
+        (word >> 12) & 0xF,
+        ((word >> 16) & 0xFF).to_u8(),
+        ((word >> 24) & 0xFF).to_u8(),
+    )
 }
 
 pub fn pack_normal_snorm8x3(n: Vec3) -> u32 {

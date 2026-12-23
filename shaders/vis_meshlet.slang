@@ -3,6 +3,11 @@ import abi;
 struct ViewUniforms {
     column_major float4x4 viewProj;
     uint visibleClusterCount;
+    uint visPad0;
+    uint visPad1;
+    uint visPad2;
+    float4 windDirAndStrength; // xyz = unit horizontal wind dir, w = wind strength 0..1.5
+    float timeSec;
     uint pad0;
     uint pad1;
     uint pad2;
@@ -51,9 +56,12 @@ void visMeshletMain(
     uint lane = gtid.x;
     if (lane < vertCount) {
         ClusterVertex v = gVertices[cl.vertexOffset + lane];
-        float4 q = decodeQuatSnorm16(inst.rotXY, inst.rotZW);
-        float3 scaled = float3(v.px * inst.scaleX, v.py * inst.scaleY, v.pz * inst.scaleZ);
-        float3 worldPos = rotateByQuat(q, scaled) + float3(inst.posX, inst.posY, inst.posZ);
+        float3 worldPos = transformClusterVertex(
+            v,
+            inst,
+            uView.windDirAndStrength,
+            uView.timeSec
+        );
         MeshOutVertex mv;
         mv.clipPos = mul(uView.viewProj, float4(worldPos, 1.0));
         mv.visClusterIndex = visIdx;

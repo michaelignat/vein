@@ -127,6 +127,8 @@ pub fn gen_terrain_patch(
         return RawMesh {
             positions: [],
             normals: [],
+            tint_ao: [],
+            material_wind: [],
             indices: [],
             two_sided: false,
         }
@@ -203,14 +205,50 @@ pub fn gen_terrain_patch(
     let vert_count = vps * vps
     let positions: Vec<core.Vec3> = Vec.with_capacity(vert_count)
     let normals: Vec<core.Vec3> = Vec.with_capacity(vert_count)
+    let tint_ao: Vec<u32> = Vec.with_capacity(vert_count)
+    let material_wind: Vec<u32> = Vec.filled(vert_count, core.pack_material_wind(core.MAT_TERRAIN, 0, 0u8, 0u8))
     let indices: Vec<u32> = Vec.with_capacity(res_u64 * res_u64 * 6u64)
     let two_step = 2.0 * step
     let two_step_sq = two_step * two_step
     let v_two_step = std.simd.f32x8.splat(two_step)
     let v_two_step_sq = std.simd.f32x8.splat(two_step_sq)
     let v_one = std.simd.f32x8.splat(1.0)
+    let v_zero = std.simd.f32x8.splat(0.0)
     let v_step = std.simd.f32x8.splat(step)
     let v_lane_off = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+
+    // Biome palette constants for SIMD8 slope/elevation shading + curvature AO.
+    let v_qtr = std.simd.f32x8.splat(0.25)
+    let v_slope_hi = std.simd.f32x8.splat(0.95)
+    let v_slope_inv = std.simd.f32x8.splat(1.0 / 0.16)
+    let v_elev_rock_lo = std.simd.f32x8.splat(4.5)
+    let v_elev_rock_inv = std.simd.f32x8.splat(1.0 / 12.0)
+    let v_elev_rock_max = std.simd.f32x8.splat(0.65)
+    let v_valley_hi = std.simd.f32x8.splat(1.5)
+    let v_valley_inv = std.simd.f32x8.splat(1.0 / 10.0)
+    let v_flat_lo = std.simd.f32x8.splat(0.84)
+    let v_flat_inv = std.simd.f32x8.splat(1.0 / 0.14)
+    // Rich perceptual sRGB forest floor: pine-needle duff (58,46,30), mossy hollows (34,62,24), granite slopes (78,76,72).
+    let v_soil_r = std.simd.f32x8.splat(58.0)
+    let v_soil_g = std.simd.f32x8.splat(46.0)
+    let v_soil_b = std.simd.f32x8.splat(30.0)
+    let v_moss_dr = std.simd.f32x8.splat(34.0 - 58.0)
+    let v_moss_dg = std.simd.f32x8.splat(62.0 - 46.0)
+    let v_moss_db = std.simd.f32x8.splat(24.0 - 30.0)
+    let v_rock_dr = std.simd.f32x8.splat(78.0 - 58.0)
+    let v_rock_dg = std.simd.f32x8.splat(76.0 - 46.0)
+    let v_rock_db = std.simd.f32x8.splat(72.0 - 30.0)
+    let v_ao_base = std.simd.f32x8.splat(0.50)
+    let v_ao_ny = std.simd.f32x8.splat(0.34)
+    let v_ao_curv = std.simd.f32x8.splat(0.75)
+    let v_ao_curv_lo = std.simd.f32x8.splat(-0.28)
+    let v_ao_curv_hi = std.simd.f32x8.splat(0.16)
+    let v_ao_elev = std.simd.f32x8.splat(0.008)
+    let v_ao_elev_lo = std.simd.f32x8.splat(-0.14)
+    let v_ao_elev_hi = std.simd.f32x8.splat(0.12)
+    let v_ao_min = std.simd.f32x8.splat(0.26)
+    let v_255 = std.simd.f32x8.splat(255.0)
+    let v_half = std.simd.f32x8.splat(0.5)
 
     for iz in 0..verts_per_side {
         let wz = origin_z + iz.to_f32() * step
@@ -225,28 +263,56 @@ pub fn gen_terrain_patch(
             let v_wx = std.simd.f32x8.fma(v_lane_off, v_step, std.simd.f32x8.splat(wx_base))
             let v_wy = std.simd.f32x8.load_slice(heights, row + hx)
 
-            let v_dx = std.simd.f32x8.sub(
-                std.simd.f32x8.load_slice(heights, row + hx - 1u64),
-                std.simd.f32x8.load_slice(heights, row + hx + 1u64),
-            )
-            let v_dz = std.simd.f32x8.sub(
-                std.simd.f32x8.load_slice(heights, row_prev + hx),
-                std.simd.f32x8.load_slice(heights, row_next + hx),
-            )
+            let v_hl = std.simd.f32x8.load_slice(heights, row + hx - 1u64)
+            let v_hr = std.simd.f32x8.load_slice(heights, row + hx + 1u64)
+            let v_hd = std.simd.f32x8.load_slice(heights, row_prev + hx)
+            let v_hu = std.simd.f32x8.load_slice(heights, row_next + hx)
+            let v_dx = std.simd.f32x8.sub(v_hl, v_hr)
+            let v_dz = std.simd.f32x8.sub(v_hd, v_hu)
             let v_len_sq = std.simd.f32x8.fma(v_dx, v_dx, std.simd.f32x8.fma(v_dz, v_dz, v_two_step_sq))
             let v_inv = std.simd.f32x8.div(v_one, std.simd.f32x8.sqrt(v_len_sq))
             let v_nx = std.simd.f32x8.mul(v_dx, v_inv)
             let v_ny = std.simd.f32x8.mul(v_two_step, v_inv)
             let v_nz = std.simd.f32x8.mul(v_dz, v_inv)
 
+            // Blend pine-needle duff (58,46,30), mossy damp hollows (34,62,24), and granite slopes (78,76,72).
+            let v_slope_t = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_slope_hi, v_ny), v_slope_inv)))
+            let v_elev_r = std.simd.f32x8.min(v_elev_rock_max, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_wy, v_elev_rock_lo), v_elev_rock_inv)))
+            let v_rock_w = std.simd.f32x8.min(v_one, std.simd.f32x8.fma(v_elev_r, std.simd.f32x8.sub(v_one, v_slope_t), v_slope_t))
+
+            let v_val_t = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_valley_hi, v_wy), v_valley_inv)))
+            let v_flat_t = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_ny, v_flat_lo), v_flat_inv)))
+            let v_moss_w = std.simd.f32x8.mul(std.simd.f32x8.mul(v_val_t, v_flat_t), std.simd.f32x8.sub(v_one, v_rock_w))
+
+            let v_r = std.simd.f32x8.fma(v_rock_w, v_rock_dr, std.simd.f32x8.fma(v_moss_w, v_moss_dr, v_soil_r))
+            let v_g = std.simd.f32x8.fma(v_rock_w, v_rock_dg, std.simd.f32x8.fma(v_moss_w, v_moss_dg, v_soil_g))
+            let v_b = std.simd.f32x8.fma(v_rock_w, v_rock_db, std.simd.f32x8.fma(v_moss_w, v_moss_db, v_soil_b))
+
+            // Curvature/valley + slope baked ambient occlusion reusing neighbor heights already in registers.
+            let v_avg_nb = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.add(v_hl, v_hr), std.simd.f32x8.add(v_hd, v_hu)), v_qtr)
+            let v_curv = std.simd.f32x8.min(v_ao_curv_hi, std.simd.f32x8.max(v_ao_curv_lo, std.simd.f32x8.mul(std.simd.f32x8.sub(v_wy, v_avg_nb), v_ao_curv)))
+            let v_ea = std.simd.f32x8.min(v_ao_elev_hi, std.simd.f32x8.max(v_ao_elev_lo, std.simd.f32x8.mul(v_wy, v_ao_elev)))
+            let v_ao01 = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_ao_min, std.simd.f32x8.add(std.simd.f32x8.fma(v_ny, v_ao_ny, v_ao_base), std.simd.f32x8.add(v_curv, v_ea))))
+            let v_ao = std.simd.f32x8.fma(v_ao01, v_255, v_half)
+
             let wx_arr = std.simd.f32x8.to_array(v_wx)
             let wy_arr = std.simd.f32x8.to_array(v_wy)
             let nx_arr = std.simd.f32x8.to_array(v_nx)
             let ny_arr = std.simd.f32x8.to_array(v_ny)
             let nz_arr = std.simd.f32x8.to_array(v_nz)
+            let r_arr = std.simd.f32x8.to_array(std.simd.f32x8.add(v_r, v_half))
+            let g_arr = std.simd.f32x8.to_array(std.simd.f32x8.add(v_g, v_half))
+            let b_arr = std.simd.f32x8.to_array(std.simd.f32x8.add(v_b, v_half))
+            let ao_arr = std.simd.f32x8.to_array(v_ao)
             for lane in 0..8u64 {
                 positions.push(core.vec3(wx_arr[lane], wy_arr[lane], wz))
                 normals.push(core.vec3(nx_arr[lane], ny_arr[lane], nz_arr[lane]))
+                tint_ao.push(core.pack_tint_ao(
+                    r_arr[lane].to_u32().to_u8(),
+                    g_arr[lane].to_u32().to_u8(),
+                    b_arr[lane].to_u32().to_u8(),
+                    ao_arr[lane].to_u32().to_u8(),
+                ))
             }
             ix += 8u64
         }
@@ -256,10 +322,36 @@ pub fn gen_terrain_patch(
             let wy = heights[row + hx]
             positions.push(core.vec3(wx, wy, wz))
 
-            let dx = heights[row + hx - 1u64] - heights[row + hx + 1u64]
-            let dz = heights[row_prev + hx] - heights[row_next + hx]
+            let hl = heights[row + hx - 1u64]
+            let hr = heights[row + hx + 1u64]
+            let hd = heights[row_prev + hx]
+            let hu = heights[row_next + hx]
+            let dx = hl - hr
+            let dz = hd - hu
             let inv_len = 1.0 / std.f32.sqrt(dx * dx + two_step_sq + dz * dz)
-            normals.push(core.vec3(dx * inv_len, two_step * inv_len, dz * inv_len))
+            let ny = two_step * inv_len
+            normals.push(core.vec3(dx * inv_len, ny, dz * inv_len))
+
+            let slope_t = std.f32.clamp((0.95 - ny) * (1.0 / 0.16), 0.0, 1.0)
+            let elev_r = std.f32.clamp((wy - 4.5) * (1.0 / 12.0), 0.0, 0.65)
+            let rock_w = std.f32.min(1.0, slope_t + elev_r * (1.0 - slope_t))
+            let val_t = std.f32.clamp((1.5 - wy) * (1.0 / 10.0), 0.0, 1.0)
+            let flat_t = std.f32.clamp((ny - 0.84) * (1.0 / 0.14), 0.0, 1.0)
+            let moss_w = val_t * flat_t * (1.0 - rock_w)
+
+            let r = 58.0 + moss_w * (34.0 - 58.0) + rock_w * (78.0 - 58.0) + 0.5
+            let g = 46.0 + moss_w * (62.0 - 46.0) + rock_w * (76.0 - 46.0) + 0.5
+            let b = 30.0 + moss_w * (24.0 - 30.0) + rock_w * (72.0 - 30.0) + 0.5
+            let avg_nb = (hl + hr + hd + hu) * 0.25
+            let curv = std.f32.clamp((wy - avg_nb) * 0.75, -0.28, 0.16)
+            let ea = std.f32.clamp(wy * 0.008, -0.14, 0.12)
+            let ao = std.f32.clamp(0.50 + 0.34 * ny + curv + ea, 0.26, 1.0) * 255.0 + 0.5
+            tint_ao.push(core.pack_tint_ao(
+                r.to_u32().to_u8(),
+                g.to_u32().to_u8(),
+                b.to_u32().to_u8(),
+                ao.to_u32().to_u8(),
+            ))
             ix += 1u64
         }
     }
@@ -283,6 +375,8 @@ pub fn gen_terrain_patch(
     RawMesh {
         positions: positions,
         normals: normals,
+        tint_ao: tint_ao,
+        material_wind: material_wind,
         indices: indices,
         two_sided: false,
     }

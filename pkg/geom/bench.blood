@@ -38,3 +38,24 @@ pub fn bench_terrain_patch_32x32(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_gen_douglas_fir(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let seed: u32 = 100
+    while b.step() {
+        let fir = gen_douglas_fir(seed)
+        acc = acc.wrapping_add(fir.indices.len())
+        seed = seed.wrapping_add(1u32)
+    }
+    acc
+}
+
+pub fn bench_clod_douglas_fir(mut b: std.perf.Bencher) -> u64 {
+    let fir = gen_douglas_fir(42)
+    let acc: u64 = 0
+    while b.step() {
+        let dag = clod_build(fir, 6)
+        acc = acc.wrapping_add(dag.clusters.len())
+    }
+    acc
+}

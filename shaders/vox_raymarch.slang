@@ -9,7 +9,7 @@ struct VoxelAttrGpu {
 };
 
 struct VoxelPassUniforms {
-    float4x4 invViewProj;
+    column_major float4x4 invViewProj;
     float4 cameraPos;
     float4 sunDir;
     uint screenWidth;
@@ -32,15 +32,6 @@ float2 intersectRayAabb(float3 ro, float3 invDir, float3 bmin, float3 bmax) {
     float enterT = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
     float exitT = min(min(tmax.x, tmax.y), tmax.z);
     return float2(enterT, exitT);
-}
-
-float4 unpackRgba8(uint packed) {
-    return float4(
-        float(packed & 0xFFu),
-        float((packed >> 8u) & 0xFFu),
-        float((packed >> 16u) & 0xFFu),
-        float((packed >> 24u) & 0xFFu)
-    ) / 255.0;
 }
 
 [shader("compute")]
@@ -86,10 +77,10 @@ void voxRaymarchMain(uint3 tid : SV_DispatchThreadID) {
             continue;
         }
 
-        float stepSize = brick.voxelSize * 0.75;
+        float stepSize = brick.voxelSize * 0.65;
         float t = hit.x + 1e-4;
         [unroll]
-        for (int s = 0; s < 8; ++s) {
+        for (int s = 0; s < 12; ++s) {
             if (t >= exitT || accum.a < 0.02) {
                 break;
             }
@@ -99,17 +90,26 @@ void voxRaymarchMain(uint3 tid : SV_DispatchThreadID) {
             if (voxelIsOccupied(brick, bit)) {
                 uint attrIdx = voxelAttrIndex(brick, bit);
                 VoxelAttrGpu attr = gVoxelAttrs[attrIdx];
-                float4 col = unpackRgba8(attr.albedoExtinction);
-                float3 n = normalize(decodeNormalCone(attr.packedNormal).xyz);
-                float ndl = saturate(dot(n, sunDir)) * 0.8 + 0.2;
+                // unpackTintAO linearizes sRGB8 albedo (rgb * rgb) while keeping extinction linear.
+                float4 col = unpackTintAO(attr.albedoExtinction);
+                float3 n = decodeNormalSnorm8x3(attr.packedNormal);
+                float ndlRaw = dot(n, sunDir);
+                float ndl = saturate(ndlRaw);
+                float back = 0.38 * saturate(-ndlRaw);
+                float3 sunLight = float3(2.4, 2.25, 1.95) * (ndl + back);
+                float skyFactor = saturate(n.y * 0.5 + 0.5);
+                float3 hemi = lerp(float3(0.05, 0.09, 0.03), float3(0.24, 0.36, 0.54), skyFactor);
+                float3 lit = col.rgb * (sunLight + hemi);
                 float alpha = col.a * 0.55;
-                accum.rgb += accum.a * col.rgb * ndl * alpha;
+                accum.rgb += accum.a * lit * alpha;
                 accum.a *= (1.0 - alpha);
             }
             t += stepSize;
         }
     }
 
+    // Composite premultiplied linear HDR voxel radiance over linear HDR background.
+    // Final ACES tonemapping + sRGB encoding belongs to the output pass.
     float4 prev = gOutColor[tid.xy];
     gOutColor[tid.xy] = float4(accum.rgb + prev.rgb * accum.a, 1.0);
 }

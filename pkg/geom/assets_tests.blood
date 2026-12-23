@@ -1,0 +1,357 @@
+namespace geom
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && std.f32.abs(x) < 1.0e30
+}
+
+priv fn assert_valid_raw_asset(mesh: RawMesh, check_outward_winding: bool) {
+    let nv = mesh.positions.len()
+    let nt = mesh.indices.len() / 3u64
+    assert nv > 0u64
+    assert nt > 0u64
+    assert mesh.indices.len() == nt * 3u64
+    assert mesh.normals.len() == nv
+    assert mesh.tint_ao.len() == nv
+    assert mesh.material_wind.len() == nv
+
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let n = mesh.normals[i]
+        assert is_finite_f32(p.x) && is_finite_f32(p.y) && is_finite_f32(p.z)
+        assert is_finite_f32(n.x) && is_finite_f32(n.y) && is_finite_f32(n.z)
+        let nlen = core.vec3_len(n)
+        assert std.f32.abs(nlen - 1.0) < 1.0e-3
+    }
+
+    let aligned: u64 = 0u64
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        assert i0 < nv && i1 < nv && i2 < nv
+        assert i0 != i1 && i1 != i2 && i2 != i0
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let fn_vec = core.vec3_cross(core.vec3_sub(p1, p0), core.vec3_sub(p2, p0))
+        assert core.vec3_len_sq(fn_vec) > 1.0e-12
+        if check_outward_winding {
+            let avg_n = core.vec3_add(mesh.normals[i0], core.vec3_add(mesh.normals[i1], mesh.normals[i2]))
+            if core.vec3_dot(fn_vec, avg_n) > 0.0 {
+                aligned += 1u64
+            }
+        }
+    }
+    if check_outward_winding {
+        assert aligned == nt
+    }
+}
+
+priv fn assert_cooks_meshlets_and_clod(mesh: RawMesh, voxel_size: f32) -> (u64, u64, u64) {
+    let cooked = meshlet_build(mesh, 0.01, 0.25, 0)
+    assert cooked.clusters.len() >= 2u64
+    let sum_tris: u32 = 0u32
+    for c in 0..cooked.clusters.len() {
+        let ch = cooked.clusters[c]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        sum_tris += tc
+    }
+    assert sum_tris == (mesh.indices.len() / 3u64).to_u32()
+
+    let dag = clod_build(mesh, 6)
+    assert dag.level_count >= 2u32
+    assert dag.groups.len() >= 2u64
+    for i in 0..dag.clusters.len() {
+        let ch = dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+    }
+
+    let vox = voxelize_mesh_to_bricks(mesh, voxel_size)
+    assert vox.bricks.len() > 0u64
+    assert vox.attrs.len() > 0u64
+    let occ_sum: u32 = 0u32
+    for i in 0..vox.bricks.len() {
+        let b = vox.bricks[i]
+        let occ = core.voxel_brick_occupied_count(b)
+        assert occ > 0u32
+        assert b.attribute_offset == occ_sum
+        occ_sum += occ
+    }
+    assert occ_sum.to_u64() == vox.attrs.len()
+
+    // Confirm voxelizer preserved varied multi-color per-vertex tints (not a single flat color).
+    let first_col = vox.attrs[0u64].albedo_extinction
+    let distinct: u32 = 1u32
+    for i in 1..vox.attrs.len() {
+        if vox.attrs[i].albedo_extinction != first_col {
+            distinct += 1u32
+        }
+    }
+    assert distinct >= 2u32
+
+    (cooked.clusters.len(), dag.clusters.len(), vox.attrs.len())
+}
+
+test "gen_douglas_fir produces deterministic lush conifer with bark, foliage, CLOD, and multi-color voxels" {
+    let fir = gen_douglas_fir(42)
+    let fir_dup = gen_douglas_fir(42)
+    assert fir.positions.len() == fir_dup.positions.len()
+    assert fir.indices.len() == fir_dup.indices.len()
+
+    assert_valid_raw_asset(fir, true)
+    let tri_count = fir.indices.len() / 3u64
+    assert tri_count >= 3200u64 && tri_count <= 4800u64
+
+    let (box_all, _) = core.bounds_from_points(fir.positions)
+    assert box_all.max.y >= 12.0 && box_all.max.y <= 17.5
+
+    let bark_verts: u64 = 0u64
+    let foliage_verts: u64 = 0u64
+    let max_flutter: u8 = 0u8
+    let max_bend: u8 = 0u8
+    for i in 0..fir.material_wind.len() {
+        let (mat, _, bend, flutter) = core.unpack_material_wind(fir.material_wind[i])
+        if mat == core.MAT_BARK {
+            bark_verts += 1u64
+            assert flutter == 0u8
+        } else if mat == core.MAT_FOLIAGE {
+            foliage_verts += 1u64
+        }
+        if flutter > max_flutter { max_flutter = flutter }
+        if bend > max_bend { max_bend = bend }
+    }
+    assert bark_verts > 80u64 && foliage_verts > 2500u64
+    assert max_bend > 200u8 && max_flutter > 220u8
+
+    let (lod0_clusters, _, _) = assert_cooks_meshlets_and_clod(fir, 0.35)
+    assert lod0_clusters >= 60u64 && lod0_clusters <= 180u64
+
+    // Every seed across all whorl counts (16..18) must stay in 3200..4800 tris with valid meshlets.
+    for s in 1u32..13u32 {
+        let f = gen_douglas_fir(s * 17u32)
+        assert_valid_raw_asset(f, true)
+        let tc = f.indices.len() / 3u64
+        assert tc >= 3200u64 && tc <= 4800u64
+        let cooked = meshlet_build(f, 0.01, 0.25, 0)
+        assert cooked.clusters.len() >= 60u64 && cooked.clusters.len() <= 180u64
+    }
+
+    // Voxelized Douglas Fir must have both solid brown bark (ext 235) and green foliage (ext 215).
+    let vox = voxelize_mesh_to_bricks(fir, 0.35)
+    let brown_bark_vox: u64 = 0u64
+    let green_fol_vox: u64 = 0u64
+    for i in 0..vox.attrs.len() {
+        let (r, g, b, ext) = core.unpack_tint_ao(vox.attrs[i].albedo_extinction)
+        if ext == 235u8 && r > g && g >= b {
+            brown_bark_vox += 1u64
+        }
+        if ext == 215u8 && g > r && g > b {
+            green_fol_vox += 1u64
+        }
+    }
+    assert brown_bark_vox > 10u64
+    assert green_fol_vox > 50u64
+}
+
+test "gen_spruce_tree produces narrow taller blue-spruce spire with valid CLOD and multi-color voxels" {
+    let spruce = gen_spruce_tree(77)
+    let fir = gen_douglas_fir(77)
+    assert_valid_raw_asset(spruce, true)
+    let sp_tris = spruce.indices.len() / 3u64
+    assert sp_tris >= 3200u64 && sp_tris <= 4800u64
+
+    let (sp_box, _) = core.bounds_from_points(spruce.positions)
+    let (fir_box, _) = core.bounds_from_points(fir.positions)
+    assert sp_box.max.y >= 13.0 && sp_box.max.y <= 18.5
+    let sp_width = sp_box.max.x - sp_box.min.x
+    let fir_width = fir_box.max.x - fir_box.min.x
+    assert sp_width < fir_width
+
+    for s in 1u32..7u32 {
+        let sp = gen_spruce_tree(s * 23u32)
+        assert_valid_raw_asset(sp, true)
+        let tc = sp.indices.len() / 3u64
+        assert tc >= 3200u64 && tc <= 4800u64
+    }
+
+    let _ = assert_cooks_meshlets_and_clod(spruce, 0.35)
+}
+
+test "gen_mossy_boulder produces 320-tri 162-vert fractured granite with smooth top moss and valid CLOD" {
+    let boulder = gen_mossy_boulder(123, 1.4)
+    assert boulder.positions.len() == 162u64
+    assert boulder.indices.len() == 320u64 * 3u64
+    assert !boulder.two_sided
+    assert_valid_raw_asset(boulder, true)
+
+    let rock_v: u64 = 0u64
+    let moss_v: u64 = 0u64
+    for i in 0..boulder.material_wind.len() {
+        let (mat, _, bend, flutter) = core.unpack_material_wind(boulder.material_wind[i])
+        assert bend == 0u8 && flutter == 0u8
+        if mat == core.MAT_ROCK { rock_v += 1u64 }
+        if mat == core.MAT_MOSS { moss_v += 1u64 }
+    }
+    assert rock_v > 30u64 && moss_v > 20u64
+
+    let _ = assert_cooks_meshlets_and_clod(boulder, 0.20)
+}
+
+test "gen_fern_clump produces arching pinnate fronds with crown AO, strong flutter, and valid CLOD" {
+    let fern = gen_fern_clump(99)
+    assert_valid_raw_asset(fern, true)
+    assert fern.two_sided
+    let fern_tris = fern.indices.len() / 3u64
+    assert fern_tris >= 600u64 && fern_tris <= 900u64
+
+    let (box_all, _) = core.bounds_from_points(fern.positions)
+    assert box_all.max.y >= 0.55 && box_all.max.y <= 1.35
+    let span_x = box_all.max.x - box_all.min.x
+    assert span_x >= 1.4 && span_x <= 3.0
+
+    let min_ao: u8 = 255u8
+    let max_ao: u8 = 0u8
+    let max_flutter: u8 = 0u8
+    for i in 0..fern.positions.len() {
+        let (_, _, _, ao) = core.unpack_tint_ao(fern.tint_ao[i])
+        let (mat, _, _, flutter) = core.unpack_material_wind(fern.material_wind[i])
+        assert mat == core.MAT_FERN
+        if ao < min_ao { min_ao = ao }
+        if ao > max_ao { max_ao = ao }
+        if flutter > max_flutter { max_flutter = flutter }
+    }
+    assert min_ao < 90u8 && max_ao > 220u8
+    assert max_flutter > 220u8
+
+    let _ = assert_cooks_meshlets_and_clod(fern, 0.12)
+}
+
+test "gen_fallen_log produces curved bark log with root flare, mossy top, ground AO, and valid CLOD" {
+    let log = gen_fallen_log(55, 4.2)
+    assert !log.two_sided
+    assert_valid_raw_asset(log, true)
+    let log_tris = log.indices.len() / 3u64
+    // 12x10 furrowed barrel (216t) + jagged ends (48t) + 2-3 broken stubs (60-90t)
+    assert log_tris >= 310u64 && log_tris <= 400u64
+
+    let (box_all, _) = core.bounds_from_points(log.positions)
+    let len_x = box_all.max.x - box_all.min.x
+    assert len_x >= 3.8 && len_x <= 4.6
+
+    let bark_v: u64 = 0u64
+    let moss_v: u64 = 0u64
+    let min_ao: u8 = 255u8
+    let max_ao: u8 = 0u8
+    for i in 0..log.positions.len() {
+        let (_, _, _, ao) = core.unpack_tint_ao(log.tint_ao[i])
+        let (mat, _, bend, flutter) = core.unpack_material_wind(log.material_wind[i])
+        assert bend == 0u8 && flutter == 0u8
+        if mat == core.MAT_BARK { bark_v += 1u64 }
+        if mat == core.MAT_MOSS { moss_v += 1u64 }
+        if ao < min_ao { min_ao = ao }
+        if ao > max_ao { max_ao = ao }
+    }
+    assert bark_v > 40u64 && moss_v >= 16u64
+    assert min_ao < 110u8 && max_ao > 200u8
+
+    let _ = assert_cooks_meshlets_and_clod(log, 0.15)
+}
+
+test "gen_terrain_patch populates biome tint_ao and MAT_TERRAIN material_wind" {
+    let patch = gen_terrain_patch(-100.0, -100.0, 200.0, 32, 101)
+    let nv = patch.positions.len()
+    assert patch.tint_ao.len() == nv
+    assert patch.material_wind.len() == nv
+
+    let min_r: u8 = 255u8
+    let max_r: u8 = 0u8
+    let min_ao: u8 = 255u8
+    let max_ao: u8 = 0u8
+    for i in 0..nv {
+        let (r, _, _, ao) = core.unpack_tint_ao(patch.tint_ao[i])
+        let (mat, _, bend, flutter) = core.unpack_material_wind(patch.material_wind[i])
+        assert mat == core.MAT_TERRAIN && bend == 0u8 && flutter == 0u8
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if ao < min_ao { min_ao = ao }
+        if ao > max_ao { max_ao = ao }
+    }
+    // Wide 200m patch spans valleys, forest soil, and steeper slopes/ridges.
+    assert max_r > min_r + 10u8
+    assert max_ao > min_ao + 15u8
+}
+
+test "voxelizer preserves fallback albedo when mesh tint_ao is empty" {
+    let legacy = gen_pine_tree(7, 12, 5)
+    assert legacy.tint_ao.len() == 0u64
+    let custom_col = pack_rgba8(120u8, 60u8, 30u8, 240u8)
+    let vox = voxelize_mesh_with_albedo(legacy, 0.5, custom_col)
+    assert vox.attrs.len() > 0u64
+    for i in 0..vox.attrs.len() {
+        assert vox.attrs[i].albedo_extinction == custom_col
+    }
+}
+
+test "gen_mossy_boulder and gen_fallen_log clamp tiny inputs cleanly with valid outward winding" {
+    let tiny_boulder = gen_mossy_boulder(123, 0.01)
+    assert_valid_raw_asset(tiny_boulder, true)
+
+    let tiny_log = gen_fallen_log(55, 0.2)
+    assert_valid_raw_asset(tiny_log, true)
+    let (box_all, _) = core.bounds_from_points(tiny_log.positions)
+    let len_x = box_all.max.x - box_all.min.x
+    assert len_x >= 0.65 && len_x <= 1.25
+}
+
+test "clod_build preserves material boundaries, valid normals, and conservative wind weights" {
+    let fir = gen_douglas_fir(42)
+    let dag = clod_build(fir, 5)
+    assert dag.level_count >= 2u32
+
+    let coarse_bark: u64 = 0u64
+    let coarse_fol: u64 = 0u64
+    let coarse_max_flutter: u8 = 0u8
+    for c in 0..dag.clusters.len() {
+        let ch = dag.clusters[c]
+        let (vc, _) = core.unpack_cluster_counts(ch.counts)
+        for vi in 0..vc.to_u64() {
+            let v = dag.vertices[ch.vertex_offset.to_u64() + vi]
+            let n = core.unpack_normal_oct16(v.packed_normal)
+            assert std.f32.abs(core.vec3_len(n) - 1.0) < 0.02
+            if ch.lod_error > 0.0 {
+                let (mat, _, _, flutter) = core.unpack_material_wind(v.material_wind)
+                if mat == core.MAT_BARK {
+                    coarse_bark += 1u64
+                    assert flutter == 0u8
+                } else if mat == core.MAT_FOLIAGE {
+                    coarse_fol += 1u64
+                    if flutter > coarse_max_flutter { coarse_max_flutter = flutter }
+                }
+            }
+        }
+    }
+    assert coarse_bark > 10u64 && coarse_fol > 100u64
+    assert coarse_max_flutter > 220u8
+}
+
+test "voxelize_mesh_to_bricks guards degenerate triangles against zero normals" {
+    let deg = RawMesh {
+        positions: [core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 0.0, 0.0)],
+        normals: [core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0)],
+        tint_ao: [core.pack_tint_ao(80u8, 80u8, 80u8, 255u8), core.pack_tint_ao(80u8, 80u8, 80u8, 255u8), core.pack_tint_ao(80u8, 80u8, 80u8, 255u8)],
+        material_wind: [core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8)],
+        indices: [0u32, 1u32, 2u32],
+        two_sided: false,
+    }
+    let vox = voxelize_mesh_to_bricks(deg, 0.5)
+    assert vox.attrs.len() > 0u64
+    for i in 0..vox.attrs.len() {
+        let n = core.unpack_normal_snorm8x3(vox.attrs[i].packed_normal)
+        assert core.vec3_len(n) > 0.9
+    }
+}

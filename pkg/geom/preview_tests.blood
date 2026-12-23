@@ -1,0 +1,427 @@
+namespace geom
+
+test "render_raw_mesh_preview produces lit shaded pixels, valid alpha, and valid PNG" {
+    let w: u32 = 96u32
+    let h: u32 = 96u32
+    let tree = preview_test_colored_pine(42u32)
+    let cam = preview_test_tree_camera()
+    let light = preview_test_light()
+
+    let bg_only = render_raw_mesh_preview(preview_test_empty_mesh(), cam, light, w, h)
+    let rgba = render_raw_mesh_preview(tree, cam, light, w, h)
+    assert rgba.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(rgba)
+
+    let diff_pixels = preview_test_count_diff_pixels(rgba, bg_only)
+    assert diff_pixels > 400u64
+
+    let png = core.png_encode_rgba8(w, h, rgba)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "render_cooked_mesh_preview renders both lit shading and vivid cluster debug colors" {
+    let w: u32 = 96u32
+    let h: u32 = 96u32
+    let tree = preview_test_colored_pine(17u32)
+    let cooked = meshlet_build(tree, 0.02, 0.2, 0u32)
+    assert cooked.clusters.len() >= 2u64
+
+    let cam = preview_test_tree_camera()
+    let light = preview_test_light()
+    let bg_only = render_raw_mesh_preview(preview_test_empty_mesh(), cam, light, w, h)
+
+    let lit_rgba = render_cooked_mesh_preview(cooked, cam, light, w, h, false)
+    let cluster_rgba = render_cooked_mesh_preview(cooked, cam, light, w, h, true)
+
+    assert lit_rgba.len() == w.to_u64() * h.to_u64() * 4u64
+    assert cluster_rgba.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(lit_rgba)
+    assert preview_test_all_alpha_opaque(cluster_rgba)
+
+    assert preview_test_count_diff_pixels(lit_rgba, bg_only) > 400u64
+    assert preview_test_count_diff_pixels(cluster_rgba, bg_only) > 400u64
+    assert preview_test_count_diff_pixels(lit_rgba, cluster_rgba) > 300u64
+
+    let png = core.png_encode_rgba8(w, h, cluster_rgba)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "render_voxels_preview raymarches sparse 4x4x4 bricks with valid alpha and PNG encoding" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let tree = gen_pine_tree(7u32, 12u32, 5u32)
+    let vox = voxelize_mesh_to_bricks(tree, 0.45)
+    assert vox.bricks.len() > 0u64
+
+    let cam = preview_test_tree_camera()
+    let light = preview_test_light()
+    let empty_vox = CookedVoxels { bricks: [], attrs: [] }
+    let bg_only = render_voxels_preview(empty_vox, cam, light, w, h)
+    let rgba = render_voxels_preview(vox, cam, light, w, h)
+
+    assert rgba.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(rgba)
+    assert preview_test_count_diff_pixels(rgba, bg_only) > 150u64
+
+    let png = core.png_encode_rgba8(w, h, rgba)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "backlit foliage subsurface transmission brightens sun-transmitting leaves" {
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    // Leaf quad facing away from sun (normal = +Z, camera at +Z, sun behind leaf at -Z).
+    let leaf = preview_test_quad_mesh(core.MAT_FOLIAGE, true)
+    let rock = preview_test_quad_mesh(core.MAT_ROCK, false)
+
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.0, 3.0),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.8,
+    }
+    let backlight = PreviewLight {
+        sun_dir: core.vec3(0.0, 0.0, -1.0),
+        sun_color: core.vec3(2.8, 2.5, 2.0),
+        sky_color: core.vec3(0.25, 0.35, 0.55),
+        ground_color: core.vec3(0.10, 0.14, 0.08),
+    }
+
+    let leaf_img = render_raw_mesh_preview(leaf, cam, backlight, w, h)
+    let rock_img = render_raw_mesh_preview(rock, cam, backlight, w, h)
+    let center = (24u64 * w.to_u64() + 24u64) * 4u64
+    // Backlit foliage green channel must be significantly brighter than opaque backlit rock.
+    assert leaf_img[center + 1u64] > rock_img[center + 1u64] + 20u8
+}
+
+test "blit_tile_rgba assembles contact sheets cleanly and clips out-of-bounds edges" {
+    let sheet_w: u32 = 32u32
+    let sheet_h: u32 = 16u32
+    let sheet: Vec<u8> = Vec.with_capacity(sheet_w.to_u64() * sheet_h.to_u64() * 4u64)
+    for _ in 0..(sheet_w.to_u64() * sheet_h.to_u64()) {
+        sheet.push(0u8)
+        sheet.push(0u8)
+        sheet.push(0u8)
+        sheet.push(255u8)
+    }
+
+    let tile_a = preview_test_solid_tile(16u32, 16u32, 200u8, 40u8, 30u8)
+    let tile_b = preview_test_solid_tile(16u32, 16u32, 30u8, 190u8, 60u8)
+
+    blit_tile_rgba(mut sheet, sheet_w, sheet_h, tile_a, 16u32, 16u32, 0u32, 0u32)
+    blit_tile_rgba(mut sheet, sheet_w, sheet_h, tile_b, 16u32, 16u32, 16u32, 0u32)
+    // Partially out-of-bounds blit at bottom-right must clip cleanly without panic.
+    blit_tile_rgba(mut sheet, sheet_w, sheet_h, tile_a, 16u32, 16u32, 28u32, 12u32)
+    // Completely out-of-bounds blit must be a safe no-op.
+    blit_tile_rgba(mut sheet, sheet_w, sheet_h, tile_a, 16u32, 16u32, 64u32, 64u32)
+
+    // Left tile pixel (4, 4) -> tile_a.
+    let p_a = (4u64 * sheet_w.to_u64() + 4u64) * 4u64
+    assert sheet[p_a] == 200u8 && sheet[p_a + 1u64] == 40u8 && sheet[p_a + 2u64] == 30u8 && sheet[p_a + 3u64] == 255u8
+
+    // Right tile pixel (20, 4) -> tile_b.
+    let p_b = (4u64 * sheet_w.to_u64() + 20u64) * 4u64
+    assert sheet[p_b] == 30u8 && sheet[p_b + 1u64] == 190u8 && sheet[p_b + 2u64] == 60u8 && sheet[p_b + 3u64] == 255u8
+
+    // Overlapped corner pixel (30, 14) -> clipped tile_a.
+    let p_c = (14u64 * sheet_w.to_u64() + 30u64) * 4u64
+    assert sheet[p_c] == 200u8 && sheet[p_c + 1u64] == 40u8 && sheet[p_c + 2u64] == 30u8
+
+    let png = core.png_encode_rgba8(sheet_w, sheet_h, sheet)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "near-plane clipping, material variants, and zero-dimension guards behave safely" {
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.5, 0.0),
+        target: core.vec3(0.0, 0.5, -5.0),
+        fov_y_rad: 0.9,
+    }
+    let light = preview_test_light()
+
+    // Zero-dimension renders return empty buffers cleanly.
+    assert render_raw_mesh_preview(preview_test_empty_mesh(), cam, light, 0u32, 32u32).len() == 0u64
+    assert render_cooked_mesh_preview(
+        CookedMesh { clusters: [], vertices: [], packed_triangles: [], bounds: core.Sphere { cx: 0.0, cy: 0.0, cz: 0.0, r: 0.0 } },
+        cam, light, 32u32, 0u32, false,
+    ).len() == 0u64
+    assert render_voxels_preview(CookedVoxels { bricks: [], attrs: [] }, cam, light, 0u32, 0u32).len() == 0u64
+
+    // Floor quad straddling camera near plane (z from +2 behind eye to -6 in front).
+    let straddle = RawMesh {
+        positions: [
+            core.vec3(-3.0, 0.0, 2.0),
+            core.vec3(3.0, 0.0, 2.0),
+            core.vec3(3.0, 0.0, -6.0),
+            core.vec3(-3.0, 0.0, -6.0),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [
+            core.pack_tint_ao(96u8, 122u8, 68u8, 240u8),
+            core.pack_tint_ao(96u8, 122u8, 68u8, 240u8),
+            core.pack_tint_ao(96u8, 122u8, 68u8, 240u8),
+            core.pack_tint_ao(96u8, 122u8, 68u8, 240u8),
+        ],
+        material_wind: [
+            core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8),
+            core.pack_material_wind(core.MAT_FERN, 0u32, 0u8, 0u8),
+            core.pack_material_wind(core.MAT_BARK, 0u32, 0u8, 0u8),
+            core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8),
+        ],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: true,
+    }
+
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let bg = render_raw_mesh_preview(preview_test_empty_mesh(), cam, light, w, h)
+    let img = render_raw_mesh_preview(straddle, cam, light, w, h)
+    assert img.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(img)
+    assert preview_test_count_diff_pixels(img, bg) > 200u64
+}
+
+test "srgb8 tint linearization prevents pastel washout and micro-detail adds bark/rock grain" {
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.0, 2.8),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.8,
+    }
+    let light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.35, 0.45, 0.82)),
+        sun_color: core.vec3(2.8, 2.55, 2.15),
+        sky_color: core.vec3(0.42, 0.65, 0.98),
+        ground_color: core.vec3(0.10, 0.16, 0.08),
+    }
+
+    // Dark bark tint (74, 48, 32) must stay rich brown (< 195 R, R > G > B) instead of pastel cream.
+    let bark = preview_test_tinted_quad(core.MAT_BARK, 74u8, 48u8, 32u8, 220u8)
+    let bark_img = render_raw_mesh_preview(bark, cam, light, w, h)
+    let c = (24u64 * w.to_u64() + 24u64) * 4u64
+    assert bark_img[c] > bark_img[c + 1u64] && bark_img[c + 1u64] > bark_img[c + 2u64]
+    assert bark_img[c] < 195u8
+
+    // World-space bark furrow and granite speckle micro-detail must modulate pixels across a flat quad.
+    let rock = preview_test_tinted_quad(core.MAT_ROCK, 102u8, 102u8, 98u8, 240u8)
+    let rock_img = render_raw_mesh_preview(rock, cam, light, w, h)
+    assert preview_test_center_luma_span(bark_img, w) >= 12u8
+    assert preview_test_center_luma_span(rock_img, w) >= 8u8
+
+    // Lower linear baked AO must darken shadowed ambient without collapsing RGB hue.
+    let dark_ao = preview_test_tinted_quad(core.MAT_TERRAIN, 54u8, 68u8, 34u8, 80u8)
+    let full_ao = preview_test_tinted_quad(core.MAT_TERRAIN, 54u8, 68u8, 34u8, 255u8)
+    let ambient_only = PreviewLight {
+        sun_dir: core.vec3(0.0, 0.0, -1.0),
+        sun_color: core.vec3(0.0, 0.0, 0.0),
+        sky_color: core.vec3(0.60, 0.80, 1.0),
+        ground_color: core.vec3(0.20, 0.30, 0.15),
+    }
+    let dark_img = render_raw_mesh_preview(dark_ao, cam, ambient_only, w, h)
+    let full_img = render_raw_mesh_preview(full_ao, cam, ambient_only, w, h)
+    assert full_img[c + 1u64] > dark_img[c + 1u64] + 10u8
+}
+
+test "render_cooked_mesh_preview infers two-sided from material instead of normal_cone" {
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    // Place quad above eye.y so ground backdrop does not trigger and culled backfaces match bg pixel-for-pixel.
+    let cam = PreviewCamera { eye: core.vec3(0.0, 0.0, 3.0), target: core.vec3(0.0, 1.2, 0.0), fov_y_rad: 0.8 }
+    let light = preview_test_light()
+    let bg = render_raw_mesh_preview(preview_test_empty_mesh(), cam, light, w, h)
+
+    // Back-facing opaque MAT_ROCK quad with NORMAL_CONE_DISABLED must still be backface-culled.
+    let rock_back = preview_test_backfacing_quad(core.MAT_ROCK)
+    let rock_cooked = meshlet_build(rock_back, 0.0, std.f32.MAX, 0u32)
+    let ch0 = rock_cooked.clusters[0u64]
+    let forced_rock = CookedMesh {
+        clusters: [core.ClusterHeader {
+            center_x: ch0.center_x, center_y: ch0.center_y, center_z: ch0.center_z,
+            radius: ch0.radius, normal_cone: core.NORMAL_CONE_DISABLED,
+            lod_error: ch0.lod_error, parent_error: ch0.parent_error, group_id: ch0.group_id,
+            vertex_offset: ch0.vertex_offset, triangle_offset: ch0.triangle_offset,
+            counts: ch0.counts, generating_group_id: ch0.generating_group_id,
+        }],
+        vertices: rock_cooked.vertices,
+        packed_triangles: rock_cooked.packed_triangles,
+        bounds: rock_cooked.bounds,
+    }
+    let rock_img = render_cooked_mesh_preview(forced_rock, cam, light, w, h, false)
+    assert preview_test_count_diff_pixels(rock_img, bg) == 0u64
+
+    // Back-facing MAT_FOLIAGE quad must render two-sided from vertex material.
+    let fol_cooked = meshlet_build(preview_test_backfacing_quad(core.MAT_FOLIAGE), 0.0, std.f32.MAX, 0u32)
+    let fol_img = render_cooked_mesh_preview(fol_cooked, cam, light, w, h, false)
+    assert preview_test_count_diff_pixels(fol_img, bg) > 200u64
+}
+
+priv fn preview_test_backfacing_quad(mat_id: u32) -> RawMesh {
+    let tint = core.pack_tint_ao(90u8, 110u8, 80u8, 255u8)
+    let mw = core.pack_material_wind(mat_id, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [core.vec3(-1.0, 0.2, 0.0), core.vec3(1.0, 0.2, 0.0), core.vec3(1.0, 2.2, 0.0), core.vec3(-1.0, 2.2, 0.0)],
+        normals: [core.vec3(0.0, 0.0, -1.0), core.vec3(0.0, 0.0, -1.0), core.vec3(0.0, 0.0, -1.0), core.vec3(0.0, 0.0, -1.0)],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 2u32, 1u32, 0u32, 3u32, 2u32],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_tinted_quad(mat_id: u32, r: u8, g: u8, b: u8, ao: u8) -> RawMesh {
+    let tint = core.pack_tint_ao(r, g, b, ao)
+    let mw = core.pack_material_wind(mat_id, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-1.2, -1.2, 0.0),
+            core.vec3(1.2, -1.2, 0.0),
+            core.vec3(1.2, 1.2, 0.0),
+            core.vec3(-1.2, 1.2, 0.0),
+        ],
+        normals: [
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_center_luma_span(rgba: [u8], w: u32) -> u8 {
+    let min_l: u8 = 255u8
+    let max_l: u8 = 0u8
+    for py in 16u32..32u32 {
+        for px in 16u32..32u32 {
+            let off = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+            let l = ((rgba[off].to_u32() + rgba[off + 1u64].to_u32() + rgba[off + 2u64].to_u32()) / 3u32).to_u8()
+            if l < min_l { min_l = l }
+            if l > max_l { max_l = l }
+        }
+    }
+    max_l - min_l
+}
+
+priv fn preview_test_light() -> PreviewLight {
+    PreviewLight {
+        sun_dir: core.vec3(0.55, 0.72, 0.42),
+        sun_color: core.vec3(2.4, 2.15, 1.80),
+        sky_color: core.vec3(0.42, 0.62, 0.92),
+        ground_color: core.vec3(0.14, 0.22, 0.10),
+    }
+}
+
+priv fn preview_test_tree_camera() -> PreviewCamera {
+    PreviewCamera {
+        eye: core.vec3(0.0, 5.5, 14.0),
+        target: core.vec3(0.0, 4.8, 0.0),
+        fov_y_rad: 0.75,
+    }
+}
+
+priv fn preview_test_empty_mesh() -> RawMesh {
+    RawMesh {
+        positions: [],
+        normals: [],
+        tint_ao: [],
+        material_wind: [],
+        indices: [],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_quad_mesh(mat_id: u32, two_sided: bool) -> RawMesh {
+    let tint = core.pack_tint_ao(52u8, 128u8, 42u8, 255u8)
+    let mw = core.pack_material_wind(mat_id, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-1.0, -1.0, 0.0),
+            core.vec3(1.0, -1.0, 0.0),
+            core.vec3(1.0, 1.0, 0.0),
+            core.vec3(-1.0, 1.0, 0.0),
+        ],
+        normals: [
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: two_sided,
+    }
+}
+
+priv fn preview_test_colored_pine(seed: u32) -> RawMesh {
+    let base = gen_pine_tree(seed, 12u32, 6u32)
+    let n = base.positions.len()
+    let tint_ao: Vec<u32> = Vec.with_capacity(n)
+    let mat_wind: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = base.positions[i]
+        if i < 24u64 {
+            tint_ao.push(core.pack_tint_ao(78u8, 52u8, 34u8, 220u8))
+            mat_wind.push(core.pack_material_wind(core.MAT_BARK, 0u32, 12u8, 0u8))
+        } else {
+            let ao = std.f32.clamp(120.0 + p.y * 12.0, 120.0, 255.0).to_u8()
+            tint_ao.push(core.pack_tint_ao(38u8, 92u8, 28u8, ao))
+            mat_wind.push(core.pack_material_wind(core.MAT_FOLIAGE, 0u32, 48u8, 32u8))
+        }
+    }
+    RawMesh {
+        positions: base.positions,
+        normals: base.normals,
+        tint_ao: tint_ao,
+        material_wind: mat_wind,
+        indices: base.indices,
+        two_sided: true,
+    }
+}
+
+priv fn preview_test_solid_tile(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for _ in 0..n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+    }
+    out
+}
+
+priv fn preview_test_all_alpha_opaque(rgba: [u8]) -> bool {
+    let pixels = rgba.len() / 4u64
+    for i in 0..pixels {
+        if rgba[i * 4u64 + 3u64] != 255u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn preview_test_count_diff_pixels(a: [u8], b: [u8]) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let pixels = n / 4u64
+    let diff: u64 = 0u64
+    for i in 0..pixels {
+        let off = i * 4u64
+        if a[off] != b[off] || a[off + 1u64] != b[off + 1u64] || a[off + 2u64] != b[off + 2u64] {
+            diff += 1u64
+        }
+    }
+    diff
+}

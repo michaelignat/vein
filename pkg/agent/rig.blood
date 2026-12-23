@@ -320,6 +320,8 @@ pub fn gen_biped_skinned_mesh() -> (geom.RawMesh, Vec<u32>) {
     let mesh = geom.RawMesh {
         positions: positions,
         normals: normals,
+        tint_ao: [],
+        material_wind: [],
         indices: indices,
         two_sided: false,
     }
@@ -350,6 +352,8 @@ pub fn gen_biped_mesh() -> geom.RawMesh {
     geom.RawMesh {
         positions: world_positions,
         normals: local_mesh.normals,
+        tint_ao: local_mesh.tint_ao,
+        material_wind: local_mesh.material_wind,
         indices: local_mesh.indices,
         two_sided: local_mesh.two_sided,
     }

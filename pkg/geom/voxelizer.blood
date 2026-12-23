@@ -17,8 +17,38 @@ pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
 }
 
+priv fn triangle_voxel_albedo_ext(
+    mesh: RawMesh,
+    i0: u64,
+    i1: u64,
+    i2: u64,
+    has_tint: bool,
+    has_mat: bool,
+    fallback: u32,
+) -> u32 {
+    if !has_tint {
+        return fallback
+    }
+    let (r0, g0, b0, _) = core.unpack_tint_ao(mesh.tint_ao[i0])
+    let (r1, g1, b1, _) = core.unpack_tint_ao(mesh.tint_ao[i1])
+    let (r2, g2, b2, _) = core.unpack_tint_ao(mesh.tint_ao[i2])
+    let r = ((r0.to_u32() + r1.to_u32() + r2.to_u32() + 1u32) / 3u32).to_u8()
+    let g = ((g0.to_u32() + g1.to_u32() + g2.to_u32() + 1u32) / 3u32).to_u8()
+    let b = ((b0.to_u32() + b1.to_u32() + b2.to_u32() + 1u32) / 3u32).to_u8()
+
+    let ext: u8 = if has_mat {
+        let (mat, _, _, _) = core.unpack_material_wind(mesh.material_wind[i0])
+        if mat == core.MAT_FOLIAGE || mat == core.MAT_FERN { 215u8 } else { 235u8 }
+    } else if g > r && g > b {
+        215u8
+    } else {
+        235u8
+    }
+    pack_rgba8(r, g, b, ext)
+}
+
 /// Voxelizes a mesh into sparse 4x4x4 `VoxelBrickHeader` bricks using adaptive triangle
-/// subdivision (no holes on large triangles) and per-triangle normals.
+/// subdivision (no holes on large triangles), per-triangle normals, and per-vertex `tint_ao` RGB.
 pub fn voxelize_mesh_to_bricks(mesh: RawMesh, voxel_size: f32) -> CookedVoxels {
     voxelize_mesh_with_albedo(mesh, voxel_size, pack_rgba8(46, 89, 38, 220))
 }
@@ -29,6 +59,9 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
     if n_verts == 0 || n_tris == 0 || voxel_size <= 1.0e-5 {
         return CookedVoxels { bricks: [], attrs: [] }
     }
+
+    let has_tint = mesh.tint_ao.len() == n_verts
+    let has_mat = mesh.material_wind.len() == n_verts
 
     let (box_all, _) = core.bounds_from_points(mesh.positions)
     let inv_vs = 1.0 / voxel_size
@@ -41,15 +74,12 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
     let bz_count = (gz_cells + 3) / 4
     let total_bricks = bx_count.to_u64() * by_count.to_u64() * bz_count.to_u64()
 
-    let grid_lo: Vec<u32> = Vec.with_capacity(total_bricks)
-    let grid_hi: Vec<u32> = Vec.with_capacity(total_bricks)
-    let grid_norm: Vec<u32> = Vec.with_capacity(total_bricks)
+    let grid_lo: Vec<u32> = Vec.filled(total_bricks, 0u32)
+    let grid_hi: Vec<u32> = Vec.filled(total_bricks, 0u32)
+    let grid_slot: Vec<i32> = Vec.filled(total_bricks, -1i32)
     let touched: Vec<u32> = []
-    for _ in 0..total_bricks {
-        grid_lo.push(0)
-        grid_hi.push(0)
-        grid_norm.push(0)
-    }
+    let brick_albedo: Vec<u32> = []
+    let brick_norm: Vec<u32> = []
 
     let step_len = voxel_size * 0.5
     for t in 0..n_tris {
@@ -69,7 +99,8 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
         let raw_steps = std.f32.ceil(max_edge / step_len).to_u32()
         let steps = if raw_steps < 2 { 2 } else if raw_steps > 16 { 16 } else { raw_steps }
         let inv_steps = 1.0 / steps.to_f32()
-        let tri_n = core.pack_normal_snorm8x3(core.vec3_normalize(core.vec3_cross(e1, e2)))
+        let tri_n = core.pack_normal_snorm8x3(safe_normalize_up(core.vec3_cross(e1, e2)))
+        let tri_albedo = triangle_voxel_albedo_ext(mesh, i0, i1, i2, has_tint, has_mat, albedo_extinction)
 
         // Barycentric surface grid guarantees full coverage even on long narrow trunk triangles.
         for iu in 0..=steps {
@@ -83,16 +114,17 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
                     p0.z + e1.z * u + e2.z * v,
                 )
                 splat_point(
-                    pt, tri_n, box_all.min, inv_vs,
+                    pt, tri_albedo, tri_n, box_all.min, inv_vs,
                     bx_count, by_count, bz_count,
-                    mut grid_lo, mut grid_hi, mut grid_norm, mut touched,
+                    mut grid_lo, mut grid_hi, mut grid_slot,
+                    mut touched, mut brick_albedo, mut brick_norm,
                 )
             }
         }
     }
 
     let bricks: Vec<core.VoxelBrickHeader> = Vec.with_capacity(touched.len())
-    let attrs: Vec<VoxelAttr> = []
+    let attrs: Vec<VoxelAttr> = Vec.with_capacity(touched.len() * 12u64)
     let brick_span = voxel_size * 4.0
     let plane_stride = bx_count.to_u64() * by_count.to_u64()
 
@@ -105,14 +137,30 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
         let by = (rem / bx_count.to_u64()).to_u32()
         let bx = (rem - by.to_u64() * bx_count.to_u64()).to_u32()
         let attr_offset = attrs.len().to_u32()
-        let occupied = std.u32.popcount(lo) + std.u32.popcount(hi)
-        let attr = VoxelAttr {
-            albedo_extinction: albedo_extinction,
-            packed_normal: grid_norm[idx],
+        let base = ti * 64u64
+
+        // Emit dense per-voxel attributes in ascending bit order matching `voxel_brick_attr_index`.
+        let m_lo = lo
+        while m_lo != 0u32 {
+            let bit = std.u32.trailing_zeros(m_lo)
+            let v_off = base + bit.to_u64()
+            attrs.push(VoxelAttr {
+                albedo_extinction: brick_albedo[v_off],
+                packed_normal: brick_norm[v_off],
+            })
+            m_lo = m_lo & (m_lo - 1u32)
         }
-        for _ in 0..occupied {
-            attrs.push(attr)
+        let m_hi = hi
+        while m_hi != 0u32 {
+            let bit = std.u32.trailing_zeros(m_hi)
+            let v_off = base + 32u64 + bit.to_u64()
+            attrs.push(VoxelAttr {
+                albedo_extinction: brick_albedo[v_off],
+                packed_normal: brick_norm[v_off],
+            })
+            m_hi = m_hi & (m_hi - 1u32)
         }
+
         bricks.push(core.VoxelBrickHeader {
             occupancy_lo: lo,
             occupancy_hi: hi,
@@ -130,6 +178,7 @@ pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extincti
 
 priv fn splat_point(
     p: core.Vec3,
+    albedo_ext: u32,
     packed_norm: u32,
     origin: core.Vec3,
     inv_vs: f32,
@@ -138,8 +187,10 @@ priv fn splat_point(
     bz_count: u32,
     mut grid_lo: Vec<u32>,
     mut grid_hi: Vec<u32>,
-    mut grid_norm: Vec<u32>,
+    mut grid_slot: Vec<i32>,
     mut touched: Vec<u32>,
+    mut brick_albedo: Vec<u32>,
+    mut brick_norm: Vec<u32>,
 ) {
     let gx = std.f32.floor(std.f32.max(0.0, (p.x - origin.x) * inv_vs)).to_u32()
     let gy = std.f32.floor(std.f32.max(0.0, (p.y - origin.y) * inv_vs)).to_u32()
@@ -152,14 +203,33 @@ priv fn splat_point(
         return
     }
     let b_idx = bx.to_u64() + by.to_u64() * bx_count.to_u64() + bz.to_u64() * bx_count.to_u64() * by_count.to_u64()
-    if grid_lo[b_idx] == 0 && grid_hi[b_idx] == 0 {
+    let slot_i = grid_slot[b_idx]
+    if slot_i < 0i32 {
+        slot_i = touched.len().to_i32()
+        grid_slot[b_idx] = slot_i
         touched.push(b_idx.to_u32())
-        grid_norm[b_idx] = packed_norm
+        for _ in 0u32..64u32 {
+            brick_albedo.push(0u32)
+            brick_norm.push(0u32)
+        }
     }
+
     let bit = core.voxel_bit_index(gx & 3, gy & 3, gz & 3)
-    if bit < 32 {
-        grid_lo[b_idx] = grid_lo[b_idx] | (1 << bit)
+    let v_off = slot_i.to_u64() * 64u64 + bit.to_u64()
+    let was_occupied = if bit < 32 {
+        let mask = 1u32 << bit
+        let prev = grid_lo[b_idx]
+        grid_lo[b_idx] = prev | mask
+        (prev & mask) != 0u32
     } else {
-        grid_hi[b_idx] = grid_hi[b_idx] | (1 << (bit - 32))
+        let mask = 1u32 << (bit - 32)
+        let prev = grid_hi[b_idx]
+        grid_hi[b_idx] = prev | mask
+        (prev & mask) != 0u32
+    }
+
+    if !was_occupied || (albedo_ext >> 24u32) > (brick_albedo[v_off] >> 24u32) {
+        brick_albedo[v_off] = albedo_ext
+        brick_norm[v_off] = packed_norm
     }
 }

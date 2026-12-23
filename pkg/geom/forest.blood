@@ -70,6 +70,8 @@ pub fn gen_pine_tree(seed: u32, radial_segments: u32, tiers: u32) -> RawMesh {
     RawMesh {
         positions: positions,
         normals: normals,
+        tint_ao: [],
+        material_wind: [],
         indices: indices,
         two_sided: true,
     }

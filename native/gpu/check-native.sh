@@ -22,7 +22,10 @@ int main(void) {
     assert(sizeof(VeinCullWorkItem) == 8u);
     assert(sizeof(VeinDispatchIndirectArgs) == 12u);
     assert(sizeof(VeinDrawIndexedIndirectArgs) == 20u);
-    assert(sizeof(VeinClusterVertex) == 16u);
+    assert(sizeof(VeinClusterVertex) == 24u);
+    assert(offsetof(VeinClusterVertex, packed_normal) == 12u);
+    assert(offsetof(VeinClusterVertex, tint_ao) == 16u);
+    assert(offsetof(VeinClusterVertex, material_wind) == 20u);
 
     assert(sizeof(VeinCullUniforms) == 224u);
     assert(offsetof(VeinCullUniforms, frustum_planes) == 64u);
@@ -31,20 +34,49 @@ int main(void) {
     assert(offsetof(VeinCullUniforms, work_item_count) == 192u);
     assert(offsetof(VeinCullUniforms, pad0) == 220u);
 
-    assert(sizeof(VeinViewUniforms) == 80u);
+    assert(sizeof(VeinViewUniforms) == 112u);
     assert(offsetof(VeinViewUniforms, visible_cluster_count) == 64u);
+    assert(offsetof(VeinViewUniforms, wind_dir_and_strength) == 80u);
+    assert(offsetof(VeinViewUniforms, time_sec) == 96u);
 
     assert(sizeof(VeinHiZUniforms) == 16u);
     assert(offsetof(VeinHiZUniforms, dst_height) == 12u);
 
-    assert(sizeof(VeinShadeUniforms) == 48u);
-    assert(offsetof(VeinShadeUniforms, sun_dir_and_intensity) == 0u);
-    assert(offsetof(VeinShadeUniforms, sky_color_and_ambient) == 16u);
-    assert(offsetof(VeinShadeUniforms, screen_width) == 32u);
-    assert(offsetof(VeinShadeUniforms, debug_view) == 40u);
+    assert(sizeof(VeinShadeUniforms) == 160u);
+    assert(offsetof(VeinShadeUniforms, view_proj) == 0u);
+    assert(offsetof(VeinShadeUniforms, sun_dir_and_intensity) == 64u);
+    assert(offsetof(VeinShadeUniforms, sky_color_and_ambient) == 80u);
+    assert(offsetof(VeinShadeUniforms, camera_pos_and_time) == 96u);
+    assert(offsetof(VeinShadeUniforms, wind_dir_and_strength) == 112u);
+    assert(offsetof(VeinShadeUniforms, fog_color_and_ground_y) == 128u);
+    assert(offsetof(VeinShadeUniforms, screen_width) == 144u);
+    assert(offsetof(VeinShadeUniforms, debug_view) == 152u);
 
-    assert(sizeof(VeinCamera) == 304u);
+    assert(sizeof(VeinCamera) == 336u);
+    assert(offsetof(VeinCamera, time_sec) == 292u);
+    assert(offsetof(VeinCamera, wind_dir) == 304u);
+    assert(offsetof(VeinCamera, fog_color) == 320u);
     assert(sizeof(VeinFrameTimings) == 40u);
+
+    // Verify uniform helper defaults & wind synchronization between view and shade passes.
+    VeinCamera default_cam;
+    memset(&default_cam, 0, sizeof(default_cam));
+    default_cam.camera_pos_and_lod_scale[0] = 1.0f;
+    default_cam.camera_pos_and_lod_scale[1] = 2.0f;
+    default_cam.camera_pos_and_lod_scale[2] = 3.0f;
+    default_cam.time_sec = 4.5f;
+    default_cam.wind_strength = 0.75f;
+    default_cam.ground_y = 1.25f;
+    VeinViewUniforms view_u;
+    VeinShadeUniforms shade_u;
+    vein_fill_view_uniforms(&view_u, &default_cam, 7u);
+    vein_fill_shade_uniforms(&shade_u, &default_cam, 640u, 360u, VEIN_DEBUG_VERTEX_AO);
+    assert(view_u.visible_cluster_count == 7u);
+    assert(view_u.time_sec == 4.5f && shade_u.camera_pos_and_time[3] == 4.5f);
+    assert(memcmp(view_u.wind_dir_and_strength, shade_u.wind_dir_and_strength, sizeof(view_u.wind_dir_and_strength)) == 0);
+    assert(view_u.wind_dir_and_strength[0] > 0.8f && view_u.wind_dir_and_strength[3] == 0.75f);
+    assert(shade_u.fog_color_and_ground_y[0] > 0.3f && shade_u.fog_color_and_ground_y[3] == 1.25f);
+    assert(shade_u.debug_view == VEIN_DEBUG_VERTEX_AO);
 
     // Shared common helper checks (25-bit vis cap + HW mesh dispatch cap + work-item expansion).
     assert(vein_clamp_max_visible_clusters(0u, 0u, 0u) == 1u);

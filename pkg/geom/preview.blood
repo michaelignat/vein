@@ -1,0 +1,824 @@
+namespace geom
+
+/// Camera parameters for headless software asset preview rendering.
+@derive(Copy, Eq)
+pub struct PreviewCamera {
+    pub eye: core.Vec3
+    pub target: core.Vec3
+    pub fov_y_rad: f32
+}
+
+/// Directional sun + hemispherical sky/ground lighting for headless previews.
+@derive(Copy, Eq)
+pub struct PreviewLight {
+    pub sun_dir: core.Vec3
+    pub sun_color: core.Vec3
+    pub sky_color: core.Vec3
+    pub ground_color: core.Vec3
+}
+
+struct PreviewCameraBasis {
+    eye: core.Vec3
+    forward: core.Vec3
+    right: core.Vec3
+    up: core.Vec3
+    tan_half_y: f32
+    aspect: f32
+    near: f32
+    vp: core.Mat4
+}
+
+@derive(Copy)
+struct PreviewGroundBackdrop {
+    has_asset: bool
+    min_y: f32
+    cx: f32
+    cz: f32
+    foot_r: f32
+}
+
+@derive(Copy)
+struct PreviewRasterVert {
+    clip: core.Vec4
+    world_pos: core.Vec3
+    normal: core.Vec3
+    albedo: core.Vec3
+    ao: f32
+    mat_id: u32
+}
+
+@derive(Copy, Eq)
+struct PreviewBrickOrder {
+    dist_key: u32
+    idx: u32
+}
+
+const PREVIEW_EXPOSURE: f32 = 1.15
+
+@inline(always)
+priv fn preview_sat(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+@inline(always)
+priv fn preview_vec3_mul(a: core.Vec3, b: core.Vec3) -> core.Vec3 {
+    core.vec3(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+@inline(always)
+priv fn preview_vec3_lerp(a: core.Vec3, b: core.Vec3, t: f32) -> core.Vec3 {
+    core.vec3(std.f32.lerp(a.x, b.x, t), std.f32.lerp(a.y, b.y, t), std.f32.lerp(a.z, b.z, t))
+}
+
+@inline(always)
+priv fn preview_bary_vec3(b0: f32, b1: f32, b2: f32, a: core.Vec3, b: core.Vec3, c: core.Vec3, w: f32) -> core.Vec3 {
+    core.vec3(
+        (b0 * a.x + b1 * b.x + b2 * c.x) * w,
+        (b0 * a.y + b1 * b.y + b2 * c.y) * w,
+        (b0 * a.z + b1 * b.z + b2 * c.z) * w,
+    )
+}
+
+@inline(always)
+priv fn preview_aces(x: f32) -> f32 {
+    let c = std.f32.max(0.0, x)
+    preview_sat((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14))
+}
+
+/// Fast IEC 61966-2-1 sRGB transfer approximation (< 0.25 LSB error, sqrt-only).
+@inline(always)
+priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
+    let c = preview_sat(x)
+    let srgb = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        let s1 = std.f32.sqrt(c)
+        let s2 = std.f32.sqrt(s1)
+        let s3 = std.f32.sqrt(s2)
+        preview_sat(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3)
+    }
+    let q = std.f32.round(srgb * 255.0).to_i32()
+    if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+/// Decodes perceptual sRGB8 RGB to linear reflectance (`c * c`) while keeping the
+/// 4th channel (baked vertex AO or voxel extinction) strictly linear (`a / 255.0`).
+@inline(always)
+priv fn preview_unpack_srgb_tint_ao(word: u32) -> (core.Vec3, f32) {
+    let (r, g, b, ao) = core.unpack_tint_ao(word)
+    let inv255: f32 = 1.0 / 255.0
+    let sr = r.to_f32() * inv255
+    let sg = g.to_f32() * inv255
+    let sb = b.to_f32() * inv255
+    (core.vec3(sr * sr, sg * sg, sb * sb), ao.to_f32() * inv255)
+}
+
+@inline(always)
+priv fn preview_fbm_2d(x: f32, z: f32, seed: u32) -> f32 {
+    0.65 * value_noise_3d(x, 0.0, z, seed) +
+        0.35 * value_noise_3d(x * 2.13 + 17.3, 0.0, z * 2.13 + 9.7, seed + 31u32)
+}
+
+@inline(always)
+priv fn preview_fbm_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    0.65 * value_noise_3d(x, y, z, seed) +
+        0.35 * value_noise_3d(x * 2.07 + 13.1, y * 2.07 + 7.4, z * 2.07 + 5.9, seed + 47u32)
+}
+
+@inline(always)
+priv fn preview_write_rgba(lin: core.Vec3, mut out: Vec<u8>, off: u64) {
+    out[off] = preview_linear_to_srgb_u8(preview_aces(lin.x * PREVIEW_EXPOSURE))
+    out[off + 1u64] = preview_linear_to_srgb_u8(preview_aces(lin.y * PREVIEW_EXPOSURE))
+    out[off + 2u64] = preview_linear_to_srgb_u8(preview_aces(lin.z * PREVIEW_EXPOSURE))
+    out[off + 3u64] = 255u8
+}
+
+/// Vivid deterministic linear RGB color per meshlet cluster ID for visual cluster inspection.
+@overflow(wrap)
+priv fn preview_cluster_hash_color(cluster_id: u32) -> core.Vec3 {
+    let h = core.hash_u32((cluster_id + 1u32) * 0x9E37_79B9u32)
+    let hue = ((h & 0xFFFFu32).to_f32() / 65536.0) * 6.0
+    let sat = 0.72 + (((h >> 16u32) & 0xFFu32).to_f32() / 255.0) * 0.23
+    let val = 0.60 + (((h >> 24u32) & 0xFFu32).to_f32() / 255.0) * 0.32
+    let sector = std.f32.floor(hue).to_u32() % 6u32
+    let f = hue - std.f32.floor(hue)
+    let p = val * (1.0 - sat)
+    let q = val * (1.0 - sat * f)
+    let t = val * (1.0 - sat * (1.0 - f))
+    let rgb = if sector == 0u32 { core.vec3(val, t, p) } else if sector == 1u32 { core.vec3(q, val, p) }
+        else if sector == 2u32 { core.vec3(p, val, t) } else if sector == 3u32 { core.vec3(p, q, val) }
+        else if sector == 4u32 { core.vec3(t, p, val) } else { core.vec3(val, p, q) }
+    core.vec3(rgb.x * rgb.x, rgb.y * rgb.y, rgb.z * rgb.z)
+}
+
+priv fn preview_make_camera_basis(cam: PreviewCamera, width: u32, height: u32) -> PreviewCameraBasis {
+    let aspect = width.to_f32() / height.to_f32()
+    let raw_fwd = core.vec3_sub(cam.target, cam.eye)
+    let forward = if core.vec3_len_sq(raw_fwd) > 1.0e-12 { core.vec3_normalize(raw_fwd) } else { core.vec3(0.0, 0.0, -1.0) }
+    let up_ref = if std.f32.abs(forward.y) > 0.995 { core.vec3(0.0, 0.0, 1.0) } else { core.vec3(0.0, 1.0, 0.0) }
+    let right = core.vec3_normalize(core.vec3_cross(forward, up_ref))
+    let fov = std.f32.clamp(cam.fov_y_rad, 0.05, 2.8)
+    let near: f32 = 0.05
+    let vp = core.mat4_mul(
+        core.mat4_perspective_rh_inf_rev_z(fov, aspect, near),
+        core.mat4_look_at_rh(cam.eye, core.vec3_add(cam.eye, forward), up_ref),
+    )
+    PreviewCameraBasis {
+        eye: cam.eye, forward: forward, right: right, up: core.vec3_cross(right, forward),
+        tan_half_y: std.f32.tan(fov * 0.5), aspect: aspect, near: near, vp: vp,
+    }
+}
+
+priv fn preview_ground_from_aabb(b: core.Aabb, has_asset: bool) -> PreviewGroundBackdrop {
+    if !has_asset {
+        return PreviewGroundBackdrop { has_asset: false, min_y: 0.0, cx: 0.0, cz: 0.0, foot_r: 1.0 }
+    }
+    let ex = b.max.x - b.min.x
+    let ez = b.max.z - b.min.z
+    PreviewGroundBackdrop {
+        has_asset: true, min_y: b.min.y,
+        cx: (b.min.x + b.max.x) * 0.5, cz: (b.min.z + b.max.z) * 0.5,
+        foot_r: std.f32.max(0.5 * std.f32.sqrt(ex * ex + ez * ez), 0.35),
+    }
+}
+
+priv fn preview_normalize_sun_dir(dir: core.Vec3) -> core.Vec3 {
+    if core.vec3_len_sq(dir) > 1.0e-12 { core.vec3_normalize(dir) } else { core.vec3_normalize(core.vec3(0.45, 0.78, 0.42)) }
+}
+
+@inline(always)
+priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w: f32, inv_h: f32) -> core.Vec3 {
+    let rx = ((px.to_f32() + 0.5) * inv_w * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
+    let ry = (1.0 - (py.to_f32() + 0.5) * inv_h * 2.0) * basis.tan_half_y
+    core.vec3_normalize(core.vec3(
+        basis.forward.x + basis.right.x * rx + basis.up.x * ry,
+        basis.forward.y + basis.right.y * rx + basis.up.y * ry,
+        basis.forward.z + basis.right.z * rx + basis.up.z * ry,
+    ))
+}
+
+/// Evaluates cool-blue sky-to-mist backdrop plus an earthy forest-moss studio ground disc
+/// and soft ambient contact shadow beneath `y = ground.min_y`.
+priv fn preview_eval_background(
+    rd: core.Vec3,
+    eye: core.Vec3,
+    sun_dir: core.Vec3,
+    light: PreviewLight,
+    ground: PreviewGroundBackdrop,
+) -> core.Vec3 {
+    let horizon = core.vec3(light.sky_color.x * 0.72 + 0.14, light.sky_color.y * 0.74 + 0.15, light.sky_color.z * 0.70 + 0.14)
+    let zenith = core.vec3(light.sky_color.x * 0.24, light.sky_color.y * 0.42, light.sky_color.z * 0.74)
+    let bg = if rd.y >= 0.0 {
+        let elev = preview_sat(rd.y * 2.4)
+        let sky = preview_vec3_lerp(horizon, zenith, 1.0 - (1.0 - elev) * (1.0 - elev))
+        let sdot = preview_sat(core.vec3_dot(rd, sun_dir))
+        let s2 = sdot * sdot
+        core.vec3_add(sky, core.vec3_scale(light.sun_color, s2 * s2 * s2 * 0.16))
+    } else {
+        let nadir = core.vec3(light.ground_color.x * 0.45 + 0.022, light.ground_color.y * 0.50 + 0.030, light.ground_color.z * 0.44 + 0.020)
+        preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
+    }
+
+    if ground.has_asset && rd.y < -1.0e-5 && eye.y > ground.min_y {
+        let t_hit = (ground.min_y - eye.y) / rd.y
+        if t_hit > 0.05 {
+            let hx = eye.x + rd.x * t_hit - ground.cx
+            let hz = eye.z + rd.z * t_hit - ground.cz
+            let dist = std.f32.sqrt(hx * hx + hz * hz)
+            let disc_r = ground.foot_r * 2.45
+            if dist < disc_r {
+                let edge = 1.0 - geom_smoothstep(0.58, 1.0, dist / disc_r)
+                let core_sh = geom_smoothstep(0.0, 1.0, dist / (ground.foot_r * 1.05))
+                let sx = hx + sun_dir.x * ground.foot_r * 0.42
+                let sz = hz + sun_dir.z * ground.foot_r * 0.42
+                let cast_sh = geom_smoothstep(0.0, 1.0, std.f32.sqrt(sx * sx + sz * sz) / (ground.foot_r * 1.25))
+                let contact_ao = (0.16 + 0.84 * core_sh) * (0.55 + 0.45 * cast_sh)
+                let grain = std.f32.lerp(0.88, 1.12, value_noise_3d(hx * 1.4, 0.0, hz * 1.4, 991u32))
+                let studio_alb = core.vec3(
+                    (0.055 + light.ground_color.x * 0.22) * grain,
+                    (0.078 + light.ground_color.y * 0.24) * grain,
+                    (0.036 + light.ground_color.z * 0.18) * grain,
+                )
+                let irr = core.vec3_add(core.vec3_scale(light.sun_color, preview_sat(sun_dir.y) * 0.52), core.vec3_scale(light.sky_color, 0.34))
+                return preview_vec3_lerp(bg, core.vec3_scale(preview_vec3_mul(studio_alb, irr), contact_ao), edge)
+            }
+        }
+    }
+    bg
+}
+
+priv fn preview_begin_frame(
+    cam: PreviewCamera,
+    light: PreviewLight,
+    bounds: core.Aabb,
+    has_asset: bool,
+    width: u32,
+    height: u32,
+) -> (PreviewCameraBasis, core.Vec3, Vec<u8>, Vec<f32>) {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let ground = preview_ground_from_aabb(bounds, has_asset)
+    let inv_w = 1.0 / width.to_f32()
+    let inv_h = 1.0 / height.to_f32()
+    for py in 0..height {
+        let row_off = py.to_u64() * width.to_u64() * 4u64
+        for px in 0..width {
+            let rd = preview_pixel_ray_dir(basis, px, py, inv_w, inv_h)
+            preview_write_rgba(preview_eval_background(rd, basis.eye, sun_dir, light, ground), mut out, row_off + px.to_u64() * 4u64)
+        }
+    }
+    (basis, sun_dir, out, zbuf)
+}
+
+@inline(always)
+priv fn preview_is_foliage_mat(mat_id: u32) -> bool {
+    mat_id == core.MAT_FOLIAGE || mat_id == core.MAT_FERN
+}
+
+/// Shades a surface point using Vein's visibility-buffer lighting model: world-space
+/// material micro-detail, two-sided foliage backlit SSS, hemisphere bounce * baked AO,
+/// moss velvet sheen, and guarded mineral/cuticle specular highlights.
+priv fn preview_shade_surface(
+    world_pos: core.Vec3,
+    normal: core.Vec3,
+    base_albedo: core.Vec3,
+    ao: f32,
+    mat_id: u32,
+    two_sided: bool,
+    cluster_mode: bool,
+    eye: core.Vec3,
+    sun_dir: core.Vec3,
+    light: PreviewLight,
+) -> core.Vec3 {
+    let v = safe_normalize_up(core.vec3_sub(eye, world_pos))
+    let is_foliage = preview_is_foliage_mat(mat_id)
+    let n = if (is_foliage || two_sided) && core.vec3_dot(normal, v) < 0.0 { core.vec3_scale(normal, -1.0) } else { normal }
+
+    if cluster_mode {
+        let ndl_c = preview_sat(core.vec3_dot(n, sun_dir))
+        return core.vec3_scale(base_albedo, (0.42 + 0.58 * (ndl_c * 0.72 + preview_sat(n.y * 0.5 + 0.5) * 0.28)) * 1.25)
+    }
+
+    let albedo = base_albedo
+    let micro_ao: f32 = 1.0
+    let rock_mica: f32 = 0.5
+    let rock_lichen: f32 = 0.0
+    if mat_id == core.MAT_BARK {
+        let n_warp = value_noise_3d(world_pos.x * 3.8, world_pos.y * 1.6, world_pos.z * 3.8, 107u32)
+        let n_fiber = value_noise_3d(world_pos.x * 18.0, world_pos.y * 4.5, world_pos.z * 18.0, 223u32)
+        let v_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.x) * 14.0 + n_warp * 5.2 + world_pos.y * 0.45)
+        let h_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.y - 0.28) * 14.0 + n_warp * 4.8 + world_pos.x * 0.55)
+        // Orient bark furrows from surface normal inclination (abs(n.y) > 0.65 -> horizontal log/branch).
+        let furrow = std.f32.lerp(v_furrow, h_furrow, geom_smoothstep(0.45, 0.70, std.f32.abs(n.y)))
+        let ridge = geom_smoothstep(0.18, 0.82, furrow * 0.68 + n_fiber * 0.32)
+        albedo = core.vec3_scale(albedo, std.f32.lerp(0.46, 1.24, ridge))
+        micro_ao = std.f32.lerp(0.62, 1.0, ridge)
+    } else if mat_id == core.MAT_ROCK {
+        let macro_grain = preview_fbm_3d(world_pos.x * 3.4, world_pos.y * 3.4, world_pos.z * 3.4, 307u32)
+        let fine_speckle = value_noise_3d(world_pos.x * 18.0, world_pos.y * 18.0, world_pos.z * 18.0, 409u32)
+        rock_mica = value_noise_3d(world_pos.x * 36.0, world_pos.y * 36.0, world_pos.z * 36.0, 503u32)
+        albedo = core.vec3_scale(albedo, std.f32.lerp(0.52, 0.96, macro_grain) * std.f32.lerp(0.72, 1.16, fine_speckle))
+        let lichen_n = preview_fbm_3d(world_pos.x * 1.4 + 5.2, world_pos.y * 1.4, world_pos.z * 1.4 + 9.4, 601u32)
+        rock_lichen = geom_smoothstep(0.55, 0.88, n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
+        albedo = preview_vec3_lerp(albedo, core.vec3(0.042, 0.082, 0.020), rock_lichen * 0.38)
+        micro_ao = std.f32.lerp(0.76, 1.0, macro_grain)
+    } else if mat_id == core.MAT_TERRAIN {
+        let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
+        let fine_litter = value_noise_3d(world_pos.x * 1.8 + 3.7, 0.0, world_pos.z * 1.8 + 11.2, 809u32)
+        let needle_grain = value_noise_3d(world_pos.x * 5.2 - 7.1, 0.0, world_pos.z * 5.2 + 2.3, 863u32)
+        let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, n.y))
+        albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
+        micro_ao = std.f32.lerp(0.84, 1.0, fine_litter)
+    } else if mat_id == core.MAT_MOSS {
+        let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
+        let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
+        albedo = core.vec3_scale(albedo, std.f32.lerp(0.56, 0.96, clump) * std.f32.lerp(0.86, 1.12, tuft))
+        micro_ao = std.f32.lerp(0.74, 1.0, clump)
+    } else if mat_id == core.MAT_FOLIAGE {
+        albedo = core.vec3_scale(albedo, std.f32.lerp(0.84, 1.18, value_noise_3d(world_pos.x * 3.2, world_pos.y * 3.2, world_pos.z * 3.2, 907u32)))
+    } else if mat_id == core.MAT_FERN {
+        albedo = core.vec3_scale(albedo, std.f32.lerp(0.82, 1.20, value_noise_3d(world_pos.x * 7.5, world_pos.y * 7.5, world_pos.z * 7.5, 953u32)))
+    }
+
+    let eff_ao = preview_sat(ao * micro_ao)
+    let ndl_raw = core.vec3_dot(n, sun_dir)
+    let ndl = preview_sat(ndl_raw)
+    let direct = preview_vec3_mul(albedo, core.vec3_scale(light.sun_color, ndl))
+    let sss = if is_foliage {
+        let vb = preview_sat(core.vec3_dot(core.vec3_scale(sun_dir, -1.0), v))
+        let vb2 = vb * vb
+        let trans = 0.72 * preview_sat(-ndl_raw) * (0.28 + 0.72 * vb2 * vb2 * vb) * std.f32.lerp(0.45, 1.0, eff_ao)
+        preview_vec3_mul(core.vec3(albedo.x * 1.32, albedo.y * 1.42, albedo.z * 0.58), core.vec3_scale(light.sun_color, trans))
+    } else {
+        core.vec3_zero()
+    }
+
+    let hemi_base = preview_vec3_lerp(core.vec3_scale(light.ground_color, 0.65), core.vec3_scale(light.sky_color, 0.52), preview_sat(n.y * 0.5 + 0.5))
+    let hemi = if is_foliage {
+        let shade_w = (1.0 - ndl) * preview_sat(-n.y * 0.55 + 0.55)
+        let cool = core.vec3(light.sky_color.x * 0.16, light.sky_color.y * 0.24, light.sky_color.z * 0.36)
+        preview_vec3_lerp(hemi_base, cool, shade_w * 0.65)
+    } else {
+        hemi_base
+    }
+    let ambient = core.vec3_scale(preview_vec3_mul(albedo, hemi), eff_ao)
+
+    // Guard half-vector normalize(L + V) against opposite-vector NaN (matching shade_visibility.slang).
+    let h_raw = core.vec3_add(sun_dir, v)
+    let h_len_sq = core.vec3_len_sq(h_raw)
+    let ndh = if h_len_sq > 1.0e-12 { preview_sat(core.vec3_dot(n, core.vec3_scale(h_raw, 1.0 / std.f32.sqrt(h_len_sq)))) } else { 0.0 }
+    let om = 1.0 - preview_sat(core.vec3_dot(n, v))
+    let om2 = om * om
+    let fres = om2 * om2 * om
+
+    let extra = if mat_id == core.MAT_ROCK || mat_id == core.MAT_BARK {
+        let h2 = ndh * ndh; let h4 = h2 * h2; let h12 = h4 * h4 * h4
+        if mat_id == core.MAT_ROCK {
+            let mineral = (0.65 + 0.55 * rock_mica) * (1.0 - rock_lichen * 0.75)
+            core.vec3_add(core.vec3_scale(light.sun_color, h12 * h12 * 0.11 * mineral * ndl), core.vec3_scale(light.sky_color, fres * 0.08 * eff_ao))
+        } else {
+            core.vec3_add(core.vec3_scale(light.sun_color, h12 * 0.07 * ndl), core.vec3_scale(light.sky_color, fres * 0.05 * eff_ao))
+        }
+    } else if is_foliage {
+        let h2 = ndh * ndh; let h4 = h2 * h2
+        core.vec3_scale(light.sun_color, h4 * h4 * h4 * h4 * 0.10 * ndl)
+    } else if mat_id == core.MAT_MOSS {
+        let sheen_col = core.vec3(albedo.x * 0.45 + 0.012, albedo.y * 0.45 + 0.032, albedo.z * 0.45 + 0.006)
+        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(hemi, core.vec3_scale(light.sun_color, 0.25 + 0.75 * ndl))), om2 * om * eff_ao)
+    } else {
+        core.vec3_zero()
+    }
+    core.vec3(direct.x + sss.x + ambient.x + extra.x, direct.y + sss.y + ambient.y + extra.y, direct.z + sss.z + ambient.z + extra.z)
+}
+
+@inline(always)
+priv fn preview_lerp_vert(a: PreviewRasterVert, b: PreviewRasterVert, t: f32) -> PreviewRasterVert {
+    PreviewRasterVert {
+        clip: core.vec4(std.f32.lerp(a.clip.x, b.clip.x, t), std.f32.lerp(a.clip.y, b.clip.y, t), std.f32.lerp(a.clip.z, b.clip.z, t), std.f32.lerp(a.clip.w, b.clip.w, t)),
+        world_pos: preview_vec3_lerp(a.world_pos, b.world_pos, t),
+        normal: preview_vec3_lerp(a.normal, b.normal, t),
+        albedo: preview_vec3_lerp(a.albedo, b.albedo, t),
+        ao: std.f32.lerp(a.ao, b.ao, t),
+        mat_id: if t < 0.5 { a.mat_id } else { b.mat_id },
+    }
+}
+
+priv fn preview_rasterize_clipped_tri(
+    v0_in: PreviewRasterVert,
+    v1_in: PreviewRasterVert,
+    v2_in: PreviewRasterVert,
+    two_sided: bool,
+    cluster_mode: bool,
+    basis: PreviewCameraBasis,
+    sun_dir: core.Vec3,
+    light: PreviewLight,
+    width: u32,
+    height: u32,
+    mut out: Vec<u8>,
+    mut zbuf: Vec<f32>,
+) {
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let v0 = v0_in; let v1 = v1_in; let v2 = v2_in
+    let iw0 = 1.0 / v0.clip.w; let iw1 = 1.0 / v1.clip.w; let iw2 = 1.0 / v2.clip.w
+    let x0 = (v0.clip.x * iw0 * 0.5 + 0.5) * wf; let y0 = (0.5 - v0.clip.y * iw0 * 0.5) * hf
+    let x1 = (v1.clip.x * iw1 * 0.5 + 0.5) * wf; let y1 = (0.5 - v1.clip.y * iw1 * 0.5) * hf
+    let x2 = (v2.clip.x * iw2 * 0.5 + 0.5) * wf; let y2 = (0.5 - v2.clip.y * iw2 * 0.5) * hf
+
+    let area = (x2 - x0) * (y1 - y0) - (y2 - y0) * (x1 - x0)
+    let allow_two_sided = two_sided || preview_is_foliage_mat(v0.mat_id) ||
+        preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
+    if area < 0.0 {
+        if !allow_two_sided { return }
+        let tv = v1; v1 = v2; v2 = tv
+        let tiw = iw1; iw1 = iw2; iw2 = tiw
+        let tx = x1; x1 = x2; x2 = tx
+        let ty = y1; y1 = y2; y2 = ty
+        area = -area
+    }
+    if area <= 1.0e-5 { return }
+
+    let min_xf = std.f32.min(x0, std.f32.min(x1, x2)); let max_xf = std.f32.max(x0, std.f32.max(x1, x2))
+    let min_yf = std.f32.min(y0, std.f32.min(y1, y2)); let max_yf = std.f32.max(y0, std.f32.max(y1, y2))
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf >= wf || min_yf >= hf { return }
+
+    let min_x = std.f32.max(0.0, std.f32.floor(min_xf)).to_u32()
+    let max_x = std.f32.min(wf - 1.0, std.f32.ceil(max_xf)).to_u32()
+    let min_y = std.f32.max(0.0, std.f32.floor(min_yf)).to_u32()
+    let max_y = std.f32.min(hf - 1.0, std.f32.ceil(max_yf)).to_u32()
+    if min_x > max_x || min_y > max_y { return }
+
+    let inv_area = 1.0 / area
+    let p0_w = core.vec3_scale(v0.world_pos, iw0); let p1_w = core.vec3_scale(v1.world_pos, iw1); let p2_w = core.vec3_scale(v2.world_pos, iw2)
+    let n0_w = core.vec3_scale(v0.normal, iw0);    let n1_w = core.vec3_scale(v1.normal, iw1);    let n2_w = core.vec3_scale(v2.normal, iw2)
+    let c0_w = core.vec3_scale(v0.albedo, iw0);    let c1_w = core.vec3_scale(v1.albedo, iw1);    let c2_w = core.vec3_scale(v2.albedo, iw2)
+    let ao0_w = v0.ao * iw0; let ao1_w = v1.ao * iw1; let ao2_w = v2.ao * iw2
+
+    let dx0 = y2 - y1; let dy0 = x1 - x2
+    let dx1 = y0 - y2; let dy1 = x2 - x0
+    let dx2 = y1 - y0; let dy2 = x0 - x1
+    let start_px = min_x.to_f32() + 0.5; let start_py = min_y.to_f32() + 0.5
+    let row_e0 = (start_px - x1) * dx0 + (start_py - y1) * dy0
+    let row_e1 = (start_px - x2) * dx1 + (start_py - y2) * dy1
+    let row_e2 = (start_px - x0) * dx2 + (start_py - y0) * dy2
+    let w_u64 = width.to_u64()
+
+    for py in min_y..=max_y {
+        let e0 = row_e0; let e1 = row_e1; let e2 = row_e2
+        let row_idx = py.to_u64() * w_u64
+        for px in min_x..=max_x {
+            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                let b0 = e0 * inv_area; let b1 = e1 * inv_area; let b2 = e2 * inv_area
+                let inv_w = b0 * iw0 + b1 * iw1 + b2 * iw2
+                let z = basis.near * inv_w
+                let pidx = row_idx + px.to_u64()
+                if z > zbuf[pidx] {
+                    zbuf[pidx] = z
+                    let w = 1.0 / inv_w
+                    let world_pos = preview_bary_vec3(b0, b1, b2, p0_w, p1_w, p2_w, w)
+                    let normal = safe_normalize_up(preview_bary_vec3(b0, b1, b2, n0_w, n1_w, n2_w, w))
+                    let raw_alb = preview_bary_vec3(b0, b1, b2, c0_w, c1_w, c2_w, w)
+                    let albedo = core.vec3(preview_sat(raw_alb.x), preview_sat(raw_alb.y), preview_sat(raw_alb.z))
+                    let ao = preview_sat((b0 * ao0_w + b1 * ao1_w + b2 * ao2_w) * w)
+                    let mat_id = if b0 >= b1 && b0 >= b2 { v0.mat_id } else if b1 >= b2 { v1.mat_id } else { v2.mat_id }
+                    let lit = preview_shade_surface(
+                        world_pos, normal, albedo, ao, mat_id, allow_two_sided,
+                        cluster_mode, basis.eye, sun_dir, light,
+                    )
+                    preview_write_rgba(lit, mut out, pidx * 4u64)
+                }
+            }
+            e0 += dx0; e1 += dx1; e2 += dx2
+        }
+        row_e0 += dy0; row_e1 += dy1; row_e2 += dy2
+    }
+}
+
+/// Clips a triangle against the near plane (`clip.w >= basis.near`) in one 4-vertex
+/// Sutherland-Hodgman pass preserving exact per-vertex material IDs, then rasterizes.
+priv fn preview_submit_triangle(
+    v0: PreviewRasterVert,
+    v1: PreviewRasterVert,
+    v2: PreviewRasterVert,
+    two_sided: bool,
+    cluster_mode: bool,
+    basis: PreviewCameraBasis,
+    sun_dir: core.Vec3,
+    light: PreviewLight,
+    width: u32,
+    height: u32,
+    mut out: Vec<u8>,
+    mut zbuf: Vec<f32>,
+) {
+    let near = basis.near
+    if v0.clip.w >= near && v1.clip.w >= near && v2.clip.w >= near {
+        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+        return
+    }
+    if v0.clip.w < near && v1.clip.w < near && v2.clip.w < near { return }
+
+    let inp: [PreviewRasterVert; 3] = [v0, v1, v2]
+    let poly: [PreviewRasterVert; 4] = [v0, v0, v0, v0]
+    let n_out: u64 = 0u64
+    let prev = inp[2]
+    let prev_in = prev.clip.w >= near
+    for i in 0u64..3u64 {
+        let curr = inp[i]
+        let curr_in = curr.clip.w >= near
+        if prev_in != curr_in {
+            poly[n_out] = preview_lerp_vert(prev, curr, (near - prev.clip.w) / (curr.clip.w - prev.clip.w))
+            n_out += 1u64
+        }
+        if curr_in {
+            poly[n_out] = curr
+            n_out += 1u64
+        }
+        prev = curr
+        prev_in = curr_in
+    }
+    if n_out >= 3u64 {
+        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+    }
+    if n_out == 4u64 {
+        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+    }
+}
+
+priv fn preview_make_raw_vert(mesh: RawMesh, idx: u64, vp: core.Mat4) -> PreviewRasterVert {
+    let p = mesh.positions[idx]
+    let (n, tint_word, mw) = raw_mesh_vertex_attrs(mesh, idx)
+    let (albedo, ao) = preview_unpack_srgb_tint_ao(tint_word)
+    let (mat_id, _, _, _) = core.unpack_material_wind(mw)
+    PreviewRasterVert {
+        clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
+        world_pos: p, normal: n, albedo: albedo, ao: ao, mat_id: mat_id,
+    }
+}
+
+priv fn preview_make_cooked_vert(v: ClusterVertex, vp: core.Mat4, color_by_cluster: bool, cluster_col: core.Vec3) -> PreviewRasterVert {
+    let p = core.vec3(v.px, v.py, v.pz)
+    let (mat_id, _, _, _) = core.unpack_material_wind(v.material_wind)
+    let (albedo, ao) = if color_by_cluster { (cluster_col, 1.0f32) } else { preview_unpack_srgb_tint_ao(v.tint_ao) }
+    PreviewRasterVert {
+        clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
+        world_pos: p, normal: core.unpack_normal_oct16(v.packed_normal), albedo: albedo, ao: ao, mat_id: mat_id,
+    }
+}
+
+/// Renders a procedural `RawMesh` to an `RGBA8` buffer (`width * height * 4` bytes)
+/// ready for `core.png_encode_rgba8`, with atmospheric sky, studio ground disc + contact
+/// shadow, Reverse-Z perspective-correct rasterization, and Vein's visibility lighting model.
+pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let (bounds_box, _) = core.bounds_from_points(mesh.positions)
+    let (basis, sun_dir, out, zbuf) = preview_begin_frame(cam, light, bounds_box, mesh.positions.len() > 0u64, width, height)
+    let n_verts = mesh.positions.len()
+    for t in 0..(mesh.indices.len() / 3u64) {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
+        preview_submit_triangle(
+            preview_make_raw_vert(mesh, i0, basis.vp),
+            preview_make_raw_vert(mesh, i1, basis.vp),
+            preview_make_raw_vert(mesh, i2, basis.vp),
+            mesh.two_sided, false, basis, sun_dir, light, width, height, mut out, mut zbuf,
+        )
+    }
+    out
+}
+
+/// Renders a cooked 64v/124t meshlet `CookedMesh` directly from 24-byte `ClusterVertex`
+/// records and packed U8x3 triangles. Set `color_by_cluster = true` to inspect meshlet
+/// spatial coherence and CLOD transitions with vivid per-cluster hash colors.
+pub fn render_cooked_mesh_preview(
+    cooked: CookedMesh,
+    cam: PreviewCamera,
+    light: PreviewLight,
+    width: u32,
+    height: u32,
+    color_by_cluster: bool,
+) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let box_all = core.aabb_empty()
+    for i in 0..cooked.vertices.len() {
+        let v = cooked.vertices[i]
+        box_all = core.aabb_expand_point(box_all, core.vec3(v.px, v.py, v.pz))
+    }
+    let (basis, sun_dir, out, zbuf) = preview_begin_frame(cam, light, box_all, cooked.vertices.len() > 0u64, width, height)
+    let v_total = cooked.vertices.len()
+    let t_total = cooked.packed_triangles.len()
+    for c_idx in 0..cooked.clusters.len() {
+        let ch = cooked.clusters[c_idx]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        let v_off = ch.vertex_offset.to_u64()
+        let t_off = ch.triangle_offset.to_u64()
+        let cluster_col = if color_by_cluster { preview_cluster_hash_color(c_idx.to_u32()) } else { core.vec3_zero() }
+        for ti in 0..tc.to_u64() {
+            if t_off + ti >= t_total { break }
+            let (l0, l1, l2) = core.unpack_triangle_u8x3(cooked.packed_triangles[t_off + ti])
+            if l0.to_u32() >= vc || l1.to_u32() >= vc || l2.to_u32() >= vc { continue }
+            let g0 = v_off + l0.to_u64(); let g1 = v_off + l1.to_u64(); let g2 = v_off + l2.to_u64()
+            if g0 >= v_total || g1 >= v_total || g2 >= v_total { continue }
+            let v0 = preview_make_cooked_vert(cooked.vertices[g0], basis.vp, color_by_cluster, cluster_col)
+            let v1 = preview_make_cooked_vert(cooked.vertices[g1], basis.vp, color_by_cluster, cluster_col)
+            let v2 = preview_make_cooked_vert(cooked.vertices[g2], basis.vp, color_by_cluster, cluster_col)
+            // Infer two-sided strictly from vertex foliage/fern materials rather than normal_cone.
+            let two_sided = preview_is_foliage_mat(v0.mat_id) ||
+                preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
+            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, basis, sun_dir, light, width, height, mut out, mut zbuf)
+        }
+    }
+    out
+}
+
+priv fn preview_project_aabb_rect(bmin: core.Vec3, bmax: core.Vec3, basis: PreviewCameraBasis, width: u32, height: u32) -> (bool, u32, u32, u32, u32) {
+    let wf = width.to_f32(); let hf = height.to_f32()
+    let min_x = std.f32.INFINITY; let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY; let max_y = std.f32.NEG_INFINITY
+    let any_behind = for corner in 0..8u32 {
+        let clip = core.mat4_mul_vec4(basis.vp, core.vec4(
+            if (corner & 1u32) != 0u32 { bmax.x } else { bmin.x },
+            if (corner & 2u32) != 0u32 { bmax.y } else { bmin.y },
+            if (corner & 4u32) != 0u32 { bmax.z } else { bmin.z },
+            1.0,
+        ))
+        if clip.w <= basis.near { break true }
+        let iw = 1.0 / clip.w
+        let sx = (clip.x * iw * 0.5 + 0.5) * wf
+        let sy = (0.5 - clip.y * iw * 0.5) * hf
+        if sx < min_x { min_x = sx }; if sx > max_x { max_x = sx }
+        if sy < min_y { min_y = sy }; if sy > max_y { max_y = sy }
+    } else {
+        false
+    }
+    if any_behind { return (true, 0u32, width - 1u32, 0u32, height - 1u32) }
+    if max_x < 0.0 || max_y < 0.0 || min_x >= wf || min_y >= hf { return (false, 0u32, 0u32, 0u32, 0u32) }
+    let x0 = std.f32.max(0.0, std.f32.floor(min_x)).to_u32(); let x1 = std.f32.min(wf - 1.0, std.f32.ceil(max_x)).to_u32()
+    let y0 = std.f32.max(0.0, std.f32.floor(min_y)).to_u32(); let y1 = std.f32.min(hf - 1.0, std.f32.ceil(max_y)).to_u32()
+    (x0 <= x1 && y0 <= y1, x0, x1, y0, y1)
+}
+
+@inline(always)
+priv fn preview_intersect_ray_aabb(ro: core.Vec3, rd: core.Vec3, bmin: core.Vec3, bmax: core.Vec3) -> (f32, f32) {
+    let sx = if std.f32.abs(rd.x) > 1.0e-7 { 1.0 / rd.x } else if rd.x < 0.0 { -1.0e7 } else { 1.0e7 }
+    let sy = if std.f32.abs(rd.y) > 1.0e-7 { 1.0 / rd.y } else if rd.y < 0.0 { -1.0e7 } else { 1.0e7 }
+    let sz = if std.f32.abs(rd.z) > 1.0e-7 { 1.0 / rd.z } else if rd.z < 0.0 { -1.0e7 } else { 1.0e7 }
+    let t0x = (bmin.x - ro.x) * sx; let t1x = (bmax.x - ro.x) * sx
+    let t0y = (bmin.y - ro.y) * sy; let t1y = (bmax.y - ro.y) * sy
+    let t0z = (bmin.z - ro.z) * sz; let t1z = (bmax.z - ro.z) * sz
+    let tmin = std.f32.max(std.f32.max(std.f32.min(t0x, t1x), std.f32.min(t0y, t1y)), std.f32.max(std.f32.min(t0z, t1z), 0.0))
+    let tmax = std.f32.min(std.f32.min(std.f32.max(t0x, t1x), std.f32.max(t0y, t1y)), std.f32.max(t0z, t1z))
+    (tmin, tmax)
+}
+
+priv fn preview_march_brick_dda(
+    brick: core.VoxelBrickHeader,
+    attrs: [VoxelAttr],
+    ro: core.Vec3,
+    rd: core.Vec3,
+    enter_t: f32,
+    exit_t: f32,
+    sun_dir: core.Vec3,
+    light: PreviewLight,
+    mut acc: Vec<f32>,
+    acc_off: u64,
+) {
+    let vs = brick.voxel_size
+    let t = enter_t + 1.0e-4
+    if vs <= 1.0e-6 || t >= exit_t { return }
+    let inv_vs = 1.0 / vs
+    let bmin = core.vec3(brick.origin_x, brick.origin_y, brick.origin_z)
+    let ix = std.f32.clamp(std.f32.floor((ro.x + rd.x * t - bmin.x) * inv_vs), 0.0, 3.0).to_i32()
+    let iy = std.f32.clamp(std.f32.floor((ro.y + rd.y * t - bmin.y) * inv_vs), 0.0, 3.0).to_i32()
+    let iz = std.f32.clamp(std.f32.floor((ro.z + rd.z * t - bmin.z) * inv_vs), 0.0, 3.0).to_i32()
+
+    let step_x: i32 = if rd.x >= 0.0 { 1 } else { -1 }
+    let step_y: i32 = if rd.y >= 0.0 { 1 } else { -1 }
+    let step_z: i32 = if rd.z >= 0.0 { 1 } else { -1 }
+    let t_dx = if std.f32.abs(rd.x) > 1.0e-6 { vs / std.f32.abs(rd.x) } else { 1.0e30 }
+    let t_dy = if std.f32.abs(rd.y) > 1.0e-6 { vs / std.f32.abs(rd.y) } else { 1.0e30 }
+    let t_dz = if std.f32.abs(rd.z) > 1.0e-6 { vs / std.f32.abs(rd.z) } else { 1.0e30 }
+    let t_mx = if std.f32.abs(rd.x) > 1.0e-6 { (bmin.x + (if rd.x >= 0.0 { ix + 1 } else { ix }).to_f32() * vs - ro.x) / rd.x } else { 1.0e30 }
+    let t_my = if std.f32.abs(rd.y) > 1.0e-6 { (bmin.y + (if rd.y >= 0.0 { iy + 1 } else { iy }).to_f32() * vs - ro.y) / rd.y } else { 1.0e30 }
+    let t_mz = if std.f32.abs(rd.z) > 1.0e-6 { (bmin.z + (if rd.z >= 0.0 { iz + 1 } else { iz }).to_f32() * vs - ro.z) / rd.z } else { 1.0e30 }
+
+    let ar = acc[acc_off]; let ag = acc[acc_off + 1u64]; let ab = acc[acc_off + 2u64]; let trans = acc[acc_off + 3u64]
+    let sky_fill = core.vec3_scale(light.sky_color, 0.52)
+    let ground_fill = core.vec3_scale(light.ground_color, 0.65)
+
+    for _ in 0..12 {
+        if ix < 0 || ix > 3 || iy < 0 || iy > 3 || iz < 0 || iz > 3 || trans < 0.02 || t >= exit_t { break }
+        let t_next = std.f32.min(t_mx, std.f32.min(t_my, t_mz))
+        let dt = std.f32.max(std.f32.min(t_next, exit_t) - t, 0.0)
+        let ux = ix.to_u32(); let uy = iy.to_u32(); let uz = iz.to_u32()
+
+        if core.voxel_brick_is_occupied(brick, ux, uy, uz) {
+            let .Some(attr_idx) = core.voxel_brick_attr_index(brick, ux, uy, uz) else { break }
+            if attr_idx.to_u64() < attrs.len() {
+                let attr = attrs[attr_idx.to_u64()]
+                let (albedo, ext) = preview_unpack_srgb_tint_ao(attr.albedo_extinction)
+                let n = safe_normalize_up(core.unpack_normal_snorm8x3(attr.packed_normal))
+                let ndl_raw = core.vec3_dot(n, sun_dir)
+                let s_term = preview_sat(ndl_raw) + 0.38 * preview_sat(-ndl_raw)
+                let hemi = preview_vec3_lerp(ground_fill, sky_fill, preview_sat(n.y * 0.5 + 0.5))
+                let lit = preview_vec3_mul(albedo, core.vec3_add(core.vec3_scale(light.sun_color, s_term), hemi))
+                let alpha = preview_sat(ext * std.f32.clamp(dt * inv_vs, 0.4, 1.25) * 0.85)
+                let w = trans * alpha
+                ar += lit.x * w; ag += lit.y * w; ab += lit.z * w
+                trans *= 1.0 - alpha
+            }
+        }
+        t = t_next
+        if t_mx <= t_my && t_mx <= t_mz { ix += step_x; t_mx += t_dx } else if t_my <= t_mz { iy += step_y; t_my += t_dy } else { iz += step_z; t_mz += t_dz }
+    }
+    acc[acc_off] = ar; acc[acc_off + 1u64] = ag; acc[acc_off + 2u64] = ab; acc[acc_off + 3u64] = trans
+}
+
+/// Raymarches sparse 4x4x4 `VoxelBrickHeader` bricks using exact `core.voxel_brick_is_occupied`
+/// and `core.voxel_brick_attr_index` popcount indirection, shaded with directional sun + sky bounce
+/// and ACES tonemapping for direct visual comparison against LOD0 meshes.
+pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let pixel_count = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let acc: Vec<f32> = Vec.filled(pixel_count * 4u64, 0.0)
+    for p in 0..pixel_count { acc[p * 4u64 + 3u64] = 1.0 }
+
+    let basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let vox_box = core.aabb_empty()
+    let order: Vec<PreviewBrickOrder> = Vec.with_capacity(vox.bricks.len())
+    for bi in 0..vox.bricks.len() {
+        let b = vox.bricks[bi]
+        let span = b.voxel_size * 4.0
+        let bmin = core.vec3(b.origin_x, b.origin_y, b.origin_z)
+        let bmax = core.vec3(b.origin_x + span, b.origin_y + span, b.origin_z + span)
+        vox_box = core.aabb_expand_point(core.aabb_expand_point(vox_box, bmin), bmax)
+        let center = core.vec3(b.origin_x + span * 0.5, b.origin_y + span * 0.5, b.origin_z + span * 0.5)
+        order.push(PreviewBrickOrder { dist_key: std.f32.to_bits(core.vec3_len_sq(core.vec3_sub(center, basis.eye))), idx: bi.to_u32() })
+    }
+    std.sort.sort_by_key(mut order) { e => e.dist_key }
+
+    let inv_w = 1.0 / width.to_f32(); let inv_h = 1.0 / height.to_f32()
+    let w_u64 = width.to_u64()
+    for oi in 0..order.len() {
+        let b = vox.bricks[order[oi].idx.to_u64()]
+        if b.voxel_size <= 1.0e-6 { continue }
+        let span = b.voxel_size * 4.0
+        let bmin = core.vec3(b.origin_x, b.origin_y, b.origin_z)
+        let bmax = core.vec3(b.origin_x + span, b.origin_y + span, b.origin_z + span)
+        let (visible, x0, x1, y0, y1) = preview_project_aabb_rect(bmin, bmax, basis, width, height)
+        if !visible { continue }
+        for py in y0..=y1 {
+            let row_idx = py.to_u64() * w_u64
+            for px in x0..=x1 {
+                let acc_off = (row_idx + px.to_u64()) * 4u64
+                if acc[acc_off + 3u64] < 0.02 { continue }
+                let rd = preview_pixel_ray_dir(basis, px, py, inv_w, inv_h)
+                let (enter_t, exit_t) = preview_intersect_ray_aabb(basis.eye, rd, bmin, bmax)
+                if enter_t < exit_t {
+                    preview_march_brick_dda(b, vox.attrs, basis.eye, rd, enter_t, exit_t, sun_dir, light, mut acc, acc_off)
+                }
+            }
+        }
+    }
+
+    let ground = preview_ground_from_aabb(vox_box, vox.bricks.len() > 0u64)
+    for py in 0..height {
+        let row_idx = py.to_u64() * w_u64
+        for px in 0..width {
+            let off = (row_idx + px.to_u64()) * 4u64
+            let bg = preview_eval_background(preview_pixel_ray_dir(basis, px, py, inv_w, inv_h), basis.eye, sun_dir, light, ground)
+            let trans = acc[off + 3u64]
+            preview_write_rgba(core.vec3(acc[off] + bg.x * trans, acc[off + 1u64] + bg.y * trans, acc[off + 2u64] + bg.z * trans), mut out, off)
+        }
+    }
+    out
+}
+
+/// Bounds-checked RGBA8 tile blit for assembling multi-asset PNG contact sheets.
+pub fn blit_tile_rgba(mut dst: Vec<u8>, dst_w: u32, dst_h: u32, src: [u8], src_w: u32, src_h: u32, dst_x: u32, dst_y: u32) {
+    if dst_w == 0u32 || dst_h == 0u32 || src_w == 0u32 || src_h == 0u32 || dst_x >= dst_w || dst_y >= dst_h { return }
+    let dst_stride = dst_w.to_u64() * 4u64
+    let src_stride = src_w.to_u64() * 4u64
+    let eff_dst_h = if dst_h.to_u64() < dst.len() / dst_stride { dst_h.to_u64() } else { dst.len() / dst_stride }
+    let eff_src_h = if src_h.to_u64() < src.len() / src_stride { src_h.to_u64() } else { src.len() / src_stride }
+    let dy_u64 = dst_y.to_u64()
+    if dy_u64 >= eff_dst_h { return }
+
+    let copy_w = if src_w.to_u64() < (dst_w - dst_x).to_u64() { src_w.to_u64() } else { (dst_w - dst_x).to_u64() }
+    let copy_h = if eff_src_h < eff_dst_h - dy_u64 { eff_src_h } else { eff_dst_h - dy_u64 }
+    let copy_bytes = copy_w * 4u64
+    let dx_bytes = dst_x.to_u64() * 4u64
+    for y in 0..copy_h {
+        let src_off = y * src_stride
+        let dst_off = (dy_u64 + y) * dst_stride + dx_bytes
+        for i in 0..copy_bytes {
+            dst[dst_off + i] = src[src_off + i]
+        }
+    }
+}

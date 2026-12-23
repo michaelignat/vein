@@ -110,7 +110,7 @@ pub fn build_agent_forest_scene(spec: ForestSceneSpec) -> ForestScene {
     let terrain_raw = geom.gen_terrain_patch(origin, origin, spec.area_size, spec.terrain_grid_res, spec.seed)
     let terrain_clod = geom.clod_build(terrain_raw, spec.clod_levels)
 
-    let pine_raw = geom.gen_pine_tree(seed_offset(spec.seed, 17u32), 12, 6)
+    let pine_raw = geom.gen_douglas_fir(seed_offset(spec.seed, 17u32))
     let pine_clod = geom.clod_build(pine_raw, spec.clod_levels)
     let pine_voxels = geom.voxelize_mesh_to_bricks(pine_raw, spec.voxel_size)
 

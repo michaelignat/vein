@@ -137,3 +137,23 @@ test "binary layout writes match exact Metal 3 and Vulkan 1.3 byte offsets" {
     assert byte_arena_get_u32_le(a, voff + 8) == 512
     assert byte_arena_get_f32_le(a, voff + 28) == 0.5
 }
+
+test "octahedral SNORM16x2 normal and material_wind packing roundtrip accurately" {
+    let samples: Vec<Vec3> = [
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, 0.0, -1.0),
+        vec3(0.577, -0.577, -0.577),
+        vec3(-0.35, 0.82, 0.45),
+    ]
+    for i in 0..samples.len() {
+        let want = vec3_normalize(samples[i])
+        let got = unpack_normal_oct16(pack_normal_oct16(want))
+        assert std.f32.abs(want.x - got.x) < 2.0e-4
+        assert std.f32.abs(want.y - got.y) < 2.0e-4
+        assert std.f32.abs(want.z - got.z) < 2.0e-4
+    }
+
+    let mw = pack_material_wind(MAT_FOLIAGE, 3, 180, 95)
+    let (mat, sub, bend, flutter) = unpack_material_wind(mw)
+    assert mat == MAT_FOLIAGE && sub == 3 && bend == 180 && flutter == 95
+}

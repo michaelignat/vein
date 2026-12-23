@@ -15,17 +15,35 @@ pub struct ClodAsset {
 }
 
 @derive(Copy, Eq)
-struct Vec3Key {
+struct Vec3MatKey {
     x: i32
     y: i32
     z: i32
+    mat: u32
 }
 
-priv fn quantize_pos(p: core.Vec3, inv_cell: f32) -> Vec3Key {
-    Vec3Key {
+@derive(Copy)
+struct CellAccum {
+    key: Vec3MatKey
+    pos: core.Vec3
+    norm: core.Vec3
+    sum_r: u32
+    sum_g: u32
+    sum_b: u32
+    sum_ao: u32
+    count: u32
+    sub: u8
+    bend: u8
+    flutter: u8
+    locked: bool
+}
+
+priv fn quantize_pos_mat(p: core.Vec3, inv_cell: f32, mw: u32) -> Vec3MatKey {
+    Vec3MatKey {
         x: std.f32.floor(p.x * inv_cell).to_i32(),
         y: std.f32.floor(p.y * inv_cell).to_i32(),
         z: std.f32.floor(p.z * inv_cell).to_i32(),
+        mat: mw & 0x0FFFu32,
     }
 }
 
@@ -110,28 +128,25 @@ priv fn simplify_group_mesh(move mesh: RawMesh, cell_size: f32, lock_boundaries:
     let inv_cell = 1.0 / cell_size
     let table_cap = next_pow2_u64(n_verts * 2 + 16)
     let table_mask = table_cap - 1
-    let slot_to_cell: Vec<i32> = Vec.with_capacity(table_cap)
-    for _ in 0..table_cap { slot_to_cell.push(-1) }
-
-    let cell_keys: Vec<Vec3Key> = Vec.with_capacity(n_verts)
-    let sum_pos: Vec<core.Vec3> = Vec.with_capacity(n_verts)
-    let sum_norm: Vec<core.Vec3> = Vec.with_capacity(n_verts)
-    let cell_count: Vec<u32> = Vec.with_capacity(n_verts)
-    let cell_locked: Vec<bool> = Vec.with_capacity(n_verts)
+    let slot_to_cell: Vec<i32> = Vec.filled(table_cap, -1i32)
+    let cells: Vec<CellAccum> = Vec.with_capacity(n_verts)
     let vert_remap: Vec<u32> = Vec.with_capacity(n_verts)
 
     for i in 0..n_verts {
         let p = mesh.positions[i]
-        let n = if i < mesh.normals.len() { mesh.normals[i] } else { core.vec3(0.0, 1.0, 0.0) }
-        let k = quantize_pos(p, inv_cell)
+        let (n, tint, mw) = raw_mesh_vertex_attrs(mesh, i)
+        let (r, g, b, ao) = core.unpack_tint_ao(tint)
+        let (_, sub, bend, flutter) = core.unpack_material_wind(mw)
+        let k = quantize_pos_mat(p, inv_cell, mw)
 
-        // Open-addressed O(1) lookup by quantized 3D grid cell.
-        let slot = core.hash_3d(k.x, k.y, k.z, 0x9E37_79B9).to_u64() & table_mask
+        // Open-addressed O(1) lookup keyed by quantized 3D grid cell + material ID so
+        // bark/foliage and rock/moss boundaries never smear across materials.
+        let slot = core.hash_3d(k.x, k.y, k.z, 0x9E37_79B9u32 ^ k.mat).to_u64() & table_mask
         let found: i32 = -1
         while slot_to_cell[slot] >= 0 {
             let cid = slot_to_cell[slot]
-            let ck = cell_keys[cid.to_u64()]
-            if ck.x == k.x && ck.y == k.y && ck.z == k.z {
+            let ck = cells[cid.to_u64()].key
+            if ck.x == k.x && ck.y == k.y && ck.z == k.z && ck.mat == k.mat {
                 found = cid
                 break
             }
@@ -140,36 +155,62 @@ priv fn simplify_group_mesh(move mesh: RawMesh, cell_size: f32, lock_boundaries:
 
         if found >= 0 {
             let ci = found.to_u64()
-            if boundary[i] && !cell_locked[ci] {
-                // Pin this cell to the locked boundary position to preserve group seams.
-                sum_pos[ci] = p
-                sum_norm[ci] = n
-                cell_count[ci] = 1
-                cell_locked[ci] = true
-            } else if !cell_locked[ci] {
-                sum_pos[ci] = core.vec3_add(sum_pos[ci], p)
-                sum_norm[ci] = core.vec3_add(sum_norm[ci], n)
-                cell_count[ci] += 1
+            let cur = cells[ci]
+            let max_bend = if bend > cur.bend { bend } else { cur.bend }
+            let max_flutter = if flutter > cur.flutter { flutter } else { cur.flutter }
+            let next = if boundary[i] && !cur.locked {
+                CellAccum {
+                    key: cur.key, pos: p, norm: n,
+                    sum_r: r.to_u32(), sum_g: g.to_u32(), sum_b: b.to_u32(), sum_ao: ao.to_u32(),
+                    count: 1u32, sub: sub.to_u8(), bend: max_bend, flutter: max_flutter, locked: true,
+                }
+            } else if !cur.locked {
+                CellAccum {
+                    key: cur.key, pos: core.vec3_add(cur.pos, p), norm: core.vec3_add(cur.norm, n),
+                    sum_r: cur.sum_r + r.to_u32(), sum_g: cur.sum_g + g.to_u32(),
+                    sum_b: cur.sum_b + b.to_u32(), sum_ao: cur.sum_ao + ao.to_u32(),
+                    count: cur.count + 1u32, sub: cur.sub, bend: max_bend, flutter: max_flutter, locked: false,
+                }
+            } else {
+                CellAccum {
+                    key: cur.key, pos: cur.pos, norm: cur.norm,
+                    sum_r: cur.sum_r, sum_g: cur.sum_g, sum_b: cur.sum_b, sum_ao: cur.sum_ao,
+                    count: cur.count, sub: cur.sub, bend: max_bend, flutter: max_flutter, locked: true,
+                }
             }
+            cells[ci] = next
             vert_remap.push(found.to_u32())
         } else {
-            let new_id = cell_keys.len().to_u32()
+            let new_id = cells.len().to_u32()
             slot_to_cell[slot] = new_id.to_i32()
-            cell_keys.push(k)
-            sum_pos.push(p)
-            sum_norm.push(n)
-            cell_count.push(1)
-            cell_locked.push(boundary[i])
+            cells.push(CellAccum {
+                key: k, pos: p, norm: n,
+                sum_r: r.to_u32(), sum_g: g.to_u32(), sum_b: b.to_u32(), sum_ao: ao.to_u32(),
+                count: 1u32, sub: sub.to_u8(), bend: bend, flutter: flutter, locked: boundary[i],
+            })
             vert_remap.push(new_id)
         }
     }
 
-    let out_pos: Vec<core.Vec3> = Vec.with_capacity(cell_keys.len())
-    let out_norm: Vec<core.Vec3> = Vec.with_capacity(cell_keys.len())
-    for c in 0..cell_keys.len() {
-        let inv = 1.0 / cell_count[c].to_f32()
-        out_pos.push(core.vec3_scale(sum_pos[c], inv))
-        out_norm.push(core.vec3_normalize(sum_norm[c]))
+    let n_cells = cells.len()
+    let out_pos: Vec<core.Vec3> = Vec.with_capacity(n_cells)
+    let out_norm: Vec<core.Vec3> = Vec.with_capacity(n_cells)
+    let out_tint: Vec<u32> = Vec.with_capacity(n_cells)
+    let out_mw: Vec<u32> = Vec.with_capacity(n_cells)
+    for c in 0..n_cells {
+        let cell = cells[c]
+        let cnt = cell.count
+        let half = cnt / 2u32
+        let inv = 1.0 / cnt.to_f32()
+        out_pos.push(core.vec3_scale(cell.pos, inv))
+        out_norm.push(safe_normalize_up(cell.norm))
+        out_tint.push(core.pack_tint_ao(
+            ((cell.sum_r + half) / cnt).to_u8(),
+            ((cell.sum_g + half) / cnt).to_u8(),
+            ((cell.sum_b + half) / cnt).to_u8(),
+            ((cell.sum_ao + half) / cnt).to_u8(),
+        ))
+        out_mw.push(core.pack_material_wind(cell.key.mat, cell.sub.to_u32(), cell.bend, cell.flutter))
     }
 
     let max_err: f32 = 0.0
@@ -195,18 +236,24 @@ priv fn simplify_group_mesh(move mesh: RawMesh, cell_size: f32, lock_boundaries:
         let i0 = mesh.indices[0].to_u64()
         let i1 = mesh.indices[1].to_u64()
         let i2 = mesh.indices[2].to_u64()
-        let fb_pos: Vec<core.Vec3> = [mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]]
-        let fb_norm: Vec<core.Vec3> = [
-            if i0 < mesh.normals.len() { mesh.normals[i0] } else { core.vec3(0.0, 1.0, 0.0) },
-            if i1 < mesh.normals.len() { mesh.normals[i1] } else { core.vec3(0.0, 1.0, 0.0) },
-            if i2 < mesh.normals.len() { mesh.normals[i2] } else { core.vec3(0.0, 1.0, 0.0) },
-        ]
-        return (RawMesh { positions: fb_pos, normals: fb_norm, indices: [0, 1, 2], two_sided: mesh.two_sided }, std.f32.max(max_err, cell_size))
+        let (n0, t0, mw0) = raw_mesh_vertex_attrs(mesh, i0)
+        let (n1, t1, mw1) = raw_mesh_vertex_attrs(mesh, i1)
+        let (n2, t2, mw2) = raw_mesh_vertex_attrs(mesh, i2)
+        return (RawMesh {
+            positions: [mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]],
+            normals: [safe_normalize_up(n0), safe_normalize_up(n1), safe_normalize_up(n2)],
+            tint_ao: [t0, t1, t2],
+            material_wind: [mw0, mw1, mw2],
+            indices: [0, 1, 2],
+            two_sided: mesh.two_sided,
+        }, std.f32.max(max_err, cell_size))
     }
 
     (RawMesh {
         positions: out_pos,
         normals: out_norm,
+        tint_ao: out_tint,
+        material_wind: out_mw,
         indices: out_indices,
         two_sided: mesh.two_sided,
     }, std.f32.max(max_err, cell_size * 0.25))
@@ -250,7 +297,10 @@ pub fn clod_build(mesh: RawMesh, max_levels: u32) -> ClodAsset {
             let max_child_err: f32 = 0.0
             let merged_pos: Vec<core.Vec3> = []
             let merged_norm: Vec<core.Vec3> = []
+            let merged_tint: Vec<u32> = []
+            let merged_mw: Vec<u32> = []
             let merged_idx: Vec<u32> = []
+            let group_wind_pad: f32 = 0.0
 
             for k in g_start..g_end {
                 let cid = active_ids[k]
@@ -263,7 +313,11 @@ pub fn clod_build(mesh: RawMesh, max_levels: u32) -> ClodAsset {
                 for vi in 0..vc.to_u64() {
                     let v = all_verts[ch.vertex_offset.to_u64() + vi]
                     merged_pos.push(core.vec3(v.px, v.py, v.pz))
-                    merged_norm.push(core.unpack_normal_snorm8x3(v.packed_normal))
+                    merged_norm.push(core.unpack_normal_oct16(v.packed_normal))
+                    merged_tint.push(v.tint_ao)
+                    merged_mw.push(v.material_wind)
+                    let pad = wind_pad_from_packed(v.material_wind)
+                    if pad > group_wind_pad { group_wind_pad = pad }
                 }
                 for ti in 0..tc.to_u64() {
                     let (i0, i1, i2) = core.unpack_triangle_u8x3(all_tris[ch.triangle_offset.to_u64() + ti])
@@ -273,10 +327,18 @@ pub fn clod_build(mesh: RawMesh, max_levels: u32) -> ClodAsset {
                 }
             }
 
-            let (_, g_sphere) = core.bounds_from_points(merged_pos)
+            let (_, g_raw_sphere) = core.bounds_from_points(merged_pos)
+            let g_sphere = core.Sphere {
+                cx: g_raw_sphere.cx,
+                cy: g_raw_sphere.cy,
+                cz: g_raw_sphere.cz,
+                r: g_raw_sphere.r + group_wind_pad,
+            }
             let group_raw = RawMesh {
                 positions: merged_pos,
                 normals: merged_norm,
+                tint_ao: merged_tint,
+                material_wind: merged_mw,
                 indices: merged_idx,
                 two_sided: mesh.two_sided,
             }
