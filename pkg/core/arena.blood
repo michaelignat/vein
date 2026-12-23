@@ -69,20 +69,31 @@ pub fn byte_arena_alloc(mut a: ByteArena, size: u64, align: u64) -> Option<u64> 
     .Some(aligned)
 }
 
+@inline(always)
 pub fn byte_arena_put_u32_le(mut a: ByteArena, at: u64, val: u32) {
     a.buf.put_u32_le(at, val)
 }
 
+@inline(always)
 pub fn byte_arena_put_u16_le(mut a: ByteArena, at: u64, val: u16) {
     a.buf.put_u16_le(at, val)
 }
 
+@inline(always)
 pub fn byte_arena_put_u64_le(mut a: ByteArena, at: u64, val: u64) {
     a.buf.put_u64_le(at, val)
 }
 
+@inline(always)
 pub fn byte_arena_put_f32_le(mut a: ByteArena, at: u64, val: f32) {
     a.buf.put_u32_le(at, std.f32.to_bits(val))
+}
+
+/// Writes 4 little-endian u32 lanes in one 128-bit SIMD store.
+@inline(always)
+pub fn byte_arena_put_u32x4_le(mut a: ByteArena, at: u64, w0: u32, w1: u32, w2: u32, w3: u32) {
+    let v = std.simd.u32x4.from_array([w0, w1, w2, w3])
+    std.simd.u32x4.store(v, mut a.buf, at)
 }
 
 pub fn byte_arena_get_u32_le(a: ByteArena, at: u64) -> u32 {

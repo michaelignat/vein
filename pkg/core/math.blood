@@ -264,10 +264,25 @@ pub fn frustum_from_vp_rev_z(vp: Mat4) -> Frustum {
     }
 }
 
+pub fn max_abs_scale(s: Vec3) -> f32 {
+    std.f32.max(std.f32.abs(s.x), std.f32.max(std.f32.abs(s.y), std.f32.abs(s.z)))
+}
+
+pub fn min_abs_scale(s: Vec3) -> f32 {
+    std.f32.min(std.f32.abs(s.x), std.f32.min(std.f32.abs(s.y), std.f32.abs(s.z)))
+}
+
 pub fn aabb_empty() -> Aabb {
     Aabb {
         min: vec3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
         max: vec3(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY),
+    }
+}
+
+pub fn aabb_expand_point(b: Aabb, p: Vec3) -> Aabb {
+    Aabb {
+        min: vec3_min(b.min, p),
+        max: vec3_max(b.max, p),
     }
 }
 
@@ -284,6 +299,31 @@ pub fn aabb_center(b: Aabb) -> Vec3 {
         (b.min.y + b.max.y) * 0.5,
         (b.min.z + b.max.z) * 0.5,
     )
+}
+
+/// Computes a tight AABB-centered bounding sphere and AABB over a slice of points.
+pub fn bounds_from_points(points: [Vec3]) -> (Aabb, Sphere) {
+    if points.len() == 0 {
+        return (aabb_empty(), Sphere { cx: 0.0, cy: 0.0, cz: 0.0, r: 0.0 })
+    }
+    let b = aabb_empty()
+    for i in 0..points.len() {
+        b = aabb_expand_point(b, points[i])
+    }
+    let c = aabb_center(b)
+    let r_sq: f32 = 0.0
+    for i in 0..points.len() {
+        let dsq = vec3_len_sq(vec3_sub(points[i], c))
+        if dsq > r_sq { r_sq = dsq }
+    }
+    (b, Sphere { cx: c.x, cy: c.y, cz: c.z, r: std.f32.sqrt(r_sq) })
+}
+
+/// Quantizes a coordinate inside [lo, lo + 1/inv_extent] to a 10-bit Morton axis [0..1023].
+pub fn quantize_morton_10(v: f32, lo: f32, inv_extent: f32) -> u32 {
+    let t = std.f32.clamp((v - lo) * inv_extent, 0.0, 1.0)
+    let q = (t * 1023.0).to_u32()
+    if q > 1023 { 1023 } else { q }
 }
 
 pub fn aabb_intersects_aabb(a: Aabb, b: Aabb) -> bool {
@@ -313,6 +353,7 @@ pub fn frustum_contains_sphere(f: Frustum, s: Sphere) -> bool {
     true
 }
 
+@inline(always)
 priv fn plane_accepts_aabb(p: Vec4, b: Aabb) -> bool {
     let px = if p.x >= 0.0 { b.max.x } else { b.min.x }
     let py = if p.y >= 0.0 { b.max.y } else { b.min.y }
@@ -320,6 +361,7 @@ priv fn plane_accepts_aabb(p: Vec4, b: Aabb) -> bool {
     std.f32.fma(p.x, px, std.f32.fma(p.y, py, std.f32.fma(p.z, pz, p.w))) >= 0.0
 }
 
+@inline(always)
 priv fn plane_contains_aabb(p: Vec4, b: Aabb) -> bool {
     let nx = if p.x >= 0.0 { b.min.x } else { b.max.x }
     let ny = if p.y >= 0.0 { b.min.y } else { b.max.y }
@@ -330,10 +372,10 @@ priv fn plane_contains_aabb(p: Vec4, b: Aabb) -> bool {
 pub fn frustum_intersects_aabb(f: Frustum, b: Aabb) -> bool {
     plane_accepts_aabb(f.left, b) &&
     plane_accepts_aabb(f.right, b) &&
-    plane_accepts_aabb(f.bottom, b) &&
-    plane_accepts_aabb(f.top, b) &&
     plane_accepts_aabb(f.near, b) &&
-    plane_accepts_aabb(f.far, b)
+    plane_accepts_aabb(f.far, b) &&
+    plane_accepts_aabb(f.bottom, b) &&
+    plane_accepts_aabb(f.top, b)
 }
 
 /// Classifies an AABB against the frustum: 0 = outside, 1 = intersecting, 2 = fully inside.
@@ -343,10 +385,10 @@ pub fn frustum_classify_aabb(f: Frustum, b: Aabb) -> u32 {
     }
     if plane_contains_aabb(f.left, b) &&
        plane_contains_aabb(f.right, b) &&
-       plane_contains_aabb(f.bottom, b) &&
-       plane_contains_aabb(f.top, b) &&
        plane_contains_aabb(f.near, b) &&
-       plane_contains_aabb(f.far, b) {
+       plane_contains_aabb(f.far, b) &&
+       plane_contains_aabb(f.bottom, b) &&
+       plane_contains_aabb(f.top, b) {
         return 2
     }
     1
@@ -404,22 +446,24 @@ pub fn cull_spheres_frustum_simd8(
 
         let d0 = std.simd.f32x8.fma(lx, vx, std.simd.f32x8.fma(ly, vy, std.simd.f32x8.fma(lz, vz, lw)))
         let d1 = std.simd.f32x8.fma(rx, vx, std.simd.f32x8.fma(ry, vy, std.simd.f32x8.fma(rz, vz, rw)))
-        let d2 = std.simd.f32x8.fma(bx, vx, std.simd.f32x8.fma(by, vy, std.simd.f32x8.fma(bz, vz, bw)))
-        let d3 = std.simd.f32x8.fma(tx, vx, std.simd.f32x8.fma(ty, vy, std.simd.f32x8.fma(tz, vz, tw)))
         let d4 = std.simd.f32x8.fma(nx, vx, std.simd.f32x8.fma(ny, vy, std.simd.f32x8.fma(nz, vz, nw)))
         let d5 = std.simd.f32x8.fma(fx, vx, std.simd.f32x8.fma(fy, vy, std.simd.f32x8.fma(fz, vz, fw)))
 
         let min01 = std.simd.f32x8.min(d0, d1)
-        let min23 = std.simd.f32x8.min(d2, d3)
         let min45 = std.simd.f32x8.min(d4, d5)
-        let min_all = std.simd.f32x8.min(std.simd.f32x8.min(min01, min23), min45)
-
-        let mask = std.simd.boolx8.bitmask(min_all >= neg_vr)
-        let m = mask
-        while m != 0 {
-            let lane = std.u32.trailing_zeros(m)
-            out_indices.push((i + lane.to_u64()).to_u32())
-            m = m & (m - 1)
+        let min_h = std.simd.f32x8.min(min01, min45)
+        let mask_h = std.simd.boolx8.bitmask(min_h >= neg_vr)
+        if mask_h != 0 {
+            let d2 = std.simd.f32x8.fma(bx, vx, std.simd.f32x8.fma(by, vy, std.simd.f32x8.fma(bz, vz, bw)))
+            let d3 = std.simd.f32x8.fma(tx, vx, std.simd.f32x8.fma(ty, vy, std.simd.f32x8.fma(tz, vz, tw)))
+            let min23 = std.simd.f32x8.min(d2, d3)
+            let mask = mask_h & std.simd.boolx8.bitmask(min23 >= neg_vr)
+            let m = mask
+            while m != 0 {
+                let lane = std.u32.trailing_zeros(m)
+                out_indices.push((i + lane.to_u64()).to_u32())
+                m = m & (m - 1)
+            }
         }
         i += 8
     }

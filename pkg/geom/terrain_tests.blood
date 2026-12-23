@@ -1,0 +1,41 @@
+namespace geom
+
+test "procedural terrain generates deterministic heightfield and valid CLOD meshlets" {
+    let h1 = terrain_height(42.5, -18.25, 101)
+    let h2 = terrain_height(42.5, -18.25, 101)
+    assert h1 == h2
+
+    let n = terrain_normal(42.5, -18.25, 101)
+    assert n.y > 0.0
+    assert std.f32.abs(core.vec3_len(n) - 1.0) < 1.0e-4
+
+    let patch = gen_terrain_patch(-50.0, -100.0, 100.0, 16, 101)
+    assert patch.indices.len() == 16 * 16 * 6
+    let dag = clod_build(patch, 4)
+    assert dag.level_count >= 2
+    assert dag.clusters.len() > 4
+}
+
+test "forest scatter on terrain places trees at exact terrain elevation" {
+    let s = core.instance_store_new(128)
+    let placed = scatter_forest(mut s, ForestScatterConfig {
+        attempts: 100,
+        origin_x: -100.0,
+        origin_z: -202.0,
+        area_size: 200.0,
+        local_bounds: core.Sphere { cx: 0.0, cy: 5.0, cz: 0.0, r: 5.0 },
+        asset_id: 0,
+        material_id: 0,
+        scatter_seed: 77,
+        use_terrain: true,
+        terrain_seed: 101,
+        min_normal_y: 0.72,
+    })
+    assert placed > 50
+    for i in 0..placed {
+        let x = s.rows.pos_x[i]
+        let y = s.rows.pos_y[i]
+        let z = s.rows.pos_z[i]
+        assert std.f32.abs(y - terrain_height(x, z, 101)) < 1.0e-5
+    }
+}

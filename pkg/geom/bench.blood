@@ -19,3 +19,22 @@ pub fn bench_voxelize_pine(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_clod_build_pine(mut b: std.perf.Bencher) -> u64 {
+    let tree = gen_pine_tree(42, 24, 14)
+    let acc: u64 = 0
+    while b.step() {
+        let dag = clod_build(tree, 6)
+        acc = acc.wrapping_add(dag.clusters.len())
+    }
+    acc
+}
+
+pub fn bench_terrain_patch_32x32(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let patch = gen_terrain_patch(-100.0, -100.0, 200.0, 32, 101)
+        acc = acc.wrapping_add(patch.indices.len())
+    }
+    acc
+}

@@ -1,0 +1,59 @@
+namespace geom
+
+@budget(max_heap_allocs: 0)
+priv fn clod_cut_zero_alloc(dag: ClodAsset, cam: core.Vec3, scale: f32, mut out: Vec<u32>) -> u32 {
+    clod_select_cut(dag, cam, scale, mut out)
+}
+
+priv fn sum_cut_triangles(dag: ClodAsset, cut: [u32]) -> u32 {
+    let tris: u32 = 0
+    for i in 0..cut.len() {
+        let (_, tc) = core.unpack_cluster_counts(dag.clusters[cut[i].to_u64()].counts)
+        tris += tc
+    }
+    tris
+}
+
+test "clod DAG builds monotonic shared-bound hierarchy and selects crack-free cuts at every distance" {
+    let pine = gen_pine_tree(42, 24, 14)
+    let dag = clod_build(pine, 6)
+    assert dag.level_count >= 2
+    assert dag.groups.len() >= 2
+
+    // Every cluster must obey strict monotonicity, 64v/124t limits, and valid group ID.
+    for i in 0..dag.clusters.len() {
+        let ch = dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        assert ch.group_id.to_u64() < dag.groups.len()
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0 && tc <= core.MESHLET_MAX_TRIS
+    }
+
+    // All children in each non-root group share identical transition bounds & parent_error.
+    for g_idx in 0..(dag.groups.len() - 1) {
+        let g = dag.groups[g_idx]
+        for k in 0..g.cluster_count.to_u64() {
+            let cid = dag.cluster_refs[g.first_cluster_ref.to_u64() + k]
+            let ch = dag.clusters[cid.to_u64()]
+            assert ch.center_x == g.center_x && ch.center_y == g.center_y && ch.center_z == g.center_z
+            assert ch.radius == g.radius
+            assert ch.parent_error == g.parent_error
+        }
+    }
+
+    let cut: Vec<u32> = Vec.with_capacity(dag.clusters.len())
+    let near_n = clod_cut_zero_alloc(dag, core.vec3(0.0, 4.0, 1.0), 400.0, mut cut)
+    let near_tris = sum_cut_triangles(dag, cut)
+
+    let mid_n = clod_cut_zero_alloc(dag, core.vec3(0.0, 4.0, 80.0), 400.0, mut cut)
+    let mid_tris = sum_cut_triangles(dag, cut)
+
+    let far_n = clod_cut_zero_alloc(dag, core.vec3(0.0, 4.0, 5000.0), 400.0, mut cut)
+    let far_tris = sum_cut_triangles(dag, cut)
+
+    assert near_n > 0 && mid_n > 0 && far_n > 0
+    assert near_tris >= mid_tris
+    assert mid_tris >= far_tris
+    assert far_tris < near_tris
+}

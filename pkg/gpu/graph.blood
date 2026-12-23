@@ -1,7 +1,7 @@
 namespace gpu
 
 /// Declarative per-frame render graph that tracks resource state transitions
-/// and emits minimal synchronization barriers for Metal 3 and Vulkan 1.3.
+/// and emits minimal synchronization barriers (RAW/WAR/WAW + Undefined init only).
 pub struct RenderGraph {
     pub resources: Vec<ResourceDesc>
     pub passes: Vec<PassDesc>
@@ -51,16 +51,23 @@ pub fn render_graph_add_pass(mut g: RenderGraph, name: str, kind: PassKind, move
 ///   2. MeshVisibility (or IndexedFallback when mesh shaders unavailable)
 ///   3. HiZReduce (min-reduction pyramid for Reverse-Z occlusion)
 ///   4. ShadeVisibility (deferred material + hybrid GI resolve)
-pub fn build_visibility_frame_graph(caps: DeviceCaps) -> RenderGraph {
+pub fn build_visibility_frame_graph(caps: DeviceCaps, config: GraphConfig) -> RenderGraph {
     let g = render_graph_new()
-    let instances = render_graph_add_resource(mut g, "instances", 48 * 100000, .CopyDst)
-    let clusters = render_graph_add_resource(mut g, "clusters", 48 * 100000, .ComputeRead)
-    let visible = render_graph_add_resource(mut g, "visible_clusters", 8 * 100000, .Undefined)
-    let indirect = render_graph_add_resource(mut g, "indirect_args", 20, .Undefined)
-    let vis_buf = render_graph_add_resource(mut g, "visibility_buffer", 4 * 2560 * 1440, .Undefined)
-    let depth = render_graph_add_resource(mut g, "depth_d32f", 4 * 2560 * 1440, .Undefined)
-    let hiz = render_graph_add_resource(mut g, "hiz_pyramid", 4 * 2560 * 1440, .Undefined)
-    let color = render_graph_add_resource(mut g, "hdr_color", 8 * 2560 * 1440, .Undefined)
+    let pixels = config.width.to_u64() * config.height.to_u64()
+    let indirect_bytes = if caps.supports_mesh_shaders {
+        core.DISPATCH_INDIRECT_STRIDE
+    } else {
+        config.max_visible_clusters * core.DRAW_INDEXED_INDIRECT_STRIDE
+    }
+
+    let instances = render_graph_add_resource(mut g, "instances", core.INSTANCE_GPU_STRIDE * config.max_instances, .CopyDst)
+    let clusters = render_graph_add_resource(mut g, "clusters", core.CLUSTER_HEADER_STRIDE * config.max_clusters, .ComputeRead)
+    let visible = render_graph_add_resource(mut g, "visible_clusters", 8 * config.max_visible_clusters, .Undefined)
+    let indirect = render_graph_add_resource(mut g, "indirect_args", indirect_bytes, .Undefined)
+    let vis_buf = render_graph_add_resource(mut g, "visibility_buffer", 4 * pixels, .Undefined)
+    let depth = render_graph_add_resource(mut g, "depth_d32f", 4 * pixels, .Undefined)
+    let hiz = render_graph_add_resource(mut g, "hiz_pyramid", 4 * pixels, .Undefined)
+    let color = render_graph_add_resource(mut g, "hdr_color", 8 * pixels, .Undefined)
 
     let _ = render_graph_add_pass(mut g, "cull_clusters", .ComputeCull, [
         ResourceUse { resource_id: instances, state: .ComputeRead },
@@ -94,8 +101,8 @@ pub fn build_visibility_frame_graph(caps: DeviceCaps) -> RenderGraph {
     g
 }
 
-/// Compiles the render graph, emitting a barrier whenever a resource changes state
-/// or has a write-after-write hazard.
+/// Compiles the render graph, emitting barriers only on write hazards (RAW/WAR/WAW)
+/// or initial transitions out of `Undefined` (never redundant read-after-read barriers).
 pub fn render_graph_compile(g: RenderGraph) -> CompiledGraph {
     let n_res = g.resources.len()
     let states: Vec<ResourceState> = Vec.with_capacity(n_res)
@@ -116,8 +123,10 @@ pub fn render_graph_compile(g: RenderGraph) -> CompiledGraph {
             let r_i = u.resource_id.to_u64()
             if r_i < states.len() {
                 let prev = states[r_i]
-                let needs_barrier = prev != u.state || (resource_state_is_write(prev) && resource_state_is_write(u.state))
-                if needs_barrier {
+                let prev_w = resource_state_is_write(prev)
+                let next_w = resource_state_is_write(u.state)
+                let needs_barrier = prev == .Undefined || prev_w || next_w
+                if needs_barrier && (prev != u.state || (prev_w && next_w)) {
                     barriers.push(Barrier {
                         pass_index: p_idx.to_u32(),
                         resource_id: u.resource_id,

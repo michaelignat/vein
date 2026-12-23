@@ -39,7 +39,7 @@ public struct ClusterHeader {
     public uint generatingGroupId;
 };
 
-// 48 bytes
+// 32 bytes
 public struct ClusterGroup {
     public float centerX;
     public float centerY;
@@ -49,10 +49,6 @@ public struct ClusterGroup {
     public float parentError;
     public uint firstClusterRef;
     public uint clusterCount;
-    public uint firstChildRef;
-    public uint childCount;
-    public uint firstParentRef;
-    public uint parentCount;
 };
 
 // 32 bytes
@@ -121,6 +117,10 @@ public float4 decodeNormalCone(uint word) {
     int z = int(word << 8) >> 24;
     int c = int(word) >> 24;
     return clamp(float4(float(x), float(y), float(z), float(c)) / 127.0, -1.0, 1.0);
+}
+
+public uint3 unpackTriangleU8x3(uint packed) {
+    return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
 }
 
 public uint voxelBitIndex(uint x, uint y, uint z) {

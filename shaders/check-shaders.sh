@@ -5,45 +5,38 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
-echo "Compiling cull_clusters.slang -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
-slangc "$ROOT/cull_clusters.slang" -I "$ROOT" \
-  -entry cullClustersMain -stage compute \
-  -target spirv -emit-spirv-directly -fvk-use-entrypoint-name \
-  -reflection-json "$OUT/cull.reflect.json" \
-  -o "$OUT/cull.spv"
+compile_pair() {
+  local src="$1"
+  local entry="$2"
+  local stage="$3"
+  local tag="$4"
 
-slangc "$ROOT/cull_clusters.slang" -I "$ROOT" \
-  -entry cullClustersMain -stage compute \
-  -target metal \
-  -reflection-json "$OUT/cull.metal.reflect.json" \
-  -o "$OUT/cull.metal"
+  slangc "$ROOT/$src" -I "$ROOT" \
+    -entry "$entry" -stage "$stage" \
+    -target spirv -emit-spirv-directly -fvk-use-entrypoint-name \
+    -reflection-json "$OUT/${tag}.spv.reflect.json" \
+    -o "$OUT/${tag}.spv"
 
-echo "Compiling vis_meshlet.slang -> Vulkan 1.3 SPIR-V (Mesh+Frag) + Metal 3 MSL (Mesh+Frag)..."
-slangc "$ROOT/vis_meshlet.slang" -I "$ROOT" \
-  -entry visMeshletMain -stage mesh \
-  -target spirv -emit-spirv-directly -fvk-use-entrypoint-name \
-  -o "$OUT/vis_mesh.spv"
+  slangc "$ROOT/$src" -I "$ROOT" \
+    -entry "$entry" -stage "$stage" \
+    -target metal \
+    -reflection-json "$OUT/${tag}.metal.reflect.json" \
+    -o "$OUT/${tag}.metal"
+}
 
-slangc "$ROOT/vis_meshlet.slang" -I "$ROOT" \
-  -entry visFragmentMain -stage fragment \
-  -target spirv -emit-spirv-directly -fvk-use-entrypoint-name \
-  -o "$OUT/vis_frag.spv"
+echo "Compiling all Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
+compile_pair "hiz_reduce.slang" "hizReduceMinMain" "compute" "hiz"
+compile_pair "cull_clusters.slang" "cullClustersMain" "compute" "cull"
+compile_pair "vis_meshlet.slang" "visMeshletMain" "mesh" "vis_mesh"
+compile_pair "vis_meshlet.slang" "visFragmentMain" "fragment" "vis_frag"
+compile_pair "vox_raymarch.slang" "voxRaymarchMain" "compute" "vox"
+compile_pair "shade_visibility.slang" "shadeVisibilityMain" "compute" "shade"
 
-slangc "$ROOT/vis_meshlet.slang" -I "$ROOT" \
-  -entry visMeshletMain -stage mesh \
-  -target metal \
-  -o "$OUT/vis_mesh.metal"
-
-slangc "$ROOT/vis_meshlet.slang" -I "$ROOT" \
-  -entry visFragmentMain -stage fragment \
-  -target metal \
-  -o "$OUT/vis_frag.metal"
-
-# Verify reflection strides match pkg/core/gpu_layout.blood ABI on BOTH SPIR-V and Metal 3.
-python3 - "$OUT/cull.reflect.json" "$OUT/cull.metal.reflect.json" <<'PY'
+# Verify reflection strides & offsets match pkg/core/gpu_layout.blood on BOTH SPIR-V and Metal 3.
+python3 - "$OUT/cull.spv.reflect.json" "$OUT/cull.metal.reflect.json" "$OUT/vox.spv.reflect.json" "$OUT/vox.metal.reflect.json" <<'PY'
 import json, sys
 
-expected = {
+expected_cull = {
     "gInstances": (48, {
         "posX": 0, "posY": 4, "posZ": 8, "assetId": 12,
         "rotXY": 16, "rotZW": 20, "materialId": 24, "flags": 28,
@@ -54,9 +47,22 @@ expected = {
         "normalCone": 16, "lodError": 20, "parentError": 24, "groupId": 28,
         "vertexOffset": 32, "triangleOffset": 36, "counts": 40, "generatingGroupId": 44,
     }),
+    "gVisibleOut": (8, {"instanceIndex": 0, "clusterIndex": 4}),
+    "gMeshDispatchArgs": (12, {"x": 0, "y": 4, "z": 8}),
+    "gIndexedFallbackArgs": (20, {
+        "indexCount": 0, "instanceCount": 4, "firstIndex": 8,
+        "vertexOffset": 12, "firstInstance": 16,
+    }),
 }
 
-for path in sys.argv[1:]:
+expected_vox = {
+    "gBricks": (32, {
+        "occupancyLo": 0, "occupancyHi": 4, "attributeOffset": 8, "flags": 12,
+        "originX": 16, "originY": 20, "originZ": 24, "voxelSize": 28,
+    }),
+}
+
+def verify(path, expected):
     doc = json.load(open(path))
     found = {}
     for p in doc.get("parameters", []):
@@ -71,6 +77,11 @@ for path in sys.argv[1:]:
             found[name] = size
     assert set(found.keys()) == set(expected.keys()), f"{path}: missing {set(expected) - set(found)}"
     print(f"ABI reflection verified ({path.split('/')[-1]}):", found)
+
+verify(sys.argv[1], expected_cull)
+verify(sys.argv[2], expected_cull)
+verify(sys.argv[3], expected_vox)
+verify(sys.argv[4], expected_vox)
 PY
 
-echo "All Slang shaders compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."
+echo "All 6 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."

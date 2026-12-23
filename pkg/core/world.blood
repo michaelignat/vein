@@ -1,5 +1,18 @@
 namespace core
 
+/// Named spawn parameters for `instance_store_spawn` (avoids positional `u32` mixups
+/// and carries full local-space bounding sphere so ground-pivoted assets never false-cull).
+pub struct SpawnDesc {
+    pub pos: Vec3
+    pub rot: Quat
+    pub scale: Vec3
+    pub local_bounds: Sphere
+    pub asset_id: u32
+    pub material_id: u32
+    pub flags: u32
+    pub variation_seed: u32
+}
+
 /// Data-oriented SoA instance row. Blood's `@derive(std.SoA)` turns each field into a
 /// contiguous column Vec so SIMD frustum culling touches ONLY bound_cx/cy/cz/r.
 @derive(std.SoA)
@@ -16,7 +29,10 @@ pub struct InstanceRow {
     pub bound_cy: f32
     pub bound_cz: f32
     pub bound_r: f32
-    pub local_radius: f32
+    pub local_cx: f32
+    pub local_cy: f32
+    pub local_cz: f32
+    pub local_r: f32
     pub asset_id: u32
     pub material_id: u32
     pub flags: u32
@@ -40,42 +56,38 @@ pub fn instance_store_len(s: InstanceStore) -> u32 {
     handle_pool_len(s.pool)
 }
 
-fn max_abs_scale(sx: f32, sy: f32, sz: f32) -> f32 {
-    std.f32.max(std.f32.abs(sx), std.f32.max(std.f32.abs(sy), std.f32.abs(sz)))
+priv fn world_sphere_from_local(pos: Vec3, rot: Quat, scale: Vec3, local: Sphere) -> Sphere {
+    let scaled_local = vec3(local.cx * scale.x, local.cy * scale.y, local.cz * scale.z)
+    let world_c = vec3_add(pos, quat_rotate_vec3(rot, scaled_local))
+    let world_r = local.r * max_abs_scale(scale)
+    Sphere { cx: world_c.x, cy: world_c.y, cz: world_c.z, r: world_r }
 }
 
-pub fn instance_store_spawn(
-    mut s: InstanceStore,
-    pos: Vec3,
-    rot: Quat,
-    scale: Vec3,
-    local_radius: f32,
-    asset_id: u32,
-    material_id: u32,
-    flags: u32,
-    variation_seed: u32,
-) -> Handle {
+pub fn instance_store_spawn(mut s: InstanceStore, desc: SpawnDesc) -> Handle {
     let (h, _) = handle_pool_alloc(mut s.pool)
-    let (rxy, rzw) = pack_quat_snorm16(rot)
-    let world_r = local_radius * max_abs_scale(scale.x, scale.y, scale.z)
+    let (rxy, rzw) = pack_quat_snorm16(desc.rot)
+    let wb = world_sphere_from_local(desc.pos, desc.rot, desc.scale, desc.local_bounds)
     s.rows.push(InstanceRow {
-        pos_x: pos.x,
-        pos_y: pos.y,
-        pos_z: pos.z,
+        pos_x: desc.pos.x,
+        pos_y: desc.pos.y,
+        pos_z: desc.pos.z,
         rot_xy: rxy,
         rot_zw: rzw,
-        scale_x: scale.x,
-        scale_y: scale.y,
-        scale_z: scale.z,
-        bound_cx: pos.x,
-        bound_cy: pos.y,
-        bound_cz: pos.z,
-        bound_r: world_r,
-        local_radius: local_radius,
-        asset_id: asset_id,
-        material_id: material_id,
-        flags: flags,
-        variation_seed: variation_seed,
+        scale_x: desc.scale.x,
+        scale_y: desc.scale.y,
+        scale_z: desc.scale.z,
+        bound_cx: wb.cx,
+        bound_cy: wb.cy,
+        bound_cz: wb.cz,
+        bound_r: wb.r,
+        local_cx: desc.local_bounds.cx,
+        local_cy: desc.local_bounds.cy,
+        local_cz: desc.local_bounds.cz,
+        local_r: desc.local_bounds.r,
+        asset_id: desc.asset_id,
+        material_id: desc.material_id,
+        flags: desc.flags,
+        variation_seed: desc.variation_seed,
     })
     h
 }
@@ -100,7 +112,10 @@ pub fn instance_store_despawn(mut s: InstanceStore, h: Handle) -> bool {
         s.rows.bound_cy[idx] = s.rows.bound_cy[last]
         s.rows.bound_cz[idx] = s.rows.bound_cz[last]
         s.rows.bound_r[idx] = s.rows.bound_r[last]
-        s.rows.local_radius[idx] = s.rows.local_radius[last]
+        s.rows.local_cx[idx] = s.rows.local_cx[last]
+        s.rows.local_cy[idx] = s.rows.local_cy[last]
+        s.rows.local_cz[idx] = s.rows.local_cz[last]
+        s.rows.local_r[idx] = s.rows.local_r[last]
         s.rows.asset_id[idx] = s.rows.asset_id[last]
         s.rows.material_id[idx] = s.rows.material_id[last]
         s.rows.flags[idx] = s.rows.flags[last]
@@ -118,7 +133,10 @@ pub fn instance_store_despawn(mut s: InstanceStore, h: Handle) -> bool {
     let _ = s.rows.bound_cy.pop() ?? 0.0
     let _ = s.rows.bound_cz.pop() ?? 0.0
     let _ = s.rows.bound_r.pop() ?? 0.0
-    let _ = s.rows.local_radius.pop() ?? 0.0
+    let _ = s.rows.local_cx.pop() ?? 0.0
+    let _ = s.rows.local_cy.pop() ?? 0.0
+    let _ = s.rows.local_cz.pop() ?? 0.0
+    let _ = s.rows.local_r.pop() ?? 0.0
     let _ = s.rows.asset_id.pop() ?? 0
     let _ = s.rows.material_id.pop() ?? 0
     let _ = s.rows.flags.pop() ?? 0
@@ -138,6 +156,13 @@ pub fn instance_store_set_transform(
     }
     let idx = dense.to_u64()
     let (rxy, rzw) = pack_quat_snorm16(rot)
+    let local = Sphere {
+        cx: s.rows.local_cx[idx],
+        cy: s.rows.local_cy[idx],
+        cz: s.rows.local_cz[idx],
+        r: s.rows.local_r[idx],
+    }
+    let wb = world_sphere_from_local(pos, rot, scale, local)
     s.rows.pos_x[idx] = pos.x
     s.rows.pos_y[idx] = pos.y
     s.rows.pos_z[idx] = pos.z
@@ -146,10 +171,10 @@ pub fn instance_store_set_transform(
     s.rows.scale_x[idx] = scale.x
     s.rows.scale_y[idx] = scale.y
     s.rows.scale_z[idx] = scale.z
-    s.rows.bound_cx[idx] = pos.x
-    s.rows.bound_cy[idx] = pos.y
-    s.rows.bound_cz[idx] = pos.z
-    s.rows.bound_r[idx] = s.rows.local_radius[idx] * max_abs_scale(scale.x, scale.y, scale.z)
+    s.rows.bound_cx[idx] = wb.cx
+    s.rows.bound_cy[idx] = wb.cy
+    s.rows.bound_cz[idx] = wb.cz
+    s.rows.bound_r[idx] = wb.r
     true
 }
 
@@ -165,34 +190,77 @@ pub fn instance_store_cull_frustum(s: InstanceStore, f: Frustum, mut out_dense: 
     )
 }
 
-/// Streams selected dense instances into 48-byte GPU staging records in `arena`.
-/// Returns number of packed records (stops cleanly if arena fills up).
+/// Materializes an `InstanceGpu` record from dense row `idx`.
+pub fn instance_store_get_gpu(s: InstanceStore, idx: u64) -> InstanceGpu {
+    InstanceGpu {
+        pos_x: s.rows.pos_x[idx],
+        pos_y: s.rows.pos_y[idx],
+        pos_z: s.rows.pos_z[idx],
+        asset_id: s.rows.asset_id[idx],
+        rot_xy: s.rows.rot_xy[idx],
+        rot_zw: s.rows.rot_zw[idx],
+        material_id: s.rows.material_id[idx],
+        flags: s.rows.flags[idx],
+        scale_x: s.rows.scale_x[idx],
+        scale_y: s.rows.scale_y[idx],
+        scale_z: s.rows.scale_z[idx],
+        variation_seed: s.rows.variation_seed[idx],
+    }
+}
+
+/// Streams selected dense instances into 48-byte GPU staging records in `arena` via 128-bit SIMD stores.
 pub fn instance_store_pack_gpu(
     s: InstanceStore,
     dense_indices: [u32],
     mut arena: ByteArena,
 ) -> u64 {
-    let written: u64 = 0
-    for i in 0..dense_indices.len() {
-        let idx = dense_indices[i].to_u64()
-        let inst = InstanceGpu {
-            pos_x: s.rows.pos_x[idx],
-            pos_y: s.rows.pos_y[idx],
-            pos_z: s.rows.pos_z[idx],
-            asset_id: s.rows.asset_id[idx],
-            rot_xy: s.rows.rot_xy[idx],
-            rot_zw: s.rows.rot_zw[idx],
-            material_id: s.rows.material_id[idx],
-            flags: s.rows.flags[idx],
-            scale_x: s.rows.scale_x[idx],
-            scale_y: s.rows.scale_y[idx],
-            scale_z: s.rows.scale_z[idx],
-            variation_seed: s.rows.variation_seed[idx],
-        }
-        if write_instance_gpu(mut arena, inst) is .None {
-            return written
-        }
-        written += 1
+    let want = dense_indices.len()
+    if want == 0 {
+        return 0
     }
-    written
+    let .Some(aligned) = align_up(byte_arena_used(arena), 16) else {
+        return 0
+    }
+    let cap = byte_arena_cap(arena)
+    if aligned >= cap {
+        return 0
+    }
+    let fit = (cap - aligned) / INSTANCE_GPU_STRIDE
+    let count = if want < fit { want } else { fit }
+    if count == 0 {
+        return 0
+    }
+    let .Some(base) = byte_arena_alloc(mut arena, count * INSTANCE_GPU_STRIDE, 16) else {
+        return 0
+    }
+    let off = base
+    for i in 0..count {
+        let idx = dense_indices[i].to_u64()
+        byte_arena_put_u32x4_le(
+            mut arena,
+            off,
+            std.f32.to_bits(s.rows.pos_x[idx]),
+            std.f32.to_bits(s.rows.pos_y[idx]),
+            std.f32.to_bits(s.rows.pos_z[idx]),
+            s.rows.asset_id[idx],
+        )
+        byte_arena_put_u32x4_le(
+            mut arena,
+            off + 16,
+            s.rows.rot_xy[idx],
+            s.rows.rot_zw[idx],
+            s.rows.material_id[idx],
+            s.rows.flags[idx],
+        )
+        byte_arena_put_u32x4_le(
+            mut arena,
+            off + 32,
+            std.f32.to_bits(s.rows.scale_x[idx]),
+            std.f32.to_bits(s.rows.scale_y[idx]),
+            std.f32.to_bits(s.rows.scale_z[idx]),
+            s.rows.variation_seed[idx],
+        )
+        off += INSTANCE_GPU_STRIDE
+    }
+    count
 }

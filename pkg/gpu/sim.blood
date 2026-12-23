@@ -1,6 +1,6 @@
 namespace gpu
 
-/// Mirrors shaders/cull_clusters.slang exactly on CPU for headless deterministic testing.
+/// Mirrors shaders/cull_clusters.slang on CPU for headless deterministic testing.
 @derive(Copy, Eq)
 pub struct CullWorkItem {
     pub instance_index: u32
@@ -13,7 +13,7 @@ pub struct VisibleCluster {
     pub cluster_index: u32
 }
 
-/// Executes the exact same frustum + normal-cone + CLOD DAG cut predicate as
+/// Executes the same frustum + conservative normal-cone + CLOD DAG cut predicate as
 /// `shaders/cull_clusters.slang` over packed `InstanceGpu` + `ClusterHeader` arrays.
 pub fn sim_cull_clusters(
     frustum: core.Frustum,
@@ -26,26 +26,32 @@ pub fn sim_cull_clusters(
 ) -> u32 {
     out_visible.clear()
     let safe_lod_scale = std.f32.max(lod_scale, 1.0e-4)
+    let n_inst = instances.len()
+    let n_cl = clusters.len()
 
     for i in 0..work_items.len() {
         let item = work_items[i]
-        let inst = instances[item.instance_index.to_u64()]
-        let cl = clusters[item.cluster_index.to_u64()]
+        let inst_i = item.instance_index.to_u64()
+        let cl_i = item.cluster_index.to_u64()
+        if inst_i >= n_inst || cl_i >= n_cl {
+            continue
+        }
+        let inst = instances[inst_i]
+        let cl = clusters[cl_i]
 
         let q = core.unpack_quat_snorm16(inst.rot_xy, inst.rot_zw)
+        let scale = core.vec3(inst.scale_x, inst.scale_y, inst.scale_z)
         let scaled_center = core.vec3(
-            cl.center_x * inst.scale_x,
-            cl.center_y * inst.scale_y,
-            cl.center_z * inst.scale_z,
+            cl.center_x * scale.x,
+            cl.center_y * scale.y,
+            cl.center_z * scale.z,
         )
         let world_center = core.vec3_add(
             core.quat_rotate_vec3(q, scaled_center),
             core.vec3(inst.pos_x, inst.pos_y, inst.pos_z),
         )
-        let max_scale = std.f32.max(
-            std.f32.abs(inst.scale_x),
-            std.f32.max(std.f32.abs(inst.scale_y), std.f32.abs(inst.scale_z)),
-        )
+        let max_scale = core.max_abs_scale(scale)
+        let min_scale = core.min_abs_scale(scale)
         let world_radius = cl.radius * max_scale
 
         let sphere = core.Sphere {
@@ -58,8 +64,10 @@ pub fn sim_cull_clusters(
             continue
         }
 
-        // Normal cone backface cull (skipped for two-sided foliage).
-        if cl.normal_cone != core.NORMAL_CONE_DISABLED {
+        // Normal cone backface cull: skip for two-sided foliage, negative scale, or anisotropic scale.
+        let uniform_pos_scale = scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0 &&
+            min_scale >= max_scale * 0.99
+        if uniform_pos_scale && cl.normal_cone != core.NORMAL_CONE_DISABLED {
             let (axis, cutoff) = core.unpack_normal_cone(cl.normal_cone)
             if cutoff < 0.999 {
                 let world_axis = core.vec3_normalize(core.quat_rotate_vec3(q, axis))

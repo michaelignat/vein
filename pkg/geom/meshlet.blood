@@ -29,16 +29,6 @@ struct TriMorton {
     tri: u32
 }
 
-priv fn pack_normal_snorm8x3(n: core.Vec3) -> u32 {
-    core.pack_normal_cone(n, 0.0) & 0x00FF_FFFF
-}
-
-priv fn quantize_10(v: f32, lo: f32, inv_extent: f32) -> u32 {
-    let t = std.f32.clamp((v - lo) * inv_extent, 0.0, 1.0)
-    let q = (t * 1023.0).to_u32()
-    if q > 1023 { 1023 } else { q }
-}
-
 priv fn compute_tri_normal(p0: core.Vec3, p1: core.Vec3, p2: core.Vec3) -> core.Vec3 {
     let e1 = core.vec3_sub(p1, p0)
     let e2 = core.vec3_sub(p2, p0)
@@ -64,26 +54,7 @@ pub fn meshlet_build(
         }
     }
 
-    // Compute overall mesh AABB + bounding sphere for Morton quantization.
-    let box_all = core.aabb_empty()
-    for i in 0..vert_total {
-        let p = mesh.positions[i]
-        box_all = core.aabb_union(box_all, core.Aabb { min: p, max: p })
-    }
-    let mesh_center = core.aabb_center(box_all)
-    let mesh_r_sq: f32 = 0.0
-    for i in 0..vert_total {
-        let d = core.vec3_sub(mesh.positions[i], mesh_center)
-        let dsq = core.vec3_len_sq(d)
-        if dsq > mesh_r_sq { mesh_r_sq = dsq }
-    }
-    let mesh_bounds = core.Sphere {
-        cx: mesh_center.x,
-        cy: mesh_center.y,
-        cz: mesh_center.z,
-        r: std.f32.sqrt(mesh_r_sq),
-    }
-
+    let (box_all, mesh_bounds) = core.bounds_from_points(mesh.positions)
     let ex = box_all.max.x - box_all.min.x
     let ey = box_all.max.y - box_all.min.y
     let ez = box_all.max.z - box_all.min.z
@@ -91,12 +62,15 @@ pub fn meshlet_build(
     let inv_y = if ey > 1.0e-12 { 1.0 / ey } else { 0.0 }
     let inv_z = if ez > 1.0e-12 { 1.0 / ez } else { 0.0 }
 
-    // Sort triangles along a 30-bit Morton curve so each cluster is spatially tight.
+    // Sort valid triangles along a 30-bit Morton curve so each cluster is spatially tight.
     let order: Vec<TriMorton> = Vec.with_capacity(tri_total)
     for t in 0..tri_total {
         let i0 = mesh.indices[t * 3].to_u64()
         let i1 = mesh.indices[t * 3 + 1].to_u64()
         let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= vert_total || i1 >= vert_total || i2 >= vert_total {
+            continue
+        }
         let p0 = mesh.positions[i0]
         let p1 = mesh.positions[i1]
         let p2 = mesh.positions[i2]
@@ -104,15 +78,14 @@ pub fn meshlet_build(
         let cy = (p0.y + p1.y + p2.y) * (1.0 / 3.0)
         let cz = (p0.z + p1.z + p2.z) * (1.0 / 3.0)
         let code = core.morton3d_encode(
-            quantize_10(cx, box_all.min.x, inv_x),
-            quantize_10(cy, box_all.min.y, inv_y),
-            quantize_10(cz, box_all.min.z, inv_z),
+            core.quantize_morton_10(cx, box_all.min.x, inv_x),
+            core.quantize_morton_10(cy, box_all.min.y, inv_y),
+            core.quantize_morton_10(cz, box_all.min.z, inv_z),
         )
         order.push(TriMorton { code: code, tri: t.to_u32() })
     }
     std.sort.sort_by_key(mut order) { e => e.code }
 
-    // O(1) per-cluster vertex deduplication via stamp + local slot arrays.
     let vert_stamp: Vec<u32> = Vec.with_capacity(vert_total)
     let vert_local: Vec<u8> = Vec.with_capacity(vert_total)
     for _ in 0..vert_total {
@@ -121,8 +94,8 @@ pub fn meshlet_build(
     }
 
     let clusters: Vec<core.ClusterHeader> = []
-    let vertices: Vec<ClusterVertex> = []
-    let packed_triangles: Vec<u32> = []
+    let vertices: Vec<ClusterVertex> = Vec.with_capacity(vert_total)
+    let packed_triangles: Vec<u32> = Vec.with_capacity(order.len())
     let cur_tri_normals: Vec<core.Vec3> = Vec.with_capacity(core.MESHLET_MAX_TRIS.to_u64())
 
     let stamp: u32 = 1
@@ -131,33 +104,22 @@ pub fn meshlet_build(
     let cur_vert_count: u32 = 0
     let cur_tri_count: u32 = 0
 
-    let idx: u64 = 0
-    while idx < tri_total {
+    for idx in 0..order.len() {
         let t = order[idx].tri.to_u64()
         let g0 = mesh.indices[t * 3].to_u64()
         let g1 = mesh.indices[t * 3 + 1].to_u64()
         let g2 = mesh.indices[t * 3 + 2].to_u64()
 
-        // Count how many new unique vertices this triangle needs.
         let need: u32 = 0
         if vert_stamp[g0] != stamp { need += 1 }
         if g1 != g0 && vert_stamp[g1] != stamp { need += 1 }
         if g2 != g0 && g2 != g1 && vert_stamp[g2] != stamp { need += 1 }
 
         if cur_tri_count > 0 && (cur_vert_count + need > core.MESHLET_MAX_VERTS || cur_tri_count + 1 > core.MESHLET_MAX_TRIS) {
-            let hdr = finalize_cluster(
-                vertices,
-                cur_vert_offset,
-                cur_vert_count,
-                cur_tri_offset,
-                cur_tri_count,
-                cur_tri_normals,
-                mesh.two_sided,
-                lod_error,
-                parent_error,
-                group_id,
-            )
-            clusters.push(hdr)
+            clusters.push(finalize_cluster(
+                vertices, cur_vert_offset, cur_vert_count, cur_tri_offset, cur_tri_count,
+                cur_tri_normals, mesh.two_sided, lod_error, parent_error, group_id,
+            ))
             stamp += 1
             cur_vert_offset = vertices.len().to_u32()
             cur_tri_offset = packed_triangles.len().to_u32()
@@ -166,7 +128,6 @@ pub fn meshlet_build(
             cur_tri_normals.clear()
         }
 
-        // Emit/reuse each vertex locally within [0..63].
         let l0 = emit_local_vertex(mesh, g0, stamp, mut vert_stamp, mut vert_local, mut vertices, mut cur_vert_count)
         let l1 = emit_local_vertex(mesh, g1, stamp, mut vert_stamp, mut vert_local, mut vertices, mut cur_vert_count)
         let l2 = emit_local_vertex(mesh, g2, stamp, mut vert_stamp, mut vert_local, mut vertices, mut cur_vert_count)
@@ -174,23 +135,13 @@ pub fn meshlet_build(
         packed_triangles.push(core.pack_triangle_u8x3(l0, l1, l2))
         cur_tri_normals.push(compute_tri_normal(mesh.positions[g0], mesh.positions[g1], mesh.positions[g2]))
         cur_tri_count += 1
-        idx += 1
     }
 
     if cur_tri_count > 0 {
-        let hdr = finalize_cluster(
-            vertices,
-            cur_vert_offset,
-            cur_vert_count,
-            cur_tri_offset,
-            cur_tri_count,
-            cur_tri_normals,
-            mesh.two_sided,
-            lod_error,
-            parent_error,
-            group_id,
-        )
-        clusters.push(hdr)
+        clusters.push(finalize_cluster(
+            vertices, cur_vert_offset, cur_vert_count, cur_tri_offset, cur_tri_count,
+            cur_tri_normals, mesh.two_sided, lod_error, parent_error, group_id,
+        ))
     }
 
     CookedMesh {
@@ -222,7 +173,7 @@ priv fn emit_local_vertex(
         px: p.x,
         py: p.y,
         pz: p.z,
-        packed_normal: pack_normal_snorm8x3(n),
+        packed_normal: core.pack_normal_snorm8x3(n),
     })
     cur_vert_count += 1
     local
@@ -244,15 +195,13 @@ priv fn finalize_cluster(
     let v_start = vert_offset.to_u64()
     for i in 0..vert_count.to_u64() {
         let v = vertices[v_start + i]
-        let p = core.vec3(v.px, v.py, v.pz)
-        b = core.aabb_union(b, core.Aabb { min: p, max: p })
+        b = core.aabb_expand_point(b, core.vec3(v.px, v.py, v.pz))
     }
     let center = core.aabb_center(b)
     let r_sq: f32 = 0.0
     for i in 0..vert_count.to_u64() {
         let v = vertices[v_start + i]
-        let d = core.vec3_sub(core.vec3(v.px, v.py, v.pz), center)
-        let dsq = core.vec3_len_sq(d)
+        let dsq = core.vec3_len_sq(core.vec3_sub(core.vec3(v.px, v.py, v.pz), center))
         if dsq > r_sq { r_sq = dsq }
     }
     let radius = std.f32.sqrt(r_sq)
@@ -276,7 +225,6 @@ priv fn finalize_cluster(
             if min_dot <= 0.05 {
                 core.NORMAL_CONE_DISABLED
             } else {
-                // sin(half_angle) = sqrt(1 - min_dot^2); backface cull cutoff = sin(half_angle).
                 let sin_half = std.f32.sqrt(std.f32.max(0.0, 1.0 - min_dot * min_dot))
                 core.pack_normal_cone(axis, sin_half)
             }

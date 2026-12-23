@@ -109,19 +109,14 @@ test "binary layout writes match exact Metal 3 and Vulkan 1.3 byte offsets" {
         parent_error: 1.0,
         first_cluster_ref: 0,
         cluster_count: 4,
-        first_child_ref: 10,
-        child_count: 2,
-        first_parent_ref: 20,
-        parent_count: 1,
     }
     let .Some(goff) = write_cluster_group(mut a, cg) else {
         assert false
         return
     }
     assert goff == 96
-    assert byte_arena_used(a) == 144
+    assert byte_arena_used(a) == 128
     assert byte_arena_get_u32_le(a, goff + 28) == 4
-    assert byte_arena_get_u32_le(a, goff + 44) == 1
 
     let vb = VoxelBrickHeader {
         occupancy_lo: 0x0000_000F,
@@ -137,8 +132,8 @@ test "binary layout writes match exact Metal 3 and Vulkan 1.3 byte offsets" {
         assert false
         return
     }
-    assert voff == 144
-    assert byte_arena_used(a) == 176
+    assert voff == 128
+    assert byte_arena_used(a) == 160
     assert byte_arena_get_u32_le(a, voff + 8) == 512
     assert byte_arena_get_f32_le(a, voff + 28) == 0.5
 }

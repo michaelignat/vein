@@ -18,6 +18,7 @@ blood lint
 blood test
 blood bench
 ./shaders/check-shaders.sh
+./native/gpu/check-native.sh
 blood build --opt 3 cli.main -o ./vein
 ./vein sim-forest
 ./vein bake-forest
@@ -26,9 +27,10 @@ blood build --opt 3 cli.main -o ./vein
 
 ## Layout
 
-- `pkg/core` — zero-alloc CPU primitives (handles, pools, byte arena, SIMD8 math/culling, GPU-aligned 48B/32B ABI, SoA store, 32B-node Morton BVH, fixed clock, JSON telemetry)
+- `pkg/core` — zero-alloc CPU primitives (handles, pools, byte arena, SIMD8 math/culling, GPU-aligned 48B/32B ABI, SoA store, 32B-node Morton BVH, hashes, fixed clock, JSON telemetry)
 - `pkg/gpu` — GPU-driven HAL types, frame render graph + barrier planner, deterministic `GpuSim`
-- `pkg/geom` — 64v/124t meshlet builder, conservative normal cones, 4³ sparse foliage voxelizer, procedural forest generator
-- `shaders` — single-source Slang compiling to both Metal 3 MSL and Vulkan 1.3 SPIR-V with automated ABI reflection checks
+- `pkg/geom` — 64v/124t meshlet builder, crack-free CLOD DAG simplifier, 4³ sparse foliage voxelizer, procedural terrain & forest generator
+- `shaders` — single-source Slang (Hi-Z min-reduce, 2-pass cluster culling, meshlet visibility, sparse voxel raymarch, visibility shading) compiling to both Metal 3 MSL and Vulkan 1.3 SPIR-V with automated ABI reflection checks
+- `native/gpu` — C23 ABI header (`_Static_assert` verified) + thin Vulkan 1.3 and Metal 3 driver shims
 - `cli` — headless `vein` runner emitting JSON metrics
 - `DECISIONS.md` — short list of settled architecture choices

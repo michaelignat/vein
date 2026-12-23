@@ -1,12 +1,18 @@
 import abi;
 
 struct CullUniforms {
+    float4x4 view;
     float4 frustumPlanes[6];
     float4 cameraPosAndLodScale; // xyz = camera world pos, w = pixelsPerUnit / maxErrorPx
+    float4 projParams;           // x = proj[0][0], y = proj[1][1], z = nearPlane, w = 0
     uint workItemCount;
     uint maxVisibleClusters;
+    uint hizWidth;
+    uint hizHeight;
+    uint hizMipCount;
+    uint enableHiZ;
+    uint emitIndexedFallback;
     uint pad0;
-    uint pad1;
 };
 
 struct CullWorkItem {
@@ -18,8 +24,11 @@ struct CullWorkItem {
 [[vk::binding(1, 0)]] StructuredBuffer<InstanceGpu> gInstances;
 [[vk::binding(2, 0)]] StructuredBuffer<ClusterHeader> gClusters;
 [[vk::binding(3, 0)]] StructuredBuffer<CullWorkItem> gWorkItems;
-[[vk::binding(4, 0)]] RWStructuredBuffer<VisibleCluster> gVisibleOut;
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> gCounters; // [0] = visible count
+[[vk::binding(4, 0)]] Texture2D<float> gHiZ;
+[[vk::binding(5, 0)]] RWStructuredBuffer<VisibleCluster> gVisibleOut;
+[[vk::binding(6, 0)]] RWStructuredBuffer<DispatchIndirectArgs> gMeshDispatchArgs;
+[[vk::binding(7, 0)]] RWStructuredBuffer<DrawIndexedIndirectArgs> gIndexedFallbackArgs;
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> gRawCounter;
 
 bool frustumContainsSphere(float3 center, float radius) {
     [unroll]
@@ -30,6 +39,61 @@ bool frustumContainsSphere(float3 center, float radius) {
         }
     }
     return true;
+}
+
+// Conservative view-space sphere projection + 4-texel min-reduction Reverse-Z Hi-Z test.
+// Handles off-axis spheres, FOV/aspect scaling, near-plane clipping, and mip straddling.
+bool isOccludedByHiZ(float3 worldCenter, float worldRadius) {
+    if (uCull.enableHiZ == 0u || uCull.hizWidth == 0u || uCull.hizHeight == 0u) {
+        return false;
+    }
+
+    float3 vc = mul(uCull.view, float4(worldCenter, 1.0)).xyz;
+    float nearPlane = uCull.projParams.z;
+
+    // Right-handed view space: camera looks down -Z, so depth = -vc.z.
+    // Nearest point on sphere is at view Z = vc.z + worldRadius.
+    float nearestDepth = -vc.z - worldRadius;
+    if (nearestDepth <= nearPlane) {
+        return false;
+    }
+
+    // Infinite Reverse-Z depth of sphere's nearest view-space plane: z_ndc = near / nearestDepth.
+    float sphereMaxZ = nearPlane / nearestDepth;
+
+    // Conservative screen-space AABB via view-space tangent bounds (Mara/McGuire sphere projection).
+    float p00 = uCull.projParams.x;
+    float p11 = uCull.projParams.y;
+    float zDist = max(-vc.z, nearPlane);
+    float r = worldRadius;
+
+    float minX = (vc.x - r) / max(zDist - r, nearPlane) * p00;
+    float maxX = (vc.x + r) / max(zDist - r, nearPlane) * p00;
+    float minY = (vc.y - r) / max(zDist - r, nearPlane) * p11;
+    float maxY = (vc.y + r) / max(zDist - r, nearPlane) * p11;
+
+    float2 uvMin = saturate(float2(minX * 0.5 + 0.5, 0.5 - maxY * 0.5));
+    float2 uvMax = saturate(float2(maxX * 0.5 + 0.5, 0.5 - minY * 0.5));
+
+    float2 sizePx = (uvMax - uvMin) * float2(float(uCull.hizWidth), float(uCull.hizHeight));
+    float maxDim = max(sizePx.x, sizePx.y);
+    uint mip = min(uint(ceil(log2(max(maxDim, 1.0)))), max(uCull.hizMipCount, 1u) - 1u);
+
+    uint mipW = max(uCull.hizWidth >> mip, 1u);
+    uint mipH = max(uCull.hizHeight >> mip, 1u);
+    int2 maxC = int2(int(mipW) - 1, int(mipH) - 1);
+
+    int2 c0 = clamp(int2(floor(uvMin * float2(float(mipW), float(mipH)))), int2(0, 0), maxC);
+    int2 c1 = clamp(int2(floor(uvMax * float2(float(mipW), float(mipH)))), int2(0, 0), maxC);
+
+    // Sample all 4 corners of the projected footprint so straddling texels never false-cull.
+    float d00 = gHiZ.Load(int3(c0.x, c0.y, int(mip)));
+    float d10 = gHiZ.Load(int3(c1.x, c0.y, int(mip)));
+    float d01 = gHiZ.Load(int3(c0.x, c1.y, int(mip)));
+    float d11 = gHiZ.Load(int3(c1.x, c1.y, int(mip)));
+    float hizMinZ = min(min(d00, d10), min(d01, d11));
+
+    return sphereMaxZ < hizMinZ;
 }
 
 [shader("compute")]
@@ -45,19 +109,23 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
     ClusterHeader cl = gClusters[item.clusterIndex];
 
     float4 q = decodeQuatSnorm16(inst.rotXY, inst.rotZW);
+    float3 scale = float3(inst.scaleX, inst.scaleY, inst.scaleZ);
     float3 localCenter = float3(cl.centerX, cl.centerY, cl.centerZ);
-    float3 scaledCenter = localCenter * float3(inst.scaleX, inst.scaleY, inst.scaleZ);
-    float3 worldCenter = rotateByQuat(q, scaledCenter) + float3(inst.posX, inst.posY, inst.posZ);
+    float3 worldCenter = rotateByQuat(q, localCenter * scale) + float3(inst.posX, inst.posY, inst.posZ);
 
-    float maxScale = max(abs(inst.scaleX), max(abs(inst.scaleY), abs(inst.scaleZ)));
+    float3 absScale = abs(scale);
+    float maxScale = max(absScale.x, max(absScale.y, absScale.z));
+    float minScale = min(absScale.x, min(absScale.y, absScale.z));
     float worldRadius = cl.radius * maxScale;
 
     if (!frustumContainsSphere(worldCenter, worldRadius)) {
         return;
     }
 
-    // Normal cone backface cull (skipped when cutoff >= 1.0, e.g., two-sided foliage).
-    if (cl.normalCone != NORMAL_CONE_DISABLED) {
+    // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise).
+    bool uniformPosScale = (scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0) &&
+        (minScale >= maxScale * 0.99);
+    if (uniformPosScale && cl.normalCone != NORMAL_CONE_DISABLED) {
         float4 cone = decodeNormalCone(cl.normalCone);
         if (cone.w < 0.999) {
             float3 worldAxis = normalize(rotateByQuat(q, cone.xyz));
@@ -69,7 +137,7 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Projected CLOD DAG cut test: render iff cluster error <= threshold < parentError.
+    // Projected CLOD DAG cut test using shared group sphere stamped onto ClusterHeader.
     float distToCam = max(length(worldCenter - uCull.cameraPosAndLodScale.xyz) - worldRadius, 0.1);
     float threshold = distToCam / max(uCull.cameraPosAndLodScale.w, 1e-4);
     float scaledLodErr = cl.lodError * maxScale;
@@ -78,12 +146,32 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    if (isOccludedByHiZ(worldCenter, worldRadius)) {
+        return;
+    }
+
     uint outIdx;
-    InterlockedAdd(gCounters[0], 1u, outIdx);
+    InterlockedAdd(gRawCounter[0], 1u, outIdx);
     if (outIdx < uCull.maxVisibleClusters) {
         VisibleCluster vc;
         vc.instanceIndex = item.instanceIndex;
         vc.clusterIndex = item.clusterIndex;
         gVisibleOut[outIdx] = vc;
+
+        // Clamp indirect dispatch count strictly to <= maxVisibleClusters.
+        InterlockedMax(gMeshDispatchArgs[0].x, outIdx + 1u);
+
+        // Emit indexed-indirect args ONLY on non-mesh-shader fallback hardware
+        // (paired with an unpacked U32/U16 index buffer bound on the fallback path).
+        if (uCull.emitIndexedFallback != 0u) {
+            uint triCount = cl.counts >> 16u;
+            DrawIndexedIndirectArgs drawArg;
+            drawArg.indexCount = triCount * 3u;
+            drawArg.instanceCount = 1u;
+            drawArg.firstIndex = cl.triangleOffset * 3u;
+            drawArg.vertexOffset = int(cl.vertexOffset);
+            drawArg.firstInstance = outIdx;
+            gIndexedFallbackArgs[outIdx] = drawArg;
+        }
     }
 }

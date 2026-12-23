@@ -1,0 +1,36 @@
+namespace core
+
+/// Fast deterministic integer hashes for procedural generation, spatial tables, and tests.
+@overflow(wrap)
+pub fn hash_u32(x: u32) -> u32 {
+    let h = x ^ (x >> 16)
+    let h2 = h * 0x7FEB_352D
+    let h3 = h2 ^ (h2 >> 15)
+    let h4 = h3 * 0x846C_A68B
+    h4 ^ (h4 >> 16)
+}
+
+@overflow(wrap)
+pub fn hash_2d(ix: i32, iz: i32, seed: u32) -> u32 {
+    let ux = ix.to_u32()
+    let uz = iz.to_u32()
+    let h = (ux * 0x27D4_EB2D) ^ (uz * 0x1656_67B1) ^ seed
+    let h2 = (h ^ (h >> 15)) * 0x85EB_CA6B
+    let h3 = (h2 ^ (h2 >> 13)) * 0xC2B2_AE35
+    h3 ^ (h3 >> 16)
+}
+
+@overflow(wrap)
+pub fn hash_3d(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let h = (ix.to_u32() * 0x27D4_EB2D) ^ (iy.to_u32() * 0x1656_67B1) ^ (iz.to_u32() * 0x9E37_79B9) ^ seed
+    hash_u32(h)
+}
+
+/// Maps a 32-bit hash uniformly into [0, 1).
+pub fn hash_to_f32_01(h: u32) -> f32 {
+    (h & 0x00FF_FFFF).to_f32() * (1.0 / 16777216.0)
+}
+
+pub fn hash_f32_01(x: u32) -> f32 {
+    hash_to_f32_01(hash_u32(x))
+}

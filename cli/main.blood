@@ -4,7 +4,9 @@ namespace cli
 priv struct BakeReport {
     asset: str
     raw_triangles: u64
+    clod_levels: u32
     cluster_count: u64
+    group_count: u64
     cluster_vertices: u64
     voxel_bricks: u64
     occupied_voxels: u64
@@ -16,7 +18,19 @@ priv struct BakeReport {
 priv fn run_sim_forest() -> str {
     let n: u64 = 100000
     let s = core.instance_store_new(n)
-    geom.populate_procedural_forest(mut s, n, 1000.0, 2.5, 1337)
+    let _ = geom.scatter_forest(mut s, geom.ForestScatterConfig {
+        attempts: n,
+        origin_x: -500.0,
+        origin_z: -1002.0,
+        area_size: 1000.0,
+        local_bounds: core.Sphere { cx: 0.0, cy: 5.0, cz: 0.0, r: 5.5 },
+        asset_id: 0,
+        material_id: 0,
+        scatter_seed: 1337,
+        use_terrain: false,
+        terrain_seed: 0,
+        min_normal_y: 0.0,
+    })
 
     let view = core.mat4_look_at_rh(
         core.vec3(0.0, 10.0, 0.0),
@@ -29,7 +43,6 @@ priv fn run_sim_forest() -> str {
     let visible: Vec<u32> = Vec.with_capacity(n)
     let staging = core.byte_arena_new(n * core.INSTANCE_GPU_STRIDE)
 
-    // Warm one frame so buffers are resident, then measure a steady-state frame.
     let _ = core.instance_store_cull_frustum(s, frustum, mut visible)
     let _ = core.instance_store_pack_gpu(s, visible, mut staging)
 
@@ -56,23 +69,26 @@ priv fn run_sim_forest() -> str {
 
 priv fn run_bake_forest() -> str {
     let t0 = std.perf.now_ns()
-    let tree = geom.gen_pine_tree(42, 16, 10)
+    let tree = geom.gen_pine_tree(42, 24, 14)
     let raw_tris = tree.indices.len() / 3
-    let cooked = geom.meshlet_build(tree, 0.01, 0.25, 0)
+    let dag = geom.clod_build(tree, 6)
     let vox = geom.voxelize_mesh_to_bricks(tree, 0.35)
     let t1 = std.perf.now_ns()
 
-    let cluster_bytes = cooked.clusters.len() * core.CLUSTER_HEADER_STRIDE +
-        cooked.vertices.len() * 16 +
-        cooked.packed_triangles.len() * 4
+    let cluster_bytes = dag.clusters.len() * core.CLUSTER_HEADER_STRIDE +
+        dag.groups.len() * core.CLUSTER_GROUP_STRIDE +
+        dag.vertices.len() * 16 +
+        dag.packed_triangles.len() * 4
     let voxel_bytes = vox.bricks.len() * core.VOXEL_BRICK_HEADER_STRIDE +
         vox.attrs.len() * 8
 
     let r = BakeReport {
-        asset: "pine-conifer-lod0",
+        asset: "pine-conifer-clod",
         raw_triangles: raw_tris,
-        cluster_count: cooked.clusters.len(),
-        cluster_vertices: cooked.vertices.len(),
+        clod_levels: dag.level_count,
+        cluster_count: dag.clusters.len(),
+        group_count: dag.groups.len(),
+        cluster_vertices: dag.vertices.len(),
         voxel_bricks: vox.bricks.len(),
         occupied_voxels: vox.attrs.len(),
         cluster_gpu_bytes: cluster_bytes,
@@ -84,34 +100,33 @@ priv fn run_bake_forest() -> str {
 
 priv fn run_sim_frame() -> str {
     let caps = gpu.device_caps_apple_silicon()
-    let graph = gpu.build_visibility_frame_graph(caps)
+    let graph = gpu.build_visibility_frame_graph(caps, gpu.graph_config_1440p())
     let compiled = gpu.render_graph_compile(graph)
 
-    let tree = geom.gen_pine_tree(42, 12, 6)
-    let cooked = geom.meshlet_build(tree, 0.01, 100.0, 0)
+    let tree = geom.gen_pine_tree(42, 16, 10)
+    let dag = geom.clod_build(tree, 5)
 
     let n_trees: u64 = 1000
     let store = core.instance_store_new(n_trees)
-    geom.populate_procedural_forest(mut store, n_trees, 250.0, cooked.bounds.r, 99)
+    let placed = geom.scatter_forest(mut store, geom.ForestScatterConfig {
+        attempts: n_trees,
+        origin_x: -125.0,
+        origin_z: -252.0,
+        area_size: 250.0,
+        local_bounds: dag.bounds,
+        asset_id: 0,
+        material_id: 0,
+        scatter_seed: 99,
+        use_terrain: true,
+        terrain_seed: 101,
+        min_normal_y: 0.72,
+    })
 
-    let instances: Vec<core.InstanceGpu> = Vec.with_capacity(n_trees)
-    let work: Vec<gpu.CullWorkItem> = Vec.with_capacity(n_trees * cooked.clusters.len())
-    for i in 0..n_trees {
-        instances.push(core.InstanceGpu {
-            pos_x: store.rows.pos_x[i],
-            pos_y: store.rows.pos_y[i],
-            pos_z: store.rows.pos_z[i],
-            asset_id: store.rows.asset_id[i],
-            rot_xy: store.rows.rot_xy[i],
-            rot_zw: store.rows.rot_zw[i],
-            material_id: store.rows.material_id[i],
-            flags: store.rows.flags[i],
-            scale_x: store.rows.scale_x[i],
-            scale_y: store.rows.scale_y[i],
-            scale_z: store.rows.scale_z[i],
-            variation_seed: store.rows.variation_seed[i],
-        })
-        for c in 0..cooked.clusters.len() {
+    let instances: Vec<core.InstanceGpu> = Vec.with_capacity(placed)
+    let work: Vec<gpu.CullWorkItem> = Vec.with_capacity(placed * dag.clusters.len())
+    for i in 0..placed {
+        instances.push(core.instance_store_get_gpu(store, i))
+        for c in 0..dag.clusters.len() {
             work.push(gpu.CullWorkItem {
                 instance_index: i.to_u32(),
                 cluster_index: c.to_u32(),
@@ -119,13 +134,13 @@ priv fn run_sim_frame() -> str {
         }
     }
 
-    let cam = core.vec3(0.0, 8.0, 0.0)
-    let view = core.mat4_look_at_rh(cam, core.vec3(0.0, 6.0, -10.0), core.vec3(0.0, 1.0, 0.0))
+    let cam = core.vec3(0.0, 22.0, 0.0)
+    let view = core.mat4_look_at_rh(cam, core.vec3(0.0, 18.0, -20.0), core.vec3(0.0, 1.0, 0.0))
     let proj = core.mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 400.0)
     let frustum = core.frustum_from_vp_rev_z(core.mat4_mul(proj, view))
 
     let visible: Vec<gpu.VisibleCluster> = Vec.with_capacity(work.len())
-    let vis_count = gpu.sim_cull_clusters(frustum, cam, 500.0, instances, cooked.clusters, work, mut visible)
+    let vis_count = gpu.sim_cull_clusters(frustum, cam, 500.0, instances, dag.clusters, work, mut visible)
     let report = gpu.sim_execute_frame_report(caps, compiled, work.len().to_u32(), vis_count)
     std.json.encode(report)
 }

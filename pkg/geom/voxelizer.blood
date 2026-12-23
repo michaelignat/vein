@@ -13,25 +13,24 @@ pub struct CookedVoxels {
     pub attrs: Vec<VoxelAttr>
 }
 
-priv fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
 }
 
-/// Voxelizes a mesh into sparse 4x4x4 `VoxelBrickHeader` bricks for mid/far foliage rendering.
-/// Only non-empty bricks and occupied voxels consume memory.
+/// Voxelizes a mesh into sparse 4x4x4 `VoxelBrickHeader` bricks using adaptive triangle
+/// subdivision (no holes on large triangles) and per-triangle normals.
 pub fn voxelize_mesh_to_bricks(mesh: RawMesh, voxel_size: f32) -> CookedVoxels {
+    voxelize_mesh_with_albedo(mesh, voxel_size, pack_rgba8(46, 89, 38, 220))
+}
+
+pub fn voxelize_mesh_with_albedo(mesh: RawMesh, voxel_size: f32, albedo_extinction: u32) -> CookedVoxels {
     let n_verts = mesh.positions.len()
     let n_tris = mesh.indices.len() / 3
     if n_verts == 0 || n_tris == 0 || voxel_size <= 1.0e-5 {
         return CookedVoxels { bricks: [], attrs: [] }
     }
 
-    let box_all = core.aabb_empty()
-    for i in 0..n_verts {
-        let p = mesh.positions[i]
-        box_all = core.aabb_union(box_all, core.Aabb { min: p, max: p })
-    }
-
+    let (box_all, _) = core.bounds_from_points(mesh.positions)
     let inv_vs = 1.0 / voxel_size
     let gx_cells = std.f32.ceil((box_all.max.x - box_all.min.x) * inv_vs).to_u32() + 1
     let gy_cells = std.f32.ceil((box_all.max.y - box_all.min.y) * inv_vs).to_u32() + 1
@@ -40,72 +39,90 @@ pub fn voxelize_mesh_to_bricks(mesh: RawMesh, voxel_size: f32) -> CookedVoxels {
     let bx_count = (gx_cells + 3) / 4
     let by_count = (gy_cells + 3) / 4
     let bz_count = (gz_cells + 3) / 4
-    let total_bricks = (bx_count * by_count * bz_count).to_u64()
+    let total_bricks = bx_count.to_u64() * by_count.to_u64() * bz_count.to_u64()
 
     let grid_lo: Vec<u32> = Vec.with_capacity(total_bricks)
     let grid_hi: Vec<u32> = Vec.with_capacity(total_bricks)
+    let grid_norm: Vec<u32> = Vec.with_capacity(total_bricks)
+    let touched: Vec<u32> = []
     for _ in 0..total_bricks {
         grid_lo.push(0)
         grid_hi.push(0)
+        grid_norm.push(0)
     }
 
-    // Rasterize each triangle's vertices, edge midpoints, and centroid into the 4x4x4 brick grid.
+    let step_len = voxel_size * 0.5
     for t in 0..n_tris {
-        let p0 = mesh.positions[mesh.indices[t * 3].to_u64()]
-        let p1 = mesh.positions[mesh.indices[t * 3 + 1].to_u64()]
-        let p2 = mesh.positions[mesh.indices[t * 3 + 2].to_u64()]
-        let c = core.vec3(
-            (p0.x + p1.x + p2.x) * (1.0 / 3.0),
-            (p0.y + p1.y + p2.y) * (1.0 / 3.0),
-            (p0.z + p1.z + p2.z) * (1.0 / 3.0),
-        )
-        let m01 = core.vec3((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5, (p0.z + p1.z) * 0.5)
-        let m12 = core.vec3((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5, (p1.z + p2.z) * 0.5)
-        let m20 = core.vec3((p2.x + p0.x) * 0.5, (p2.y + p0.y) * 0.5, (p2.z + p0.z) * 0.5)
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue
+        }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let e1 = core.vec3_sub(p1, p0)
+        let e2 = core.vec3_sub(p2, p0)
+        let e3 = core.vec3_sub(p2, p1)
+        let max_edge = std.f32.max(core.vec3_len(e1), std.f32.max(core.vec3_len(e2), core.vec3_len(e3)))
+        let raw_steps = std.f32.ceil(max_edge / step_len).to_u32()
+        let steps = if raw_steps < 2 { 2 } else if raw_steps > 16 { 16 } else { raw_steps }
+        let inv_steps = 1.0 / steps.to_f32()
+        let tri_n = core.pack_normal_snorm8x3(core.vec3_normalize(core.vec3_cross(e1, e2)))
 
-        splat_point(p0, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(p1, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(p2, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(c, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(m01, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(m12, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-        splat_point(m20, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
-    }
-
-    let bricks: Vec<core.VoxelBrickHeader> = []
-    let attrs: Vec<VoxelAttr> = []
-    let brick_span = voxel_size * 4.0
-    let default_attr = VoxelAttr {
-        albedo_extinction: pack_rgba8(46, 89, 38, 220),
-        packed_normal: core.pack_normal_cone(core.vec3(0.0, 1.0, 0.0), 0.0) & 0x00FF_FFFF,
-    }
-
-    for bz in 0..bz_count {
-        for by in 0..by_count {
-            for bx in 0..bx_count {
-                let idx = (bx + by * bx_count + bz * bx_count * by_count).to_u64()
-                let lo = grid_lo[idx]
-                let hi = grid_hi[idx]
-                if lo == 0 && hi == 0 {
-                    continue
-                }
-                let attr_offset = attrs.len().to_u32()
-                let occupied = std.u32.popcount(lo) + std.u32.popcount(hi)
-                for _ in 0..occupied {
-                    attrs.push(default_attr)
-                }
-                bricks.push(core.VoxelBrickHeader {
-                    occupancy_lo: lo,
-                    occupancy_hi: hi,
-                    attribute_offset: attr_offset,
-                    flags: 0,
-                    origin_x: box_all.min.x + bx.to_f32() * brick_span,
-                    origin_y: box_all.min.y + by.to_f32() * brick_span,
-                    origin_z: box_all.min.z + bz.to_f32() * brick_span,
-                    voxel_size: voxel_size,
-                })
+        // Barycentric surface grid guarantees full coverage even on long narrow trunk triangles.
+        for iu in 0..=steps {
+            let u = iu.to_f32() * inv_steps
+            let max_v = steps - iu
+            for iv in 0..=max_v {
+                let v = iv.to_f32() * inv_steps
+                let pt = core.vec3(
+                    p0.x + e1.x * u + e2.x * v,
+                    p0.y + e1.y * u + e2.y * v,
+                    p0.z + e1.z * u + e2.z * v,
+                )
+                splat_point(
+                    pt, tri_n, box_all.min, inv_vs,
+                    bx_count, by_count, bz_count,
+                    mut grid_lo, mut grid_hi, mut grid_norm, mut touched,
+                )
             }
         }
+    }
+
+    let bricks: Vec<core.VoxelBrickHeader> = Vec.with_capacity(touched.len())
+    let attrs: Vec<VoxelAttr> = []
+    let brick_span = voxel_size * 4.0
+    let plane_stride = bx_count.to_u64() * by_count.to_u64()
+
+    for ti in 0..touched.len() {
+        let idx = touched[ti].to_u64()
+        let lo = grid_lo[idx]
+        let hi = grid_hi[idx]
+        let bz = (idx / plane_stride).to_u32()
+        let rem = idx - bz.to_u64() * plane_stride
+        let by = (rem / bx_count.to_u64()).to_u32()
+        let bx = (rem - by.to_u64() * bx_count.to_u64()).to_u32()
+        let attr_offset = attrs.len().to_u32()
+        let occupied = std.u32.popcount(lo) + std.u32.popcount(hi)
+        let attr = VoxelAttr {
+            albedo_extinction: albedo_extinction,
+            packed_normal: grid_norm[idx],
+        }
+        for _ in 0..occupied {
+            attrs.push(attr)
+        }
+        bricks.push(core.VoxelBrickHeader {
+            occupancy_lo: lo,
+            occupancy_hi: hi,
+            attribute_offset: attr_offset,
+            flags: 0,
+            origin_x: box_all.min.x + bx.to_f32() * brick_span,
+            origin_y: box_all.min.y + by.to_f32() * brick_span,
+            origin_z: box_all.min.z + bz.to_f32() * brick_span,
+            voxel_size: voxel_size,
+        })
     }
 
     CookedVoxels { bricks: bricks, attrs: attrs }
@@ -113,12 +130,16 @@ pub fn voxelize_mesh_to_bricks(mesh: RawMesh, voxel_size: f32) -> CookedVoxels {
 
 priv fn splat_point(
     p: core.Vec3,
+    packed_norm: u32,
     origin: core.Vec3,
     inv_vs: f32,
     bx_count: u32,
     by_count: u32,
+    bz_count: u32,
     mut grid_lo: Vec<u32>,
     mut grid_hi: Vec<u32>,
+    mut grid_norm: Vec<u32>,
+    mut touched: Vec<u32>,
 ) {
     let gx = std.f32.floor(std.f32.max(0.0, (p.x - origin.x) * inv_vs)).to_u32()
     let gy = std.f32.floor(std.f32.max(0.0, (p.y - origin.y) * inv_vs)).to_u32()
@@ -127,9 +148,13 @@ priv fn splat_point(
     let bx = gx >> 2
     let by = gy >> 2
     let bz = gz >> 2
-    let b_idx = (bx + by * bx_count + bz * bx_count * by_count).to_u64()
-    if b_idx >= grid_lo.len() {
+    if bx >= bx_count || by >= by_count || bz >= bz_count {
         return
+    }
+    let b_idx = bx.to_u64() + by.to_u64() * bx_count.to_u64() + bz.to_u64() * bx_count.to_u64() * by_count.to_u64()
+    if grid_lo[b_idx] == 0 && grid_hi[b_idx] == 0 {
+        touched.push(b_idx.to_u32())
+        grid_norm[b_idx] = packed_norm
     }
     let bit = core.voxel_bit_index(gx & 3, gy & 3, gz & 3)
     if bit < 32 {

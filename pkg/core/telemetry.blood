@@ -19,11 +19,11 @@ pub fn step_clock_new(step_ns: u64, max_steps_per_frame: u32) -> StepClock {
 }
 
 /// Advances the clock by `delta_ns` and returns how many fixed ticks should execute.
-/// Clamps accumulated debt on hitch frames to avoid spiral-of-death catch-up.
+/// Saturates and clamps accumulated debt on hitch frames to avoid overflow or spiral-of-death.
 pub fn step_clock_advance(mut c: StepClock, delta_ns: u64) -> u32 {
     let max_accum = c.step_ns * c.max_steps_per_frame.to_u64()
-    let added = c.accumulator_ns + delta_ns
-    c.accumulator_ns = if added > max_accum { max_accum } else { added }
+    let room = if max_accum > c.accumulator_ns { max_accum - c.accumulator_ns } else { 0 }
+    c.accumulator_ns = if delta_ns >= room { max_accum } else { c.accumulator_ns + delta_ns }
 
     let steps: u32 = 0
     while c.accumulator_ns >= c.step_ns && steps < c.max_steps_per_frame {

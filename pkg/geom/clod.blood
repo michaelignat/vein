@@ -1,0 +1,421 @@
+namespace geom
+
+/// Multi-level Clustered LOD (CLOD) DAG ready for GPU upload.
+/// Every cluster in a simplification group shares identical bounds and monotonic error so
+/// all participants flip atomically on GPU and CPU without cracks or double-draws.
+pub struct ClodAsset {
+    pub clusters: Vec<core.ClusterHeader>
+    pub groups: Vec<core.ClusterGroup>
+    pub cluster_refs: Vec<u32>
+    pub vertices: Vec<ClusterVertex>
+    pub packed_triangles: Vec<u32>
+    pub level_count: u32
+    pub root_group_id: u32
+    pub bounds: core.Sphere
+}
+
+@derive(Copy, Eq)
+struct Vec3Key {
+    x: i32
+    y: i32
+    z: i32
+}
+
+priv fn quantize_pos(p: core.Vec3, inv_cell: f32) -> Vec3Key {
+    Vec3Key {
+        x: std.f32.floor(p.x * inv_cell).to_i32(),
+        y: std.f32.floor(p.y * inv_cell).to_i32(),
+        z: std.f32.floor(p.z * inv_cell).to_i32(),
+    }
+}
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    let p: u64 = 16
+    while p < v {
+        p = p << 1
+    }
+    p
+}
+
+/// Identifies vertices on open/external group edges (edges with incident count == 1)
+/// so simplification keeps group boundaries locked and crack-free.
+priv fn mark_boundary_vertices(n_verts: u64, indices: [u32]) -> Vec<bool> {
+    let n_tris = indices.len() / 3
+    let is_boundary: Vec<bool> = Vec.with_capacity(n_verts)
+    for _ in 0..n_verts { is_boundary.push(false) }
+
+    let cap = next_pow2_u64(n_tris * 6 + 16)
+    let mask = cap - 1
+    let edge_keys: Vec<u64> = Vec.with_capacity(cap)
+    let edge_counts: Vec<u32> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        edge_keys.push(std.u64.MAX)
+        edge_counts.push(0)
+    }
+
+    for t in 0..n_tris {
+        let a = indices[t * 3]
+        let b = indices[t * 3 + 1]
+        let c = indices[t * 3 + 2]
+        insert_undirected_edge(a, b, mask, mut edge_keys, mut edge_counts)
+        insert_undirected_edge(b, c, mask, mut edge_keys, mut edge_counts)
+        insert_undirected_edge(c, a, mask, mut edge_keys, mut edge_counts)
+    }
+
+    for slot in 0..cap {
+        if edge_counts[slot] == 1 {
+            let key = edge_keys[slot]
+            let v0 = key & 0xFFFF_FFFF
+            let v1 = key >> 32
+            if v0 < n_verts { is_boundary[v0] = true }
+            if v1 < n_verts { is_boundary[v1] = true }
+        }
+    }
+    is_boundary
+}
+
+priv fn insert_undirected_edge(a: u32, b: u32, mask: u64, mut keys: Vec<u64>, mut counts: Vec<u32>) {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = lo.to_u64() | (hi.to_u64() << 32)
+    let slot = core.hash_2d(lo.to_i32(), hi.to_i32(), 0x517C_C1B7).to_u64() & mask
+    while keys[slot] != std.u64.MAX && keys[slot] != key {
+        slot = (slot + 1) & mask
+    }
+    if keys[slot] == std.u64.MAX {
+        keys[slot] = key
+        counts[slot] = 1
+    } else {
+        counts[slot] += 1
+    }
+}
+
+/// O(V) hashed spatial vertex clustering that locks boundary vertices when interior
+/// vertices exist, returning the simplified mesh and exact max displacement error.
+priv fn simplify_group_mesh(move mesh: RawMesh, cell_size: f32, lock_boundaries: bool) -> (RawMesh, f32) {
+    let n_verts = mesh.positions.len()
+    let n_tris = mesh.indices.len() / 3
+    if n_verts == 0 || n_tris <= 4 || cell_size <= 1.0e-5 {
+        return (move mesh, cell_size)
+    }
+
+    let boundary = if lock_boundaries {
+        mark_boundary_vertices(n_verts, mesh.indices)
+    } else {
+        let none: Vec<bool> = Vec.with_capacity(n_verts)
+        for _ in 0..n_verts { none.push(false) }
+        none
+    }
+
+    let inv_cell = 1.0 / cell_size
+    let table_cap = next_pow2_u64(n_verts * 2 + 16)
+    let table_mask = table_cap - 1
+    let slot_to_cell: Vec<i32> = Vec.with_capacity(table_cap)
+    for _ in 0..table_cap { slot_to_cell.push(-1) }
+
+    let cell_keys: Vec<Vec3Key> = Vec.with_capacity(n_verts)
+    let sum_pos: Vec<core.Vec3> = Vec.with_capacity(n_verts)
+    let sum_norm: Vec<core.Vec3> = Vec.with_capacity(n_verts)
+    let cell_count: Vec<u32> = Vec.with_capacity(n_verts)
+    let cell_locked: Vec<bool> = Vec.with_capacity(n_verts)
+    let vert_remap: Vec<u32> = Vec.with_capacity(n_verts)
+
+    for i in 0..n_verts {
+        let p = mesh.positions[i]
+        let n = if i < mesh.normals.len() { mesh.normals[i] } else { core.vec3(0.0, 1.0, 0.0) }
+        let k = quantize_pos(p, inv_cell)
+
+        // Open-addressed O(1) lookup by quantized 3D grid cell.
+        let slot = core.hash_3d(k.x, k.y, k.z, 0x9E37_79B9).to_u64() & table_mask
+        let found: i32 = -1
+        while slot_to_cell[slot] >= 0 {
+            let cid = slot_to_cell[slot]
+            let ck = cell_keys[cid.to_u64()]
+            if ck.x == k.x && ck.y == k.y && ck.z == k.z {
+                found = cid
+                break
+            }
+            slot = (slot + 1) & table_mask
+        }
+
+        if found >= 0 {
+            let ci = found.to_u64()
+            if boundary[i] && !cell_locked[ci] {
+                // Pin this cell to the locked boundary position to preserve group seams.
+                sum_pos[ci] = p
+                sum_norm[ci] = n
+                cell_count[ci] = 1
+                cell_locked[ci] = true
+            } else if !cell_locked[ci] {
+                sum_pos[ci] = core.vec3_add(sum_pos[ci], p)
+                sum_norm[ci] = core.vec3_add(sum_norm[ci], n)
+                cell_count[ci] += 1
+            }
+            vert_remap.push(found.to_u32())
+        } else {
+            let new_id = cell_keys.len().to_u32()
+            slot_to_cell[slot] = new_id.to_i32()
+            cell_keys.push(k)
+            sum_pos.push(p)
+            sum_norm.push(n)
+            cell_count.push(1)
+            cell_locked.push(boundary[i])
+            vert_remap.push(new_id)
+        }
+    }
+
+    let out_pos: Vec<core.Vec3> = Vec.with_capacity(cell_keys.len())
+    let out_norm: Vec<core.Vec3> = Vec.with_capacity(cell_keys.len())
+    for c in 0..cell_keys.len() {
+        let inv = 1.0 / cell_count[c].to_f32()
+        out_pos.push(core.vec3_scale(sum_pos[c], inv))
+        out_norm.push(core.vec3_normalize(sum_norm[c]))
+    }
+
+    let max_err: f32 = 0.0
+    for i in 0..n_verts {
+        let dst = out_pos[vert_remap[i].to_u64()]
+        let d = core.vec3_len(core.vec3_sub(mesh.positions[i], dst))
+        if d > max_err { max_err = d }
+    }
+
+    let out_indices: Vec<u32> = Vec.with_capacity(mesh.indices.len())
+    for t in 0..n_tris {
+        let r0 = vert_remap[mesh.indices[t * 3].to_u64()]
+        let r1 = vert_remap[mesh.indices[t * 3 + 1].to_u64()]
+        let r2 = vert_remap[mesh.indices[t * 3 + 2].to_u64()]
+        if r0 != r1 && r1 != r2 && r2 != r0 {
+            out_indices.push(r0)
+            out_indices.push(r1)
+            out_indices.push(r2)
+        }
+    }
+
+    if out_indices.len() == 0 && n_tris > 0 {
+        let i0 = mesh.indices[0].to_u64()
+        let i1 = mesh.indices[1].to_u64()
+        let i2 = mesh.indices[2].to_u64()
+        let fb_pos: Vec<core.Vec3> = [mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]]
+        let fb_norm: Vec<core.Vec3> = [
+            if i0 < mesh.normals.len() { mesh.normals[i0] } else { core.vec3(0.0, 1.0, 0.0) },
+            if i1 < mesh.normals.len() { mesh.normals[i1] } else { core.vec3(0.0, 1.0, 0.0) },
+            if i2 < mesh.normals.len() { mesh.normals[i2] } else { core.vec3(0.0, 1.0, 0.0) },
+        ]
+        return (RawMesh { positions: fb_pos, normals: fb_norm, indices: [0, 1, 2], two_sided: mesh.two_sided }, std.f32.max(max_err, cell_size))
+    }
+
+    (RawMesh {
+        positions: out_pos,
+        normals: out_norm,
+        indices: out_indices,
+        two_sided: mesh.two_sided,
+    }, std.f32.max(max_err, cell_size * 0.25))
+}
+
+/// Builds a multi-level CLOD DAG from a raw mesh.
+/// All child and parent clusters of a simplification group share the exact same
+/// transition bounding sphere and monotonic error so cuts are crack-free on GPU and CPU.
+pub fn clod_build(mesh: RawMesh, max_levels: u32) -> ClodAsset {
+    let lod0 = meshlet_build(mesh, 0.0, std.f32.MAX, 0)
+    let all_clusters: Vec<core.ClusterHeader> = Vec.with_capacity(lod0.clusters.len() * 2 + 4)
+    let all_groups: Vec<core.ClusterGroup> = Vec.with_capacity(lod0.clusters.len() + 2)
+    let cluster_refs: Vec<u32> = Vec.with_capacity(lod0.clusters.len() * 2 + 4)
+    let all_verts: Vec<ClusterVertex> = Vec.with_capacity(lod0.vertices.len() * 2)
+    let all_tris: Vec<u32> = Vec.with_capacity(lod0.packed_triangles.len() * 2)
+
+    for i in 0..lod0.vertices.len() { all_verts.push(lod0.vertices[i]) }
+    for i in 0..lod0.packed_triangles.len() { all_tris.push(lod0.packed_triangles[i]) }
+
+    let active_ids: Vec<u32> = Vec.with_capacity(lod0.clusters.len())
+    for i in 0..lod0.clusters.len() {
+        all_clusters.push(lod0.clusters[i])
+        active_ids.push(i.to_u32())
+    }
+
+    let levels: u32 = 1
+    let max_lvl = if max_levels < 1 { 1 } else { max_levels }
+    let base_cell = std.f32.max(lod0.bounds.r * 0.08, 0.05)
+
+    while active_ids.len() > 1 && levels < max_lvl {
+        let next_active: Vec<u32> = []
+        let cell_size = base_cell * (1 << (levels - 1)).to_f32()
+        let g_start: u64 = 0
+
+        while g_start < active_ids.len() {
+            let g_end = if g_start + 4 < active_ids.len() { g_start + 4 } else { active_ids.len() }
+            let g_count = (g_end - g_start).to_u32()
+            let group_id = all_groups.len().to_u32()
+            let first_ref = cluster_refs.len().to_u32()
+
+            let max_child_err: f32 = 0.0
+            let merged_pos: Vec<core.Vec3> = []
+            let merged_norm: Vec<core.Vec3> = []
+            let merged_idx: Vec<u32> = []
+
+            for k in g_start..g_end {
+                let cid = active_ids[k]
+                cluster_refs.push(cid)
+                let ch = all_clusters[cid.to_u64()]
+                if ch.lod_error > max_child_err { max_child_err = ch.lod_error }
+
+                let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+                let base_v = merged_pos.len().to_u32()
+                for vi in 0..vc.to_u64() {
+                    let v = all_verts[ch.vertex_offset.to_u64() + vi]
+                    merged_pos.push(core.vec3(v.px, v.py, v.pz))
+                    merged_norm.push(core.unpack_normal_snorm8x3(v.packed_normal))
+                }
+                for ti in 0..tc.to_u64() {
+                    let (i0, i1, i2) = core.unpack_triangle_u8x3(all_tris[ch.triangle_offset.to_u64() + ti])
+                    merged_idx.push(base_v + i0.to_u32())
+                    merged_idx.push(base_v + i1.to_u32())
+                    merged_idx.push(base_v + i2.to_u32())
+                }
+            }
+
+            let (_, g_sphere) = core.bounds_from_points(merged_pos)
+            let group_raw = RawMesh {
+                positions: merged_pos,
+                normals: merged_norm,
+                indices: merged_idx,
+                two_sided: mesh.two_sided,
+            }
+            // Lock external boundaries on multi-group levels; allow full collapse on final root merge.
+            let lock_seams = active_ids.len() > 4
+            let (simplified, delta_err) = simplify_group_mesh(move group_raw, cell_size, lock_seams)
+            let parent_err = max_child_err + delta_err
+
+            // Stamp EVERY child in the group with the identical shared group sphere and parent_error
+            // so children and parents evaluate identical screen-space thresholds on GPU.
+            for k in g_start..g_end {
+                let cid = active_ids[k].to_u64()
+                let old = all_clusters[cid]
+                all_clusters[cid] = core.ClusterHeader {
+                    center_x: g_sphere.cx,
+                    center_y: g_sphere.cy,
+                    center_z: g_sphere.cz,
+                    radius: g_sphere.r,
+                    normal_cone: old.normal_cone,
+                    lod_error: old.lod_error,
+                    parent_error: parent_err,
+                    group_id: group_id,
+                    vertex_offset: old.vertex_offset,
+                    triangle_offset: old.triangle_offset,
+                    counts: old.counts,
+                    generating_group_id: old.generating_group_id,
+                }
+            }
+
+            all_groups.push(core.ClusterGroup {
+                center_x: g_sphere.cx,
+                center_y: g_sphere.cy,
+                center_z: g_sphere.cz,
+                radius: g_sphere.r,
+                lod_error: max_child_err,
+                parent_error: parent_err,
+                first_cluster_ref: first_ref,
+                cluster_count: g_count,
+            })
+
+            let cooked_parent = meshlet_build(simplified, parent_err, std.f32.MAX, group_id)
+            let v_base = all_verts.len().to_u32()
+            let t_base = all_tris.len().to_u32()
+            for vi in 0..cooked_parent.vertices.len() { all_verts.push(cooked_parent.vertices[vi]) }
+            for ti in 0..cooked_parent.packed_triangles.len() { all_tris.push(cooked_parent.packed_triangles[ti]) }
+
+            for pi in 0..cooked_parent.clusters.len() {
+                let pc = cooked_parent.clusters[pi]
+                let new_cid = all_clusters.len().to_u32()
+                all_clusters.push(core.ClusterHeader {
+                    center_x: g_sphere.cx,
+                    center_y: g_sphere.cy,
+                    center_z: g_sphere.cz,
+                    radius: g_sphere.r,
+                    normal_cone: pc.normal_cone,
+                    lod_error: parent_err,
+                    parent_error: std.f32.MAX,
+                    group_id: group_id,
+                    vertex_offset: v_base + pc.vertex_offset,
+                    triangle_offset: t_base + pc.triangle_offset,
+                    counts: pc.counts,
+                    generating_group_id: group_id,
+                })
+                next_active.push(new_cid)
+            }
+
+            g_start = g_end
+        }
+
+        active_ids = next_active
+        levels += 1
+    }
+
+    // Stamp final root clusters with root_gid so every cluster references a valid group.
+    let root_gid = all_groups.len().to_u32()
+    let root_ref = cluster_refs.len().to_u32()
+    let root_err: f32 = 0.0
+    for i in 0..active_ids.len() {
+        let cid = active_ids[i]
+        cluster_refs.push(cid)
+        let old = all_clusters[cid.to_u64()]
+        if old.lod_error > root_err { root_err = old.lod_error }
+        all_clusters[cid.to_u64()] = core.ClusterHeader {
+            center_x: old.center_x,
+            center_y: old.center_y,
+            center_z: old.center_z,
+            radius: old.radius,
+            normal_cone: old.normal_cone,
+            lod_error: old.lod_error,
+            parent_error: std.f32.MAX,
+            group_id: root_gid,
+            vertex_offset: old.vertex_offset,
+            triangle_offset: old.triangle_offset,
+            counts: old.counts,
+            generating_group_id: old.generating_group_id,
+        }
+    }
+    all_groups.push(core.ClusterGroup {
+        center_x: lod0.bounds.cx,
+        center_y: lod0.bounds.cy,
+        center_z: lod0.bounds.cz,
+        radius: lod0.bounds.r,
+        lod_error: root_err,
+        parent_error: std.f32.MAX,
+        first_cluster_ref: root_ref,
+        cluster_count: active_ids.len().to_u32(),
+    })
+
+    ClodAsset {
+        clusters: all_clusters,
+        groups: all_groups,
+        cluster_refs: cluster_refs,
+        vertices: all_verts,
+        packed_triangles: all_tris,
+        level_count: levels,
+        root_group_id: root_gid,
+        bounds: lod0.bounds,
+    }
+}
+
+/// Evaluates the CLOD DAG cut using the exact same per-cluster shared sphere formula
+/// as `shaders/cull_clusters.slang` and `gpu.sim_cull_clusters`. Zero heap allocations.
+pub fn clod_select_cut(
+    dag: ClodAsset,
+    camera_pos: core.Vec3,
+    lod_scale: f32,
+    mut out_clusters: Vec<u32>,
+) -> u32 {
+    out_clusters.clear()
+    let safe_scale = std.f32.max(lod_scale, 1.0e-4)
+
+    for i in 0..dag.clusters.len() {
+        let cl = dag.clusters[i]
+        let c = core.vec3(cl.center_x, cl.center_y, cl.center_z)
+        let dist = std.f32.max(core.vec3_len(core.vec3_sub(c, camera_pos)) - cl.radius, 0.1)
+        let threshold = dist / safe_scale
+        if cl.lod_error <= threshold && threshold < cl.parent_error {
+            out_clusters.push(i.to_u32())
+        }
+    }
+    out_clusters.len().to_u32()
+}

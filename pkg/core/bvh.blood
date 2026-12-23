@@ -44,12 +44,6 @@ pub fn morton3d_encode(x: u32, y: u32, z: u32) -> u32 {
     expand_bits_10(x) | (expand_bits_10(y) << 1) | (expand_bits_10(z) << 2)
 }
 
-priv fn quantize_10(v: f32, lo: f32, inv_extent: f32) -> u32 {
-    let t = std.f32.clamp((v - lo) * inv_extent, 0.0, 1.0)
-    let q = (t * 1023.0).to_u32()
-    if q > 1023 { 1023 } else { q }
-}
-
 priv fn node_aabb(n: BvhNode) -> Aabb {
     Aabb {
         min: vec3(n.min_x, n.min_y, n.min_z),
@@ -156,9 +150,9 @@ pub fn bvh_build(bounds: [Aabb]) -> Bvh {
         let b = bounds[i]
         prim_bounds.push(b)
         let c = aabb_center(b)
-        let qx = quantize_10(c.x, centroid_box.min.x, inv_x)
-        let qy = quantize_10(c.y, centroid_box.min.y, inv_y)
-        let qz = quantize_10(c.z, centroid_box.min.z, inv_z)
+        let qx = quantize_morton_10(c.x, centroid_box.min.x, inv_x)
+        let qy = quantize_morton_10(c.y, centroid_box.min.y, inv_y)
+        let qz = quantize_morton_10(c.z, centroid_box.min.z, inv_z)
         entries.push(MortonEntry {
             code: morton3d_encode(qx, qy, qz),
             prim: i.to_u32(),

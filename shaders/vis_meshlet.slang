@@ -61,11 +61,7 @@ void visMeshletMain(
     }
 
     for (uint t = lane; t < triCount; t += 64u) {
-        uint packed = gTriangles[cl.triangleOffset + t];
-        uint i0 = packed & 0xFFu;
-        uint i1 = (packed >> 8u) & 0xFFu;
-        uint i2 = (packed >> 16u) & 0xFFu;
-        outIndices[t] = uint3(i0, i1, i2);
+        outIndices[t] = unpackTriangleU8x3(gTriangles[cl.triangleOffset + t]);
         MeshOutPrim mp;
         mp.primTriangleId = t;
         outPrims[t] = mp;

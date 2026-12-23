@@ -30,17 +30,6 @@ pub fn device_caps_apple_silicon() -> DeviceCaps {
     }
 }
 
-pub fn device_caps_vulkan_rtx() -> DeviceCaps {
-    DeviceCaps {
-        backend: .Vulkan13,
-        supports_mesh_shaders: true,
-        subgroup_width: 32,
-        max_mesh_verts: core.MESHLET_MAX_VERTS,
-        max_mesh_tris: core.MESHLET_MAX_TRIS,
-        reverse_z: true,
-    }
-}
-
 pub fn device_caps_vulkan_rdna_fallback() -> DeviceCaps {
     DeviceCaps {
         backend: .Vulkan13,
@@ -52,14 +41,23 @@ pub fn device_caps_vulkan_rdna_fallback() -> DeviceCaps {
     }
 }
 
-pub fn device_caps_sim() -> DeviceCaps {
-    DeviceCaps {
-        backend: .Sim,
-        supports_mesh_shaders: true,
-        subgroup_width: 32,
-        max_mesh_verts: core.MESHLET_MAX_VERTS,
-        max_mesh_tris: core.MESHLET_MAX_TRIS,
-        reverse_z: true,
+/// Frame dimensions and buffer budgets for building the visibility render graph.
+@derive(Copy, Eq)
+pub struct GraphConfig {
+    pub width: u32
+    pub height: u32
+    pub max_instances: u64
+    pub max_clusters: u64
+    pub max_visible_clusters: u64
+}
+
+pub fn graph_config_1440p() -> GraphConfig {
+    GraphConfig {
+        width: 2560,
+        height: 1440,
+        max_instances: 100000,
+        max_clusters: 100000,
+        max_visible_clusters: 100000,
     }
 }
 
@@ -89,7 +87,6 @@ pub fn resource_state_is_write(s: ResourceState) -> bool {
 
 @derive(Copy, Eq)
 pub enum PassKind {
-    Copy
     ComputeCull
     MeshVisibility
     IndexedFallback
@@ -122,13 +119,6 @@ pub struct ResourceDesc {
     pub name: str
     pub byte_size: u64
     pub initial_state: ResourceState
-}
-
-@derive(std.Json)
-pub struct PassTelemetry {
-    pub name: str
-    pub gpu_ns: u64
-    pub barriers_before: u32
 }
 
 @derive(std.Json)

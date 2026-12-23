@@ -1,0 +1,93 @@
+namespace geom
+
+priv fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+
+    let v00 = core.hash_to_f32_01(core.hash_2d(ix, iz, seed))
+    let v10 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz, seed))
+    let v01 = core.hash_to_f32_01(core.hash_2d(ix, iz + 1, seed))
+    let v11 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz + 1, seed))
+
+    let nx0 = std.f32.lerp(v00, v10, ux)
+    let nx1 = std.f32.lerp(v01, v11, ux)
+    std.f32.lerp(nx0, nx1, uz)
+}
+
+/// Deterministic 4-octave fBM forest terrain elevation in meters.
+pub fn terrain_height(x: f32, z: f32, seed: u32) -> f32 {
+    let amp: f32 = 18.0
+    let freq: f32 = 0.008
+    let sum: f32 = 0.0
+    for oct in 0..4 {
+        let n = value_noise_2d(x * freq, z * freq, seed + oct.to_u32() * 97) * 2.0 - 1.0
+        sum += n * amp
+        amp *= 0.48
+        freq *= 2.07
+    }
+    sum
+}
+
+pub fn terrain_normal(x: f32, z: f32, seed: u32) -> core.Vec3 {
+    let eps: f32 = 0.5
+    let hx0 = terrain_height(x - eps, z, seed)
+    let hx1 = terrain_height(x + eps, z, seed)
+    let hz0 = terrain_height(x, z - eps, seed)
+    let hz1 = terrain_height(x, z + eps, seed)
+    core.vec3_normalize(core.vec3(hx0 - hx1, 2.0 * eps, hz0 - hz1))
+}
+
+/// Generates a heightfield terrain chunk mesh ready for `meshlet_build` and `clod_build`.
+pub fn gen_terrain_patch(
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_res: u32,
+    seed: u32,
+) -> RawMesh {
+    let res = if grid_res < 2 { 2 } else { grid_res }
+    let verts_per_side = res + 1
+    let step = patch_size / res.to_f32()
+
+    let positions: Vec<core.Vec3> = Vec.with_capacity((verts_per_side * verts_per_side).to_u64())
+    let normals: Vec<core.Vec3> = Vec.with_capacity((verts_per_side * verts_per_side).to_u64())
+    let indices: Vec<u32> = Vec.with_capacity((res * res * 6).to_u64())
+
+    for iz in 0..verts_per_side {
+        let wz = origin_z + iz.to_f32() * step
+        for ix in 0..verts_per_side {
+            let wx = origin_x + ix.to_f32() * step
+            let wy = terrain_height(wx, wz, seed)
+            positions.push(core.vec3(wx, wy, wz))
+            normals.push(terrain_normal(wx, wz, seed))
+        }
+    }
+
+    for iz in 0..res {
+        for ix in 0..res {
+            let i00 = iz * verts_per_side + ix
+            let i10 = i00 + 1
+            let i01 = i00 + verts_per_side
+            let i11 = i01 + 1
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+        }
+    }
+
+    RawMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        two_sided: false,
+    }
+}

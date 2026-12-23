@@ -13,14 +13,16 @@ priv fn sim_cull_zero_alloc(
     sim_cull_clusters(f, cam, lod_scale, instances, clusters, items, mut out)
 }
 
-test "visibility render graph selects mesh shaders on Apple Silicon/RTX and fallback on RDNA without mesh" {
-    let g_metal = build_visibility_frame_graph(device_caps_apple_silicon())
+test "visibility render graph selects mesh shaders on Apple Silicon and fallback on RDNA without mesh" {
+    let cfg = graph_config_1440p()
+    let g_metal = build_visibility_frame_graph(device_caps_apple_silicon(), cfg)
     let c_metal = render_graph_compile(g_metal)
     assert c_metal.pass_count == 4
     assert c_metal.uses_mesh_shaders
-    assert c_metal.barriers.len() > 0
+    // Read-after-read transitions (ComputeRead -> MeshRead) must NOT emit redundant barriers.
+    assert c_metal.barriers.len() == 12
 
-    let g_fb = build_visibility_frame_graph(device_caps_vulkan_rdna_fallback())
+    let g_fb = build_visibility_frame_graph(device_caps_vulkan_rdna_fallback(), cfg)
     let c_fb = render_graph_compile(g_fb)
     assert c_fb.pass_count == 4
     assert !c_fb.uses_mesh_shaders
