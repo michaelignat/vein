@@ -62,7 +62,10 @@ void voxRaymarchMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     float4 accum = float4(0.0, 0.0, 0.0, 1.0); // rgb radiance, a transmittance
-    float3 sunDir = normalize(uVox.sunDir.xyz);
+    float sunLenSq = dot(uVox.sunDir.xyz, uVox.sunDir.xyz);
+    float3 sunDir = (sunLenSq > 1e-10)
+        ? (uVox.sunDir.xyz * rsqrt(sunLenSq))
+        : float3(0.0, 1.0, 0.0);
 
     for (uint b = 0u; b < uVox.brickCount; ++b) {
         if (accum.a < 0.02) {
@@ -90,7 +93,7 @@ void voxRaymarchMain(uint3 tid : SV_DispatchThreadID) {
             if (voxelIsOccupied(brick, bit)) {
                 uint attrIdx = voxelAttrIndex(brick, bit);
                 VoxelAttrGpu attr = gVoxelAttrs[attrIdx];
-                // unpackTintAO linearizes sRGB8 albedo (rgb * rgb) while keeping extinction linear.
+                // unpackTintAO linearizes IEC sRGB8 albedo while keeping extinction linear.
                 float4 col = unpackTintAO(attr.albedoExtinction);
                 float3 n = decodeNormalSnorm8x3(attr.packedNormal);
                 float ndlRaw = dot(n, sunDir);

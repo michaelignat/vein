@@ -78,7 +78,7 @@ priv fn fill_lattice_row(
     }
 }
 
-/// Blends one octave row from ping-pong lattice rows `row_a`/`row_b` into `heights[row_off..]`.
+/// Blends one octave row from ping-pong lattice rows `row_a`/`row_b` into pre-zeroed `heights[row_off..]`.
 priv fn blend_terrain_octave_row(
     row_a: [f32],
     row_b: [f32],
@@ -86,7 +86,6 @@ priv fn blend_terrain_octave_row(
     uz: f32,
     amp: f32,
     scale2: f32,
-    oct: u64,
     row_off: u64,
     mut heights: Vec<f32>,
 ) {
@@ -100,14 +99,13 @@ priv fn blend_terrain_octave_row(
         let n01 = std.simd.f32x8.fma(v_uz, std.simd.f32x8.sub(b, a), a)
         let contrib = std.simd.f32x8.fma(n01, v_scale2, v_neg_amp)
         let h_cur = std.simd.f32x8.load_slice(heights, row_off + hx)
-        let h_next = if oct == 0u64 { contrib } else { std.simd.f32x8.add(h_cur, contrib) }
-        std.simd.f32x8.store_slice(h_next, mut heights, row_off + hx)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(h_cur, contrib), mut heights, row_off + hx)
         hx += 8u64
     }
     while hx < halo_w {
         let n01 = std.f32.lerp(row_a[hx], row_b[hx], uz)
         let contrib = std.f32.fma(n01, scale2, -amp)
-        heights[row_off + hx] = if oct == 0u64 { contrib } else { heights[row_off + hx] + contrib }
+        heights[row_off + hx] = heights[row_off + hx] + contrib
         hx += 1u64
     }
 }
@@ -193,9 +191,9 @@ pub fn gen_terrain_patch(
 
             let row_off = hz * halo_w
             if lat_swapped {
-                blend_terrain_octave_row(lat1, lat0, halo_w, uz, amp, scale2, oct, row_off, mut heights)
+                blend_terrain_octave_row(lat1, lat0, halo_w, uz, amp, scale2, row_off, mut heights)
             } else {
-                blend_terrain_octave_row(lat0, lat1, halo_w, uz, amp, scale2, oct, row_off, mut heights)
+                blend_terrain_octave_row(lat0, lat1, halo_w, uz, amp, scale2, row_off, mut heights)
             }
         }
         amp *= 0.48
@@ -228,19 +226,36 @@ pub fn gen_terrain_patch(
     let v_valley_inv = std.simd.f32x8.splat(1.0 / 10.0)
     let v_flat_lo = std.simd.f32x8.splat(0.84)
     let v_flat_inv = std.simd.f32x8.splat(1.0 / 0.14)
-    // Rich perceptual sRGB forest floor: pine-needle duff (58,46,30), mossy hollows (34,62,24), granite slopes (78,76,72).
-    let v_soil_r = std.simd.f32x8.splat(58.0)
-    let v_soil_g = std.simd.f32x8.splat(46.0)
-    let v_soil_b = std.simd.f32x8.splat(30.0)
-    let v_moss_dr = std.simd.f32x8.splat(34.0 - 58.0)
-    let v_moss_dg = std.simd.f32x8.splat(62.0 - 46.0)
-    let v_moss_db = std.simd.f32x8.splat(24.0 - 30.0)
-    let v_rock_dr = std.simd.f32x8.splat(78.0 - 58.0)
-    let v_rock_dg = std.simd.f32x8.splat(76.0 - 46.0)
-    let v_rock_db = std.simd.f32x8.splat(72.0 - 30.0)
+    // Calibrated PNW woodland terrain palette (sRGB8):
+    // pine-needle duff (59,42,29 -> 116,84,52), mossy hollows (47,58,28 -> 82,94,46), granite cliffs (69,73,76 -> 118,120,118).
+    let v_soil_r0 = std.simd.f32x8.splat(59.0)
+    let v_soil_g0 = std.simd.f32x8.splat(42.0)
+    let v_soil_b0 = std.simd.f32x8.splat(29.0)
+    let v_soil_lr = std.simd.f32x8.splat(116.0 - 59.0)
+    let v_soil_lg = std.simd.f32x8.splat(84.0 - 42.0)
+    let v_soil_lb = std.simd.f32x8.splat(52.0 - 29.0)
+    let v_moss_r0 = std.simd.f32x8.splat(47.0)
+    let v_moss_g0 = std.simd.f32x8.splat(58.0)
+    let v_moss_b0 = std.simd.f32x8.splat(28.0)
+    let v_moss_lr = std.simd.f32x8.splat(82.0 - 47.0)
+    let v_moss_lg = std.simd.f32x8.splat(94.0 - 58.0)
+    let v_moss_lb = std.simd.f32x8.splat(46.0 - 28.0)
+    let v_rock_r0 = std.simd.f32x8.splat(69.0)
+    let v_rock_g0 = std.simd.f32x8.splat(73.0)
+    let v_rock_b0 = std.simd.f32x8.splat(76.0)
+    let v_rock_lr = std.simd.f32x8.splat(118.0 - 69.0)
+    let v_rock_lg = std.simd.f32x8.splat(120.0 - 73.0)
+    let v_rock_lb = std.simd.f32x8.splat(118.0 - 76.0)
+    let v_lit_base = std.simd.f32x8.splat(0.42)
+    let v_lit_ny_ref = std.simd.f32x8.splat(0.72)
+    let v_lit_ny_k = std.simd.f32x8.splat(0.90)
+    let v_lit_curv_k = std.simd.f32x8.splat(1.8)
+    let v_lit_ea_k = std.simd.f32x8.splat(2.2)
+    let ref_inv = 6.25 / (step * step)
+    let curv_scale = 0.75 * ref_inv
     let v_ao_base = std.simd.f32x8.splat(0.50)
     let v_ao_ny = std.simd.f32x8.splat(0.34)
-    let v_ao_curv = std.simd.f32x8.splat(0.75)
+    let v_ao_curv = std.simd.f32x8.splat(curv_scale)
     let v_ao_curv_lo = std.simd.f32x8.splat(-0.28)
     let v_ao_curv_hi = std.simd.f32x8.splat(0.16)
     let v_ao_elev = std.simd.f32x8.splat(0.008)
@@ -256,7 +271,6 @@ pub fn gen_terrain_patch(
         let row_prev = row - halo_w
         let row_next = row + halo_w
         let ix: u64 = 0u64
-        let vps = verts_per_side.to_u64()
         while ix + 8u64 <= vps {
             let hx = ix + 1u64
             let wx_base = origin_x + ix.to_f32() * step
@@ -275,7 +289,14 @@ pub fn gen_terrain_patch(
             let v_ny = std.simd.f32x8.mul(v_two_step, v_inv)
             let v_nz = std.simd.f32x8.mul(v_dz, v_inv)
 
-            // Blend pine-needle duff (58,46,30), mossy damp hollows (34,62,24), and granite slopes (78,76,72).
+            // Curvature/valley + slope baked ambient occlusion reusing neighbor heights already in registers.
+            let v_avg_nb = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.add(v_hl, v_hr), std.simd.f32x8.add(v_hd, v_hu)), v_qtr)
+            let v_curv = std.simd.f32x8.min(v_ao_curv_hi, std.simd.f32x8.max(v_ao_curv_lo, std.simd.f32x8.mul(std.simd.f32x8.sub(v_wy, v_avg_nb), v_ao_curv)))
+            let v_ea = std.simd.f32x8.min(v_ao_elev_hi, std.simd.f32x8.max(v_ao_elev_lo, std.simd.f32x8.mul(v_wy, v_ao_elev)))
+            let v_ao01 = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_ao_min, std.simd.f32x8.add(std.simd.f32x8.fma(v_ny, v_ao_ny, v_ao_base), std.simd.f32x8.add(v_curv, v_ea))))
+            let v_ao = std.simd.f32x8.fma(v_ao01, v_255, v_half)
+
+            // Blend dark->sunlit PNW pine-needle duff, mossy hollows, and slate granite cliffs.
             let v_slope_t = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_slope_hi, v_ny), v_slope_inv)))
             let v_elev_r = std.simd.f32x8.min(v_elev_rock_max, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_wy, v_elev_rock_lo), v_elev_rock_inv)))
             let v_rock_w = std.simd.f32x8.min(v_one, std.simd.f32x8.fma(v_elev_r, std.simd.f32x8.sub(v_one, v_slope_t), v_slope_t))
@@ -284,16 +305,21 @@ pub fn gen_terrain_patch(
             let v_flat_t = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero, std.simd.f32x8.mul(std.simd.f32x8.sub(v_ny, v_flat_lo), v_flat_inv)))
             let v_moss_w = std.simd.f32x8.mul(std.simd.f32x8.mul(v_val_t, v_flat_t), std.simd.f32x8.sub(v_one, v_rock_w))
 
-            let v_r = std.simd.f32x8.fma(v_rock_w, v_rock_dr, std.simd.f32x8.fma(v_moss_w, v_moss_dr, v_soil_r))
-            let v_g = std.simd.f32x8.fma(v_rock_w, v_rock_dg, std.simd.f32x8.fma(v_moss_w, v_moss_dg, v_soil_g))
-            let v_b = std.simd.f32x8.fma(v_rock_w, v_rock_db, std.simd.f32x8.fma(v_moss_w, v_moss_db, v_soil_b))
+            let v_lit = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_zero,
+                std.simd.f32x8.fma(v_ea, v_lit_ea_k, std.simd.f32x8.fma(v_curv, v_lit_curv_k, std.simd.f32x8.fma(std.simd.f32x8.sub(v_ny, v_lit_ny_ref), v_lit_ny_k, v_lit_base)))))
+            let v_sr = std.simd.f32x8.fma(v_lit, v_soil_lr, v_soil_r0)
+            let v_sg = std.simd.f32x8.fma(v_lit, v_soil_lg, v_soil_g0)
+            let v_sb = std.simd.f32x8.fma(v_lit, v_soil_lb, v_soil_b0)
+            let v_mr = std.simd.f32x8.fma(v_lit, v_moss_lr, v_moss_r0)
+            let v_mg = std.simd.f32x8.fma(v_lit, v_moss_lg, v_moss_g0)
+            let v_mb = std.simd.f32x8.fma(v_lit, v_moss_lb, v_moss_b0)
+            let v_rr = std.simd.f32x8.fma(v_lit, v_rock_lr, v_rock_r0)
+            let v_rg = std.simd.f32x8.fma(v_lit, v_rock_lg, v_rock_g0)
+            let v_rb = std.simd.f32x8.fma(v_lit, v_rock_lb, v_rock_b0)
 
-            // Curvature/valley + slope baked ambient occlusion reusing neighbor heights already in registers.
-            let v_avg_nb = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.add(v_hl, v_hr), std.simd.f32x8.add(v_hd, v_hu)), v_qtr)
-            let v_curv = std.simd.f32x8.min(v_ao_curv_hi, std.simd.f32x8.max(v_ao_curv_lo, std.simd.f32x8.mul(std.simd.f32x8.sub(v_wy, v_avg_nb), v_ao_curv)))
-            let v_ea = std.simd.f32x8.min(v_ao_elev_hi, std.simd.f32x8.max(v_ao_elev_lo, std.simd.f32x8.mul(v_wy, v_ao_elev)))
-            let v_ao01 = std.simd.f32x8.min(v_one, std.simd.f32x8.max(v_ao_min, std.simd.f32x8.add(std.simd.f32x8.fma(v_ny, v_ao_ny, v_ao_base), std.simd.f32x8.add(v_curv, v_ea))))
-            let v_ao = std.simd.f32x8.fma(v_ao01, v_255, v_half)
+            let v_r = std.simd.f32x8.fma(v_rock_w, std.simd.f32x8.sub(v_rr, v_sr), std.simd.f32x8.fma(v_moss_w, std.simd.f32x8.sub(v_mr, v_sr), v_sr))
+            let v_g = std.simd.f32x8.fma(v_rock_w, std.simd.f32x8.sub(v_rg, v_sg), std.simd.f32x8.fma(v_moss_w, std.simd.f32x8.sub(v_mg, v_sg), v_sg))
+            let v_b = std.simd.f32x8.fma(v_rock_w, std.simd.f32x8.sub(v_rb, v_sb), std.simd.f32x8.fma(v_moss_w, std.simd.f32x8.sub(v_mb, v_sb), v_sb))
 
             let wx_arr = std.simd.f32x8.to_array(v_wx)
             let wy_arr = std.simd.f32x8.to_array(v_wy)
@@ -332,6 +358,11 @@ pub fn gen_terrain_patch(
             let ny = two_step * inv_len
             normals.push(core.vec3(dx * inv_len, ny, dz * inv_len))
 
+            let avg_nb = (hl + hr + hd + hu) * 0.25
+            let curv = std.f32.clamp((wy - avg_nb) * curv_scale, -0.28, 0.16)
+            let ea = std.f32.clamp(wy * 0.008, -0.14, 0.12)
+            let ao = std.f32.clamp(0.50 + 0.34 * ny + curv + ea, 0.26, 1.0) * 255.0 + 0.5
+
             let slope_t = std.f32.clamp((0.95 - ny) * (1.0 / 0.16), 0.0, 1.0)
             let elev_r = std.f32.clamp((wy - 4.5) * (1.0 / 12.0), 0.0, 0.65)
             let rock_w = std.f32.min(1.0, slope_t + elev_r * (1.0 - slope_t))
@@ -339,13 +370,20 @@ pub fn gen_terrain_patch(
             let flat_t = std.f32.clamp((ny - 0.84) * (1.0 / 0.14), 0.0, 1.0)
             let moss_w = val_t * flat_t * (1.0 - rock_w)
 
-            let r = 58.0 + moss_w * (34.0 - 58.0) + rock_w * (78.0 - 58.0) + 0.5
-            let g = 46.0 + moss_w * (62.0 - 46.0) + rock_w * (76.0 - 46.0) + 0.5
-            let b = 30.0 + moss_w * (24.0 - 30.0) + rock_w * (72.0 - 30.0) + 0.5
-            let avg_nb = (hl + hr + hd + hu) * 0.25
-            let curv = std.f32.clamp((wy - avg_nb) * 0.75, -0.28, 0.16)
-            let ea = std.f32.clamp(wy * 0.008, -0.14, 0.12)
-            let ao = std.f32.clamp(0.50 + 0.34 * ny + curv + ea, 0.26, 1.0) * 255.0 + 0.5
+            let lit = std.f32.clamp(0.42 + (ny - 0.72) * 0.90 + curv * 1.8 + ea * 2.2, 0.0, 1.0)
+            let sr = 59.0 + lit * (116.0 - 59.0)
+            let sg = 42.0 + lit * (84.0 - 42.0)
+            let sb = 29.0 + lit * (52.0 - 29.0)
+            let mr = 47.0 + lit * (82.0 - 47.0)
+            let mg = 58.0 + lit * (94.0 - 58.0)
+            let mb = 28.0 + lit * (46.0 - 28.0)
+            let rr = 69.0 + lit * (118.0 - 69.0)
+            let rg = 73.0 + lit * (120.0 - 73.0)
+            let rb = 76.0 + lit * (118.0 - 76.0)
+
+            let r = sr + moss_w * (mr - sr) + rock_w * (rr - sr) + 0.5
+            let g = sg + moss_w * (mg - sg) + rock_w * (rg - sg) + 0.5
+            let b = sb + moss_w * (mb - sb) + rock_w * (rb - sb) + 0.5
             tint_ao.push(core.pack_tint_ao(
                 r.to_u32().to_u8(),
                 g.to_u32().to_u8(),

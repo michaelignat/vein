@@ -100,7 +100,7 @@ public struct ClusterVertex {
     public float py;
     public float pz;
     public uint packedNormal; // Octahedral SNORM16x2
-    public uint tintAO;       // R8:G8:B8:AO8 (perceptual sRGB8 RGB + linear baked AO)
+    public uint tintAO;       // R8:G8:B8:AO8 (IEC sRGB8 RGB + linear baked AO)
     public uint materialWind; // Material12:Sub4:Bend8:Flutter8
 };
 
@@ -121,7 +121,20 @@ public float3 decodeNormalOct16(uint word) {
     return normalize(n);
 }
 
-// Decodes perceptual sRGB8 RGB to linear reflectance (rgb * rgb) while keeping AO/alpha linear.
+// Exact IEC 61966-2-1 sRGB -> Linear channel decode.
+public float srgbChannelToLinear(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+}
+
+public float3 srgbToLinear(float3 c) {
+    return float3(
+        srgbChannelToLinear(c.x),
+        srgbChannelToLinear(c.y),
+        srgbChannelToLinear(c.z)
+    );
+}
+
+// Decodes IEC sRGB8 RGB to linear reflectance while keeping AO/alpha strictly linear.
 public float4 unpackTintAO(uint word) {
     float3 srgb = float3(
         float(word & 0xFFu),
@@ -129,7 +142,7 @@ public float4 unpackTintAO(uint word) {
         float((word >> 16u) & 0xFFu)
     ) / 255.0;
     float ao = float((word >> 24u) & 0xFFu) / 255.0;
-    return float4(srgb * srgb, ao);
+    return float4(srgbToLinear(srgb), ao);
 }
 
 public uint unpackMaterialId(uint word) {
@@ -148,6 +161,36 @@ public float unpackWindFlutter(uint word) {
     return float((word >> 24u) & 0xFFu) / 255.0;
 }
 
+public float3 applyWindWithBendPhase(
+    float3 worldPos,
+    uint materialWind,
+    float4 windDirAndStrength,
+    float timeSec,
+    float bendWave,
+    float phi
+) {
+    if (windDirAndStrength.w <= 1e-4 || (materialWind >> 16u) == 0u) {
+        return worldPos;
+    }
+    float bend = unpackWindBend(materialWind);
+    float flutter = unpackWindFlutter(materialWind);
+    worldPos += windDirAndStrength.xyz * windDirAndStrength.w * (
+        0.35 * bend * bendWave +
+        0.045 * flutter * sin(11.0 * timeSec + phi + 3.0 * worldPos.y)
+    );
+    return worldPos;
+}
+
+public void computeWindPhase(
+    uint variationSeed,
+    float timeSec,
+    out float phi,
+    out float bendWave
+) {
+    phi = float(variationSeed & 1023u) * 0.006135923;
+    bendWave = sin(1.6 * timeSec + phi);
+}
+
 public float3 applyWindDisplacement(
     float3 worldPos,
     uint materialWind,
@@ -158,14 +201,17 @@ public float3 applyWindDisplacement(
     if (windDirAndStrength.w <= 1e-4 || (materialWind >> 16u) == 0u) {
         return worldPos;
     }
-    float bend = unpackWindBend(materialWind);
-    float flutter = unpackWindFlutter(materialWind);
-    float phi = float(variationSeed & 1023u) * 0.006135923;
-    worldPos += windDirAndStrength.xyz * windDirAndStrength.w * (
-        0.35 * bend * sin(1.6 * timeSec + phi) +
-        0.045 * flutter * sin(11.0 * timeSec + phi + 3.0 * worldPos.y)
+    float phi;
+    float bendWave;
+    computeWindPhase(variationSeed, timeSec, phi, bendWave);
+    return applyWindWithBendPhase(
+        worldPos,
+        materialWind,
+        windDirAndStrength,
+        timeSec,
+        bendWave,
+        phi
     );
-    return worldPos;
 }
 
 public float3 acesTonemap(float3 x) {
@@ -183,7 +229,9 @@ public float3 linearToSrgb(float3 x) {
 public float4 decodeQuatSnorm16(uint rotXY, uint rotZW) {
     float2 xy = unpackSnorm16x2(rotXY);
     float2 zw = unpackSnorm16x2(rotZW);
-    return normalize(float4(xy.x, xy.y, zw.x, zw.y));
+    float4 q = float4(xy.x, xy.y, zw.x, zw.y);
+    float lenSq = dot(q, q);
+    return (lenSq > 1e-8) ? (q * rsqrt(lenSq)) : float4(0.0, 0.0, 0.0, 1.0);
 }
 
 public float3 rotateByQuat(float4 q, float3 v) {

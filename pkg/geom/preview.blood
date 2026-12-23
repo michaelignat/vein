@@ -1,6 +1,6 @@
 namespace geom
 
-/// Camera parameters for headless software asset preview rendering.
+/// Camera parameters for headless software asset and scene preview rendering.
 @derive(Copy, Eq)
 pub struct PreviewCamera {
     pub eye: core.Vec3
@@ -15,6 +15,15 @@ pub struct PreviewLight {
     pub sun_color: core.Vec3
     pub sky_color: core.Vec3
     pub ground_color: core.Vec3
+}
+
+/// World-space placement transform for one `RawMesh` instance in `render_scene_preview`.
+@derive(Copy, Eq)
+pub struct PreviewInstance {
+    pub mesh_index: u32
+    pub pos: core.Vec3
+    pub yaw_rad: f32
+    pub scale: core.Vec3
 }
 
 struct PreviewCameraBasis {
@@ -37,6 +46,34 @@ struct PreviewGroundBackdrop {
     foot_r: f32
 }
 
+struct PreviewShadowMap {
+    enabled: bool
+    size: u32
+    center: core.Vec3
+    right: core.Vec3
+    up: core.Vec3
+    sun_dir: core.Vec3
+    inv_span_x: f32
+    inv_span_y: f32
+    max_z: f32
+    inv_span_z: f32
+    texel_world: f32
+    depth: Vec<f32>
+}
+
+struct PreviewRenderContext {
+    basis: PreviewCameraBasis
+    sun_dir: core.Vec3
+    light: PreviewLight
+    shadow: PreviewShadowMap
+    fog_color: core.Vec3
+    fog_density: f32
+    fog_rho: f32
+    width: u32
+    height: u32
+    srgb_lut: Vec<f32>
+}
+
 @derive(Copy)
 struct PreviewRasterVert {
     clip: core.Vec4
@@ -45,6 +82,7 @@ struct PreviewRasterVert {
     albedo: core.Vec3
     ao: f32
     mat_id: u32
+    mat_sub: u32
 }
 
 @derive(Copy, Eq)
@@ -54,6 +92,9 @@ struct PreviewBrickOrder {
 }
 
 const PREVIEW_EXPOSURE: f32 = 1.15
+const PREVIEW_MIE_G: f32 = 0.76
+const PREVIEW_FOG_FALLOFF: f32 = 0.045
+const PREVIEW_SCENE_FOG_DENSITY: f32 = 0.008
 
 @inline(always)
 priv fn preview_sat(x: f32) -> f32 {
@@ -85,7 +126,27 @@ priv fn preview_aces(x: f32) -> f32 {
     preview_sat((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14))
 }
 
-/// Fast IEC 61966-2-1 sRGB transfer approximation (< 0.25 LSB error, sqrt-only).
+/// Exact IEC 61966-2-1 sRGB -> linear reflectance transfer function.
+@inline(always)
+priv fn preview_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Builds a 256-entry exact IEC sRGB8 -> linear LUT once per frame.
+priv fn preview_build_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256u64)
+    let inv255: f32 = 1.0 / 255.0
+    for i in 0u32..256u32 {
+        lut.push(preview_srgb_to_linear(i.to_f32() * inv255))
+    }
+    lut
+}
+
+/// Fast IEC 61966-2-1 linear -> sRGB8 transfer approximation (< 0.25 LSB error, sqrt-only).
 @inline(always)
 priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
     let c = preview_sat(x)
@@ -101,16 +162,16 @@ priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
     if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
 }
 
-/// Decodes perceptual sRGB8 RGB to linear reflectance (`c * c`) while keeping the
+/// Decodes perceptual sRGB8 RGB via exact IEC sRGB->linear transfer while keeping the
 /// 4th channel (baked vertex AO or voxel extinction) strictly linear (`a / 255.0`).
 @inline(always)
-priv fn preview_unpack_srgb_tint_ao(word: u32) -> (core.Vec3, f32) {
+priv fn preview_unpack_srgb_tint_ao(word: u32, srgb_lut: [f32]) -> (core.Vec3, f32) {
     let (r, g, b, ao) = core.unpack_tint_ao(word)
     let inv255: f32 = 1.0 / 255.0
-    let sr = r.to_f32() * inv255
-    let sg = g.to_f32() * inv255
-    let sb = b.to_f32() * inv255
-    (core.vec3(sr * sr, sg * sg, sb * sb), ao.to_f32() * inv255)
+    (
+        core.vec3(srgb_lut[r.to_u64()], srgb_lut[g.to_u64()], srgb_lut[b.to_u64()]),
+        ao.to_f32() * inv255,
+    )
 }
 
 @inline(always)
@@ -148,7 +209,7 @@ priv fn preview_cluster_hash_color(cluster_id: u32) -> core.Vec3 {
     let rgb = if sector == 0u32 { core.vec3(val, t, p) } else if sector == 1u32 { core.vec3(q, val, p) }
         else if sector == 2u32 { core.vec3(p, val, t) } else if sector == 3u32 { core.vec3(p, q, val) }
         else if sector == 4u32 { core.vec3(t, p, val) } else { core.vec3(val, p, q) }
-    core.vec3(rgb.x * rgb.x, rgb.y * rgb.y, rgb.z * rgb.z)
+    core.vec3(preview_srgb_to_linear(rgb.x), preview_srgb_to_linear(rgb.y), preview_srgb_to_linear(rgb.z))
 }
 
 priv fn preview_make_camera_basis(cam: PreviewCamera, width: u32, height: u32) -> PreviewCameraBasis {
@@ -186,6 +247,10 @@ priv fn preview_normalize_sun_dir(dir: core.Vec3) -> core.Vec3 {
     if core.vec3_len_sq(dir) > 1.0e-12 { core.vec3_normalize(dir) } else { core.vec3_normalize(core.vec3(0.45, 0.78, 0.42)) }
 }
 
+priv fn preview_default_fog_color(sky_color: core.Vec3) -> core.Vec3 {
+    core.vec3(sky_color.x * 0.72 + 0.14, sky_color.y * 0.74 + 0.15, sky_color.z * 0.70 + 0.14)
+}
+
 @inline(always)
 priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w: f32, inv_h: f32) -> core.Vec3 {
     let rx = ((px.to_f32() + 0.5) * inv_w * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
@@ -197,49 +262,275 @@ priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w
     ))
 }
 
-/// Evaluates cool-blue sky-to-mist backdrop plus an earthy forest-moss studio ground disc
-/// and soft ambient contact shadow beneath `y = ground.min_y`.
+// ============================================================================
+// Directional Orthographic Soft Shadow Map (256x256 asset / 512x512 scene, 3x3 PCF)
+// ============================================================================
+
+priv fn preview_shadow_map_disabled() -> PreviewShadowMap {
+    PreviewShadowMap {
+        enabled: false, size: 0u32,
+        center: core.vec3_zero(), right: core.vec3(1.0, 0.0, 0.0),
+        up: core.vec3(0.0, 1.0, 0.0), sun_dir: core.vec3(0.0, 1.0, 0.0),
+        inv_span_x: 1.0, inv_span_y: 1.0, max_z: 1.0, inv_span_z: 1.0, texel_world: 0.0,
+        depth: [],
+    }
+}
+
+priv fn preview_shadow_map_new(bounds: core.Aabb, sun_dir: core.Vec3, size: u32, pad_scale: f32) -> PreviewShadowMap {
+    if size == 0u32 || !(bounds.min.x <= bounds.max.x) {
+        return preview_shadow_map_disabled()
+    }
+    let up_ref = if std.f32.abs(sun_dir.y) > 0.99 { core.vec3(0.0, 0.0, 1.0) } else { core.vec3(0.0, 1.0, 0.0) }
+    let right = core.vec3_normalize(core.vec3_cross(up_ref, sun_dir))
+    let up = core.vec3_cross(sun_dir, right)
+    let center = core.aabb_center(bounds)
+    let ex = (bounds.max.x - bounds.min.x) * 0.5
+    let ey = (bounds.max.y - bounds.min.y) * 0.5
+    let ez = (bounds.max.z - bounds.min.z) * 0.5
+
+    let half_x = std.f32.abs(right.x) * ex + std.f32.abs(right.y) * ey + std.f32.abs(right.z) * ez
+    let half_y = std.f32.abs(up.x) * ex + std.f32.abs(up.y) * ey + std.f32.abs(up.z) * ez
+    let half_z = std.f32.abs(sun_dir.x) * ex + std.f32.abs(sun_dir.y) * ey + std.f32.abs(sun_dir.z) * ez
+
+    let hx = std.f32.max(half_x * pad_scale + 0.3, 0.5)
+    let hy = std.f32.max(half_y * pad_scale + 0.3, 0.5)
+    let hz = std.f32.max(half_z + 1.0, 1.0)
+    let texel_world = std.f32.max(hx, hy) * 2.0 / size.to_f32()
+    PreviewShadowMap {
+        enabled: true, size: size,
+        center: center, right: right, up: up, sun_dir: sun_dir,
+        inv_span_x: 0.5 / hx, inv_span_y: 0.5 / hy,
+        max_z: hz, inv_span_z: 0.5 / hz, texel_world: texel_world,
+        depth: Vec.filled(size.to_u64() * size.to_u64(), 1.0),
+    }
+}
+
+@inline(always)
+priv fn preview_shadow_project(sm: PreviewShadowMap, p: core.Vec3) -> core.Vec3 {
+    let size_f = sm.size.to_f32()
+    let d = core.vec3_sub(p, sm.center)
+    core.vec3(
+        (core.vec3_dot(d, sm.right) * sm.inv_span_x + 0.5) * size_f,
+        (0.5 - core.vec3_dot(d, sm.up) * sm.inv_span_y) * size_f,
+        (sm.max_z - core.vec3_dot(d, sm.sun_dir)) * sm.inv_span_z,
+    )
+}
+
+priv fn preview_shadow_rasterize_projected_tri(p0_in: core.Vec3, p1_in: core.Vec3, p2_in: core.Vec3, mut sm: PreviewShadowMap) {
+    let x0 = p0_in.x; let y0 = p0_in.y; let z0 = p0_in.z
+    let x1 = p1_in.x; let y1 = p1_in.y; let z1 = p1_in.z
+    let x2 = p2_in.x; let y2 = p2_in.y; let z2 = p2_in.z
+
+    let area = (x2 - x0) * (y1 - y0) - (y2 - y0) * (x1 - x0)
+    if area < 0.0 {
+        let tx = x1; x1 = x2; x2 = tx
+        let ty = y1; y1 = y2; y2 = ty
+        let tz = z1; z1 = z2; z2 = tz
+        area = -area
+    }
+    if area <= 1.0e-5 { return }
+
+    let size_f = sm.size.to_f32()
+    let min_xf = std.f32.min(x0, std.f32.min(x1, x2)); let max_xf = std.f32.max(x0, std.f32.max(x1, x2))
+    let min_yf = std.f32.min(y0, std.f32.min(y1, y2)); let max_yf = std.f32.max(y0, std.f32.max(y1, y2))
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf >= size_f || min_yf >= size_f { return }
+
+    let min_x = std.f32.max(0.0, std.f32.floor(min_xf)).to_u32()
+    let max_x = std.f32.min(size_f - 1.0, std.f32.ceil(max_xf)).to_u32()
+    let min_y = std.f32.max(0.0, std.f32.floor(min_yf)).to_u32()
+    let max_y = std.f32.min(size_f - 1.0, std.f32.ceil(max_yf)).to_u32()
+    if min_x > max_x || min_y > max_y { return }
+
+    let inv_area = 1.0 / area
+    let dx0 = y2 - y1; let dy0 = x1 - x2
+    let dx1 = y0 - y2; let dy1 = x2 - x0
+    let dx2 = y1 - y0; let dy2 = x0 - x1
+    let start_px = min_x.to_f32() + 0.5; let start_py = min_y.to_f32() + 0.5
+    let row_e0 = (start_px - x1) * dx0 + (start_py - y1) * dy0
+    let row_e1 = (start_px - x2) * dx1 + (start_py - y2) * dy1
+    let row_e2 = (start_px - x0) * dx2 + (start_py - y0) * dy2
+    let stride = sm.size.to_u64()
+
+    for py in min_y..=max_y {
+        let e0 = row_e0; let e1 = row_e1; let e2 = row_e2
+        let row_idx = py.to_u64() * stride
+        for px in min_x..=max_x {
+            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                let z = (e0 * z0 + e1 * z1 + e2 * z2) * inv_area
+                // Depth-clamp sunward casters (z < 0) to 0.0 so off-frustum canopy tops still cast shadows.
+                let zc = if z < 0.0 { 0.0 } else { z }
+                let pidx = row_idx + px.to_u64()
+                if zc < sm.depth[pidx] {
+                    sm.depth[pidx] = zc
+                }
+            }
+            e0 += dx0; e1 += dx1; e2 += dx2
+        }
+        row_e0 += dy0; row_e1 += dy1; row_e2 += dy2
+    }
+}
+
+/// Samples the directional orthographic shadow map using normal-offset slope bias and a
+/// C0-continuous bilinear 3x3 PCF kernel centered on `proj` for crisp, acne-free shadows.
+priv fn preview_sample_shadow_pcf(sm: PreviewShadowMap, world_pos: core.Vec3, surface_n: core.Vec3, ndl_sun: f32) -> f32 {
+    if !sm.enabled || sm.size == 0u32 {
+        return 1.0
+    }
+    let slope = 1.0 - preview_sat(ndl_sun)
+    let n_off = sm.texel_world * (0.35 + 0.75 * slope)
+    let sp = core.vec3(
+        world_pos.x + surface_n.x * n_off,
+        world_pos.y + surface_n.y * n_off,
+        world_pos.z + surface_n.z * n_off,
+    )
+    let proj = preview_shadow_project(sm, sp)
+    let size_f = sm.size.to_f32()
+    if proj.x < 0.0 || proj.x >= size_f || proj.y < 0.0 || proj.y >= size_f || proj.z <= 0.0 || proj.z >= 1.0 {
+        return 1.0
+    }
+    let z_bias = (0.25 + 0.55 * slope) * sm.texel_world * sm.inv_span_z
+    let cmp_z = proj.z - z_bias
+    let ux = proj.x
+    let uy = proj.y
+    let cx = std.f32.floor(ux).to_i32()
+    let cy = std.f32.floor(uy).to_i32()
+    let fx = ux - cx.to_f32()
+    let fy = uy - cy.to_f32()
+    let wx_arr: [f32; 3] = [1.0 - fx, 1.0, fx]
+    let wy_arr: [f32; 3] = [1.0 - fy, 1.0, fy]
+    let max_i = sm.size.to_i32() - 1
+    let stride = sm.size.to_u64()
+    let lit: f32 = 0.0
+    for oy_u in 0u32..3u32 {
+        let oy = oy_u.to_i32() - 1
+        let ty = if cy + oy < 0 { 0 } else if cy + oy > max_i { max_i } else { cy + oy }
+        let wy = wy_arr[oy_u.to_u64()]
+        let row = ty.to_u64() * stride
+        for ox_u in 0u32..3u32 {
+            let ox = ox_u.to_i32() - 1
+            let tx = if cx + ox < 0 { 0 } else if cx + ox > max_i { max_i } else { cx + ox }
+            if cmp_z <= sm.depth[row + tx.to_u64()] {
+                lit += wx_arr[ox_u.to_u64()] * wy
+            }
+        }
+    }
+    lit * 0.25
+}
+
+// ============================================================================
+// Atmosphere (Henyey-Greenstein g = 0.76 Mie In-Scattering + Analytic Height Fog)
+// ============================================================================
+
+@inline(always)
+priv fn preview_henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let k = std.f32.max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4)
+    (1.0 - g2) / (12.56637061 * k * std.f32.sqrt(k))
+}
+
+@inline(always)
+priv fn preview_eval_fog_inscatter(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3, fog_color: core.Vec3) -> core.Vec3 {
+    let cos_theta = std.f32.clamp(core.vec3_dot(rd, sun_dir), -1.0, 1.0)
+    let hg = preview_henyey_greenstein(cos_theta, PREVIEW_MIE_G)
+    // Scale physical sun irradiance by INV_PI to match Astra's 0.85 * sunLight * HG lobe.
+    let mie = 0.85 * std.f32.INV_PI * hg
+    core.vec3_add(fog_color, core.vec3_scale(sun_color, mie))
+}
+
+priv fn preview_compute_fog_rho(eye_y: f32, ground_y: f32, fog_density: f32) -> f32 {
+    if fog_density <= 1.0e-6 {
+        return 0.0
+    }
+    let cam_alt = std.f32.max(eye_y - ground_y, -20.0)
+    fog_density * std.f32.exp(-PREVIEW_FOG_FALLOFF * cam_alt)
+}
+
+/// Shared Henyey-Greenstein Mie scattering + analytic exponential height-fog integral
+/// matching `shaders/shade_visibility.slang` (`applyAtmosphere`). Pass `dist < 0.0` for
+/// sky rays so horizon radiance matches distant fogged geometry seamlessly.
+@inline(always)
+priv fn preview_apply_atmosphere(base_color: core.Vec3, rd: core.Vec3, dist: f32, ctx: PreviewRenderContext) -> core.Vec3 {
+    if ctx.fog_density <= 1.0e-6 {
+        return base_color
+    }
+    let inscatter = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
+    let rho = ctx.fog_rho
+    let trans = if dist < 0.0 {
+        if rd.y > 0.0005 { std.f32.exp(-std.f32.min(rho / (PREVIEW_FOG_FALLOFF * rd.y), 80.0)) } else { 0.0 }
+    } else {
+        let x = PREVIEW_FOG_FALLOFF * rd.y * dist
+        let integral = if std.f32.abs(x) < 0.001 {
+            1.0 - 0.5 * x
+        } else {
+            (1.0 - std.f32.exp(std.f32.clamp(-x, -80.0, 40.0))) / x
+        }
+        let tau = std.f32.max(rho * dist * integral, 0.0)
+        std.f32.exp(-std.f32.min(tau, 80.0))
+    }
+    let inv_t = 1.0 - trans
+    core.vec3(
+        base_color.x * trans + inscatter.x * inv_t,
+        base_color.y * trans + inscatter.y * inv_t,
+        base_color.z * trans + inscatter.z * inv_t,
+    )
+}
+
+/// Evaluates seamless Mie-scattered sky + horizon haze plus an earthy forest-moss studio
+/// ground disc with real PCF cast shadows and contact AO beneath single assets.
 priv fn preview_eval_background(
     rd: core.Vec3,
-    eye: core.Vec3,
-    sun_dir: core.Vec3,
-    light: PreviewLight,
+    ctx: PreviewRenderContext,
     ground: PreviewGroundBackdrop,
 ) -> core.Vec3 {
-    let horizon = core.vec3(light.sky_color.x * 0.72 + 0.14, light.sky_color.y * 0.74 + 0.15, light.sky_color.z * 0.70 + 0.14)
-    let zenith = core.vec3(light.sky_color.x * 0.24, light.sky_color.y * 0.42, light.sky_color.z * 0.74)
+    let horizon = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
+    let zenith = core.vec3(ctx.light.sky_color.x * 0.34, ctx.light.sky_color.y * 0.56, ctx.light.sky_color.z * 0.88)
+    let cos_sun = core.vec3_dot(rd, ctx.sun_dir)
     let bg = if rd.y >= 0.0 {
-        let elev = preview_sat(rd.y * 2.4)
-        let sky = preview_vec3_lerp(horizon, zenith, 1.0 - (1.0 - elev) * (1.0 - elev))
-        let sdot = preview_sat(core.vec3_dot(rd, sun_dir))
-        let s2 = sdot * sdot
-        core.vec3_add(sky, core.vec3_scale(light.sun_color, s2 * s2 * s2 * 0.16))
+        let sky = if ctx.fog_density > 1.0e-6 {
+            let zenith_base = preview_vec3_lerp(core.vec3_scale(ctx.light.sky_color, 0.72), zenith, preview_sat(rd.y * 1.6))
+            preview_apply_atmosphere(zenith_base, rd, -1.0, ctx)
+        } else {
+            let elev = preview_sat(rd.y * 2.4)
+            preview_vec3_lerp(horizon, zenith, 1.0 - (1.0 - elev) * (1.0 - elev))
+        }
+        let sun_disc = geom_smoothstep(0.9972, 0.9995, cos_sun)
+        core.vec3_add(sky, core.vec3_scale(ctx.light.sun_color, sun_disc * 0.55))
     } else {
-        let nadir = core.vec3(light.ground_color.x * 0.45 + 0.022, light.ground_color.y * 0.50 + 0.030, light.ground_color.z * 0.44 + 0.020)
+        let nadir = core.vec3(ctx.light.ground_color.x * 0.45 + 0.022, ctx.light.ground_color.y * 0.50 + 0.030, ctx.light.ground_color.z * 0.44 + 0.020)
         preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
     }
 
-    if ground.has_asset && rd.y < -1.0e-5 && eye.y > ground.min_y {
-        let t_hit = (ground.min_y - eye.y) / rd.y
+    if ground.has_asset && rd.y < -1.0e-5 && ctx.basis.eye.y > ground.min_y {
+        let t_hit = (ground.min_y - ctx.basis.eye.y) / rd.y
         if t_hit > 0.05 {
-            let hx = eye.x + rd.x * t_hit - ground.cx
-            let hz = eye.z + rd.z * t_hit - ground.cz
+            let wx = ctx.basis.eye.x + rd.x * t_hit
+            let wz = ctx.basis.eye.z + rd.z * t_hit
+            let hx = wx - ground.cx
+            let hz = wz - ground.cz
             let dist = std.f32.sqrt(hx * hx + hz * hz)
             let disc_r = ground.foot_r * 2.45
             if dist < disc_r {
                 let edge = 1.0 - geom_smoothstep(0.58, 1.0, dist / disc_r)
                 let core_sh = geom_smoothstep(0.0, 1.0, dist / (ground.foot_r * 1.05))
-                let sx = hx + sun_dir.x * ground.foot_r * 0.42
-                let sz = hz + sun_dir.z * ground.foot_r * 0.42
-                let cast_sh = geom_smoothstep(0.0, 1.0, std.f32.sqrt(sx * sx + sz * sz) / (ground.foot_r * 1.25))
-                let contact_ao = (0.16 + 0.84 * core_sh) * (0.55 + 0.45 * cast_sh)
+                let contact_ao = 0.24 + 0.76 * core_sh
+                let sun_ndl = preview_sat(ctx.sun_dir.y)
+                let shadow = if ctx.shadow.enabled {
+                    preview_sample_shadow_pcf(ctx.shadow, core.vec3(wx, ground.min_y, wz), core.vec3(0.0, 1.0, 0.0), sun_ndl)
+                } else {
+                    let sx = hx + ctx.sun_dir.x * ground.foot_r * 0.42
+                    let sz = hz + ctx.sun_dir.z * ground.foot_r * 0.42
+                    0.55 + 0.45 * geom_smoothstep(0.0, 1.0, std.f32.sqrt(sx * sx + sz * sz) / (ground.foot_r * 1.25))
+                }
                 let grain = std.f32.lerp(0.88, 1.12, value_noise_3d(hx * 1.4, 0.0, hz * 1.4, 991u32))
                 let studio_alb = core.vec3(
-                    (0.055 + light.ground_color.x * 0.22) * grain,
-                    (0.078 + light.ground_color.y * 0.24) * grain,
-                    (0.036 + light.ground_color.z * 0.18) * grain,
+                    (0.055 + ctx.light.ground_color.x * 0.22) * grain,
+                    (0.078 + ctx.light.ground_color.y * 0.24) * grain,
+                    (0.036 + ctx.light.ground_color.z * 0.18) * grain,
                 )
-                let irr = core.vec3_add(core.vec3_scale(light.sun_color, preview_sat(sun_dir.y) * 0.52), core.vec3_scale(light.sky_color, 0.34))
+                let irr = core.vec3_add(
+                    core.vec3_scale(ctx.light.sun_color, sun_ndl * 0.62 * std.f32.INV_PI * shadow),
+                    core.vec3_scale(ctx.light.sky_color, 0.36),
+                )
                 return preview_vec3_lerp(bg, core.vec3_scale(preview_vec3_mul(studio_alb, irr), contact_ao), edge)
             }
         }
@@ -247,84 +538,118 @@ priv fn preview_eval_background(
     bg
 }
 
-priv fn preview_begin_frame(
-    cam: PreviewCamera,
-    light: PreviewLight,
-    bounds: core.Aabb,
-    has_asset: bool,
-    width: u32,
-    height: u32,
-) -> (PreviewCameraBasis, core.Vec3, Vec<u8>, Vec<f32>) {
-    let pixel_count = width.to_u64() * height.to_u64()
-    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
-    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
-    let basis = preview_make_camera_basis(cam, width, height)
-    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
-    let ground = preview_ground_from_aabb(bounds, has_asset)
-    let inv_w = 1.0 / width.to_f32()
-    let inv_h = 1.0 / height.to_f32()
-    for py in 0..height {
-        let row_off = py.to_u64() * width.to_u64() * 4u64
-        for px in 0..width {
-            let rd = preview_pixel_ray_dir(basis, px, py, inv_w, inv_h)
-            preview_write_rgba(preview_eval_background(rd, basis.eye, sun_dir, light, ground), mut out, row_off + px.to_u64() * 4u64)
+priv fn preview_fill_background(ctx: PreviewRenderContext, ground: PreviewGroundBackdrop, zbuf: [f32], mut out: Vec<u8>) {
+    let inv_w = 1.0 / ctx.width.to_f32()
+    let inv_h = 1.0 / ctx.height.to_f32()
+    let w_u64 = ctx.width.to_u64()
+    for py in 0..ctx.height {
+        let row_idx = py.to_u64() * w_u64
+        for px in 0..ctx.width {
+            let pidx = row_idx + px.to_u64()
+            if zbuf[pidx] > 0.0 { continue }
+            let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
+            preview_write_rgba(preview_eval_background(rd, ctx, ground), mut out, pidx * 4u64)
         }
     }
-    (basis, sun_dir, out, zbuf)
 }
+
+// ============================================================================
+// Energy-Conserving GGX Microfacet Surface Shading + Shadow Sampling + Height Fog
+// ============================================================================
 
 @inline(always)
 priv fn preview_is_foliage_mat(mat_id: u32) -> bool {
     mat_id == core.MAT_FOLIAGE || mat_id == core.MAT_FERN
 }
 
-/// Shades a surface point using Vein's visibility-buffer lighting model: world-space
-/// material micro-detail, two-sided foliage backlit SSS, hemisphere bounce * baked AO,
-/// moss velvet sheen, and guarded mineral/cuticle specular highlights.
+@inline(always)
+priv fn preview_d_ggx(ndh: f32, alpha: f32) -> f32 {
+    let a2 = std.f32.max(alpha * alpha, 1.0e-5)
+    let d = ndh * ndh * (a2 - 1.0) + 1.0
+    a2 / std.f32.max(std.f32.PI * d * d, 1.0e-7)
+}
+
+@inline(always)
+priv fn preview_vis_smith_joint_approx(ndv: f32, ndl: f32, alpha: f32) -> f32 {
+    let a = std.f32.max(alpha, 0.002)
+    let vis_v = ndl * (ndv * (1.0 - a) + a)
+    let vis_l = ndv * (ndl * (1.0 - a) + a)
+    0.5 / std.f32.max(vis_v + vis_l, 1.0e-5)
+}
+
+@inline(always)
+priv fn preview_f_schlick(cos_theta: f32, f0: f32) -> f32 {
+    let om = preview_sat(1.0 - cos_theta)
+    let om2 = om * om
+    f0 + (1.0 - f0) * (om2 * om2 * om)
+}
+
+@inline(always)
+priv fn preview_f_schlick_roughness(ndv: f32, f0: f32, roughness: f32) -> f32 {
+    let om = preview_sat(1.0 - ndv)
+    let om2 = om * om
+    f0 + std.f32.max(1.0 - roughness - f0, 0.0) * (om2 * om2 * om)
+}
+
+/// Shades a surface point using Vein's M6 visibility-buffer lighting model:
+/// world-space material micro-detail, material + sub-material GGX microfacet BRDF
+/// (`D_GGX * Vis_SmithJointApprox * F_Schlick`), PCF 3x3 directional shadows,
+/// backlit foliage SSS, hemisphere bounce * baked AO, moss velvet sheen, and
+/// analytic exponential height fog with Henyey-Greenstein Mie sun in-scattering.
 priv fn preview_shade_surface(
     world_pos: core.Vec3,
     normal: core.Vec3,
     base_albedo: core.Vec3,
     ao: f32,
     mat_id: u32,
+    mat_sub: u32,
     two_sided: bool,
     cluster_mode: bool,
-    eye: core.Vec3,
-    sun_dir: core.Vec3,
-    light: PreviewLight,
+    ctx: PreviewRenderContext,
 ) -> core.Vec3 {
-    let v = safe_normalize_up(core.vec3_sub(eye, world_pos))
+    let v = safe_normalize_up(core.vec3_sub(ctx.basis.eye, world_pos))
     let is_foliage = preview_is_foliage_mat(mat_id)
     let n = if (is_foliage || two_sided) && core.vec3_dot(normal, v) < 0.0 { core.vec3_scale(normal, -1.0) } else { normal }
 
     if cluster_mode {
-        let ndl_c = preview_sat(core.vec3_dot(n, sun_dir))
+        let ndl_c = preview_sat(core.vec3_dot(n, ctx.sun_dir))
         return core.vec3_scale(base_albedo, (0.42 + 0.58 * (ndl_c * 0.72 + preview_sat(n.y * 0.5 + 0.5) * 0.28)) * 1.25)
     }
 
     let albedo = base_albedo
     let micro_ao: f32 = 1.0
-    let rock_mica: f32 = 0.5
-    let rock_lichen: f32 = 0.0
+    let roughness: f32 = 0.55
+    let f0: f32 = 0.040
     if mat_id == core.MAT_BARK {
-        let n_warp = value_noise_3d(world_pos.x * 3.8, world_pos.y * 1.6, world_pos.z * 3.8, 107u32)
-        let n_fiber = value_noise_3d(world_pos.x * 18.0, world_pos.y * 4.5, world_pos.z * 18.0, 223u32)
-        let v_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.x) * 14.0 + n_warp * 5.2 + world_pos.y * 0.45)
-        let h_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.y - 0.28) * 14.0 + n_warp * 4.8 + world_pos.x * 0.55)
-        // Orient bark furrows from surface normal inclination (abs(n.y) > 0.65 -> horizontal log/branch).
-        let furrow = std.f32.lerp(v_furrow, h_furrow, geom_smoothstep(0.45, 0.70, std.f32.abs(n.y)))
-        let ridge = geom_smoothstep(0.18, 0.82, furrow * 0.68 + n_fiber * 0.32)
-        albedo = core.vec3_scale(albedo, std.f32.lerp(0.46, 1.24, ridge))
-        micro_ao = std.f32.lerp(0.62, 1.0, ridge)
+        if mat_sub == 1u32 {
+            // Shelf polypore / mushroom sub-material: soft matte cap without bark furrows.
+            let cap_grain = value_noise_3d(world_pos.x * 12.0, world_pos.y * 12.0, world_pos.z * 12.0, 251u32)
+            albedo = core.vec3_scale(albedo, std.f32.lerp(0.88, 1.12, cap_grain))
+            roughness = 0.72
+            f0 = 0.035
+        } else {
+            let n_warp = value_noise_3d(world_pos.x * 3.8, world_pos.y * 1.6, world_pos.z * 3.8, 107u32)
+            let n_fiber = value_noise_3d(world_pos.x * 18.0, world_pos.y * 4.5, world_pos.z * 18.0, 223u32)
+            let v_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.x) * 14.0 + n_warp * 5.2 + world_pos.y * 0.45)
+            let h_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.y - 0.28) * 14.0 + n_warp * 4.8 + world_pos.x * 0.55)
+            let furrow = std.f32.lerp(v_furrow, h_furrow, geom_smoothstep(0.45, 0.70, std.f32.abs(n.y)))
+            let ridge = geom_smoothstep(0.18, 0.82, furrow * 0.68 + n_fiber * 0.32)
+            albedo = core.vec3_scale(albedo, std.f32.lerp(0.46, 1.24, ridge))
+            micro_ao = std.f32.lerp(0.62, 1.0, ridge)
+            roughness = 0.35
+            f0 = 0.020
+        }
     } else if mat_id == core.MAT_ROCK {
         let macro_grain = preview_fbm_3d(world_pos.x * 3.4, world_pos.y * 3.4, world_pos.z * 3.4, 307u32)
         let fine_speckle = value_noise_3d(world_pos.x * 18.0, world_pos.y * 18.0, world_pos.z * 18.0, 409u32)
-        rock_mica = value_noise_3d(world_pos.x * 36.0, world_pos.y * 36.0, world_pos.z * 36.0, 503u32)
+        let rock_mica = value_noise_3d(world_pos.x * 36.0, world_pos.y * 36.0, world_pos.z * 36.0, 503u32)
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.52, 0.96, macro_grain) * std.f32.lerp(0.72, 1.16, fine_speckle))
         let lichen_n = preview_fbm_3d(world_pos.x * 1.4 + 5.2, world_pos.y * 1.4, world_pos.z * 1.4 + 9.4, 601u32)
-        rock_lichen = geom_smoothstep(0.55, 0.88, n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
+        let rock_lichen = geom_smoothstep(0.55, 0.88, n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
         albedo = preview_vec3_lerp(albedo, core.vec3(0.042, 0.082, 0.020), rock_lichen * 0.38)
         micro_ao = std.f32.lerp(0.76, 1.0, macro_grain)
+        roughness = std.f32.lerp(std.f32.lerp(0.76, 0.66, rock_mica), 0.90, rock_lichen)
+        f0 = std.f32.lerp(0.040, 0.030, rock_lichen)
     } else if mat_id == core.MAT_TERRAIN {
         let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
         let fine_litter = value_noise_3d(world_pos.x * 1.8 + 3.7, 0.0, world_pos.z * 1.8 + 11.2, 809u32)
@@ -332,67 +657,104 @@ priv fn preview_shade_surface(
         let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, n.y))
         albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
         micro_ao = std.f32.lerp(0.84, 1.0, fine_litter)
+        roughness = 0.90
+        f0 = 0.030
     } else if mat_id == core.MAT_MOSS {
         let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
         let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.56, 0.96, clump) * std.f32.lerp(0.86, 1.12, tuft))
         micro_ao = std.f32.lerp(0.74, 1.0, clump)
+        roughness = 0.92
+        f0 = 0.030
     } else if mat_id == core.MAT_FOLIAGE {
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.84, 1.18, value_noise_3d(world_pos.x * 3.2, world_pos.y * 3.2, world_pos.z * 3.2, 907u32)))
+        roughness = if mat_sub == 1u32 { 0.48 } else { 0.42 }
+        f0 = 0.035
     } else if mat_id == core.MAT_FERN {
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.82, 1.20, value_noise_3d(world_pos.x * 7.5, world_pos.y * 7.5, world_pos.z * 7.5, 953u32)))
+        roughness = 0.40
+        f0 = 0.035
     }
 
     let eff_ao = preview_sat(ao * micro_ao)
-    let ndl_raw = core.vec3_dot(n, sun_dir)
+    let ndv = std.f32.max(core.vec3_dot(n, v), 1.0e-4)
+    let ndl_raw = core.vec3_dot(n, ctx.sun_dir)
     let ndl = preview_sat(ndl_raw)
-    let direct = preview_vec3_mul(albedo, core.vec3_scale(light.sun_color, ndl))
-    let sss = if is_foliage {
-        let vb = preview_sat(core.vec3_dot(core.vec3_scale(sun_dir, -1.0), v))
+    let shadow = if ndl > 1.0e-4 {
+        preview_sample_shadow_pcf(ctx.shadow, world_pos, n, ndl)
+    } else {
+        0.0
+    }
+
+    // Guard half-vector normalize(L + V) against opposite-vector NaN.
+    let h_raw = core.vec3_add(ctx.sun_dir, v)
+    let h_len_sq = core.vec3_len_sq(h_raw)
+    let (ndh, vdh) = if h_len_sq > 1.0e-12 {
+        let hv = core.vec3_scale(h_raw, 1.0 / std.f32.sqrt(h_len_sq))
+        (preview_sat(core.vec3_dot(n, hv)), preview_sat(core.vec3_dot(v, hv)))
+    } else {
+        (0.0f32, ndv)
+    }
+
+    let alpha = roughness * roughness
+    let f_spec = preview_f_schlick(vdh, f0)
+    let direct_scale = ndl * shadow
+    let direct_diff = preview_vec3_mul(albedo, core.vec3_scale(ctx.light.sun_color, (1.0 - f_spec) * std.f32.INV_PI * direct_scale))
+    let spec_brdf = preview_d_ggx(ndh, alpha) * preview_vis_smith_joint_approx(ndv, ndl, alpha) * f_spec
+    let direct_spec = core.vec3_scale(ctx.light.sun_color, spec_brdf * direct_scale)
+
+    let sss = if is_foliage && ndl_raw < -1.0e-4 {
+        // Offset shadow sample along the sun-facing back normal (-n) so leaves don't self-shadow their own SSS.
+        let shadow_sss = preview_sample_shadow_pcf(ctx.shadow, world_pos, core.vec3_scale(n, -1.0), -ndl_raw)
+        let vb = preview_sat(core.vec3_dot(core.vec3_scale(ctx.sun_dir, -1.0), v))
         let vb2 = vb * vb
-        let trans = 0.72 * preview_sat(-ndl_raw) * (0.28 + 0.72 * vb2 * vb2 * vb) * std.f32.lerp(0.45, 1.0, eff_ao)
-        preview_vec3_mul(core.vec3(albedo.x * 1.32, albedo.y * 1.42, albedo.z * 0.58), core.vec3_scale(light.sun_color, trans))
+        let vb6 = vb2 * vb2 * vb2
+        let trans = 0.55 * (-ndl_raw) * (0.25 + 0.75 * vb6) * std.f32.lerp(0.45, 1.0, eff_ao) * shadow_sss
+        preview_vec3_mul(core.vec3(albedo.x * 1.28, albedo.y * 1.38, albedo.z * 0.62), core.vec3_scale(ctx.light.sun_color, trans))
     } else {
         core.vec3_zero()
     }
 
-    let hemi_base = preview_vec3_lerp(core.vec3_scale(light.ground_color, 0.65), core.vec3_scale(light.sky_color, 0.52), preview_sat(n.y * 0.5 + 0.5))
+    let sky_up = preview_sat(n.y * 0.5 + 0.5)
+    let hemi_base = preview_vec3_lerp(core.vec3_scale(ctx.light.ground_color, 0.65), core.vec3_scale(ctx.light.sky_color, 0.52), sky_up)
     let hemi = if is_foliage {
-        let shade_w = (1.0 - ndl) * preview_sat(-n.y * 0.55 + 0.55)
-        let cool = core.vec3(light.sky_color.x * 0.16, light.sky_color.y * 0.24, light.sky_color.z * 0.36)
+        let shade_w = (1.0 - direct_scale) * preview_sat(-n.y * 0.55 + 0.55)
+        let cool = core.vec3(ctx.light.sky_color.x * 0.16, ctx.light.sky_color.y * 0.24, ctx.light.sky_color.z * 0.36)
         preview_vec3_lerp(hemi_base, cool, shade_w * 0.65)
     } else {
         hemi_base
     }
     let ambient = core.vec3_scale(preview_vec3_mul(albedo, hemi), eff_ao)
 
-    // Guard half-vector normalize(L + V) against opposite-vector NaN (matching shade_visibility.slang).
-    let h_raw = core.vec3_add(sun_dir, v)
-    let h_len_sq = core.vec3_len_sq(h_raw)
-    let ndh = if h_len_sq > 1.0e-12 { preview_sat(core.vec3_dot(n, core.vec3_scale(h_raw, 1.0 / std.f32.sqrt(h_len_sq)))) } else { 0.0 }
-    let om = 1.0 - preview_sat(core.vec3_dot(n, v))
-    let om2 = om * om
-    let fres = om2 * om2 * om
+    let smooth_r = 1.0 - roughness
+    let f_env = preview_f_schlick_roughness(ndv, f0, roughness)
+    let env_spec = core.vec3_scale(ctx.light.sky_color, f_env * smooth_r * smooth_r * 0.08 * eff_ao * sky_up)
 
-    let extra = if mat_id == core.MAT_ROCK || mat_id == core.MAT_BARK {
-        let h2 = ndh * ndh; let h4 = h2 * h2; let h12 = h4 * h4 * h4
-        if mat_id == core.MAT_ROCK {
-            let mineral = (0.65 + 0.55 * rock_mica) * (1.0 - rock_lichen * 0.75)
-            core.vec3_add(core.vec3_scale(light.sun_color, h12 * h12 * 0.11 * mineral * ndl), core.vec3_scale(light.sky_color, fres * 0.08 * eff_ao))
-        } else {
-            core.vec3_add(core.vec3_scale(light.sun_color, h12 * 0.07 * ndl), core.vec3_scale(light.sky_color, fres * 0.05 * eff_ao))
-        }
-    } else if is_foliage {
-        let h2 = ndh * ndh; let h4 = h2 * h2
-        core.vec3_scale(light.sun_color, h4 * h4 * h4 * h4 * 0.10 * ndl)
-    } else if mat_id == core.MAT_MOSS {
+    let sheen = if mat_id == core.MAT_MOSS {
+        let om = 1.0 - ndv
         let sheen_col = core.vec3(albedo.x * 0.45 + 0.012, albedo.y * 0.45 + 0.032, albedo.z * 0.45 + 0.006)
-        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(hemi, core.vec3_scale(light.sun_color, 0.25 + 0.75 * ndl))), om2 * om * eff_ao)
+        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(hemi, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), om * om * om * eff_ao)
     } else {
         core.vec3_zero()
     }
-    core.vec3(direct.x + sss.x + ambient.x + extra.x, direct.y + sss.y + ambient.y + extra.y, direct.z + sss.z + ambient.z + extra.z)
+
+    let lit = core.vec3(
+        direct_diff.x + direct_spec.x + sss.x + ambient.x + env_spec.x + sheen.x,
+        direct_diff.y + direct_spec.y + sss.y + ambient.y + env_spec.y + sheen.y,
+        direct_diff.z + direct_spec.z + sss.z + ambient.z + env_spec.z + sheen.z,
+    )
+    let delta = core.vec3_sub(world_pos, ctx.basis.eye)
+    let dist = core.vec3_len(delta)
+    if dist > 1.0e-4 {
+        preview_apply_atmosphere(lit, core.vec3_scale(delta, 1.0 / dist), dist, ctx)
+    } else {
+        lit
+    }
 }
+
+// ============================================================================
+// Shared Reverse-Z Perspective-Correct Triangle Rasterizer
+// ============================================================================
 
 @inline(always)
 priv fn preview_lerp_vert(a: PreviewRasterVert, b: PreviewRasterVert, t: f32) -> PreviewRasterVert {
@@ -403,6 +765,7 @@ priv fn preview_lerp_vert(a: PreviewRasterVert, b: PreviewRasterVert, t: f32) ->
         albedo: preview_vec3_lerp(a.albedo, b.albedo, t),
         ao: std.f32.lerp(a.ao, b.ao, t),
         mat_id: if t < 0.5 { a.mat_id } else { b.mat_id },
+        mat_sub: if t < 0.5 { a.mat_sub } else { b.mat_sub },
     }
 }
 
@@ -412,16 +775,12 @@ priv fn preview_rasterize_clipped_tri(
     v2_in: PreviewRasterVert,
     two_sided: bool,
     cluster_mode: bool,
-    basis: PreviewCameraBasis,
-    sun_dir: core.Vec3,
-    light: PreviewLight,
-    width: u32,
-    height: u32,
+    ctx: PreviewRenderContext,
     mut out: Vec<u8>,
     mut zbuf: Vec<f32>,
 ) {
-    let wf = width.to_f32()
-    let hf = height.to_f32()
+    let wf = ctx.width.to_f32()
+    let hf = ctx.height.to_f32()
     let v0 = v0_in; let v1 = v1_in; let v2 = v2_in
     let iw0 = 1.0 / v0.clip.w; let iw1 = 1.0 / v1.clip.w; let iw2 = 1.0 / v2.clip.w
     let x0 = (v0.clip.x * iw0 * 0.5 + 0.5) * wf; let y0 = (0.5 - v0.clip.y * iw0 * 0.5) * hf
@@ -464,7 +823,7 @@ priv fn preview_rasterize_clipped_tri(
     let row_e0 = (start_px - x1) * dx0 + (start_py - y1) * dy0
     let row_e1 = (start_px - x2) * dx1 + (start_py - y2) * dy1
     let row_e2 = (start_px - x0) * dx2 + (start_py - y0) * dy2
-    let w_u64 = width.to_u64()
+    let w_u64 = ctx.width.to_u64()
 
     for py in min_y..=max_y {
         let e0 = row_e0; let e1 = row_e1; let e2 = row_e2
@@ -473,7 +832,7 @@ priv fn preview_rasterize_clipped_tri(
             if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
                 let b0 = e0 * inv_area; let b1 = e1 * inv_area; let b2 = e2 * inv_area
                 let inv_w = b0 * iw0 + b1 * iw1 + b2 * iw2
-                let z = basis.near * inv_w
+                let z = ctx.basis.near * inv_w
                 let pidx = row_idx + px.to_u64()
                 if z > zbuf[pidx] {
                     zbuf[pidx] = z
@@ -483,10 +842,16 @@ priv fn preview_rasterize_clipped_tri(
                     let raw_alb = preview_bary_vec3(b0, b1, b2, c0_w, c1_w, c2_w, w)
                     let albedo = core.vec3(preview_sat(raw_alb.x), preview_sat(raw_alb.y), preview_sat(raw_alb.z))
                     let ao = preview_sat((b0 * ao0_w + b1 * ao1_w + b2 * ao2_w) * w)
-                    let mat_id = if b0 >= b1 && b0 >= b2 { v0.mat_id } else if b1 >= b2 { v1.mat_id } else { v2.mat_id }
+                    let (mat_id, mat_sub) = if b0 >= b1 && b0 >= b2 {
+                        (v0.mat_id, v0.mat_sub)
+                    } else if b1 >= b2 {
+                        (v1.mat_id, v1.mat_sub)
+                    } else {
+                        (v2.mat_id, v2.mat_sub)
+                    }
                     let lit = preview_shade_surface(
-                        world_pos, normal, albedo, ao, mat_id, allow_two_sided,
-                        cluster_mode, basis.eye, sun_dir, light,
+                        world_pos, normal, albedo, ao, mat_id, mat_sub,
+                        allow_two_sided, cluster_mode, ctx,
                     )
                     preview_write_rgba(lit, mut out, pidx * 4u64)
                 }
@@ -497,25 +862,21 @@ priv fn preview_rasterize_clipped_tri(
     }
 }
 
-/// Clips a triangle against the near plane (`clip.w >= basis.near`) in one 4-vertex
-/// Sutherland-Hodgman pass preserving exact per-vertex material IDs, then rasterizes.
+/// Clips a triangle against the near plane (`clip.w >= ctx.basis.near`) in one 4-vertex
+/// Sutherland-Hodgman pass preserving exact per-vertex material & sub-material IDs, then rasterizes.
 priv fn preview_submit_triangle(
     v0: PreviewRasterVert,
     v1: PreviewRasterVert,
     v2: PreviewRasterVert,
     two_sided: bool,
     cluster_mode: bool,
-    basis: PreviewCameraBasis,
-    sun_dir: core.Vec3,
-    light: PreviewLight,
-    width: u32,
-    height: u32,
+    ctx: PreviewRenderContext,
     mut out: Vec<u8>,
     mut zbuf: Vec<f32>,
 ) {
-    let near = basis.near
+    let near = ctx.basis.near
     if v0.clip.w >= near && v1.clip.w >= near && v2.clip.w >= near {
-        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, ctx, mut out, mut zbuf)
         return
     }
     if v0.clip.w < near && v1.clip.w < near && v2.clip.w < near { return }
@@ -540,54 +901,297 @@ priv fn preview_submit_triangle(
         prev_in = curr_in
     }
     if n_out >= 3u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, ctx, mut out, mut zbuf)
     }
     if n_out == 4u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, basis, sun_dir, light, width, height, mut out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, ctx, mut out, mut zbuf)
     }
 }
 
-priv fn preview_make_raw_vert(mesh: RawMesh, idx: u64, vp: core.Mat4) -> PreviewRasterVert {
-    let p = mesh.positions[idx]
-    let (n, tint_word, mw) = raw_mesh_vertex_attrs(mesh, idx)
-    let (albedo, ao) = preview_unpack_srgb_tint_ao(tint_word)
-    let (mat_id, _, _, _) = core.unpack_material_wind(mw)
-    PreviewRasterVert {
-        clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
-        world_pos: p, normal: n, albedo: albedo, ao: ao, mat_id: mat_id,
-    }
+// ============================================================================
+// Shared RawMesh Instance Transform + Shadow / Camera Rasterization Passes
+// ============================================================================
+
+@inline(always)
+priv fn preview_transform_point(p: core.Vec3, inst: PreviewInstance, sy: f32, cy: f32) -> core.Vec3 {
+    let sx = p.x * inst.scale.x
+    let sp_y = p.y * inst.scale.y
+    let sz = p.z * inst.scale.z
+    core.vec3(sx * cy + sz * sy + inst.pos.x, sp_y + inst.pos.y, -sx * sy + sz * cy + inst.pos.z)
 }
 
-priv fn preview_make_cooked_vert(v: ClusterVertex, vp: core.Mat4, color_by_cluster: bool, cluster_col: core.Vec3) -> PreviewRasterVert {
-    let p = core.vec3(v.px, v.py, v.pz)
-    let (mat_id, _, _, _) = core.unpack_material_wind(v.material_wind)
-    let (albedo, ao) = if color_by_cluster { (cluster_col, 1.0f32) } else { preview_unpack_srgb_tint_ao(v.tint_ao) }
-    PreviewRasterVert {
-        clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
-        world_pos: p, normal: core.unpack_normal_oct16(v.packed_normal), albedo: albedo, ao: ao, mat_id: mat_id,
+priv fn preview_transform_aabb(local: core.Aabb, inst: PreviewInstance) -> core.Aabb {
+    if !(local.min.x <= local.max.x) {
+        return core.aabb_empty()
     }
+    let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
+    let out = core.aabb_empty()
+    for corner in 0u32..8u32 {
+        let p = core.vec3(
+            if (corner & 1u32) != 0u32 { local.max.x } else { local.min.x },
+            if (corner & 2u32) != 0u32 { local.max.y } else { local.min.y },
+            if (corner & 4u32) != 0u32 { local.max.z } else { local.min.z },
+        )
+        out = core.aabb_expand_point(out, preview_transform_point(p, inst, sy, cy))
+    }
+    out
 }
 
-/// Renders a procedural `RawMesh` to an `RGBA8` buffer (`width * height * 4` bytes)
-/// ready for `core.png_encode_rgba8`, with atmospheric sky, studio ground disc + contact
-/// shadow, Reverse-Z perspective-correct rasterization, and Vein's visibility lighting model.
-pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
-    if width == 0u32 || height == 0u32 { return [] }
-    let (bounds_box, _) = core.bounds_from_points(mesh.positions)
-    let (basis, sun_dir, out, zbuf) = preview_begin_frame(cam, light, bounds_box, mesh.positions.len() > 0u64, width, height)
+priv fn preview_shadow_rasterize_mesh_instance(mesh: RawMesh, inst: PreviewInstance, mut sm: PreviewShadowMap) {
+    if !sm.enabled || mesh.positions.len() == 0u64 || mesh.indices.len() < 3u64 {
+        return
+    }
     let n_verts = mesh.positions.len()
+    let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
+    let projected: Vec<core.Vec3> = Vec.with_capacity(n_verts)
+    for i in 0..n_verts {
+        projected.push(preview_shadow_project(sm, preview_transform_point(mesh.positions[i], inst, sy, cy)))
+    }
     for t in 0..(mesh.indices.len() / 3u64) {
         let i0 = mesh.indices[t * 3u64].to_u64()
         let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
         if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
-        preview_submit_triangle(
-            preview_make_raw_vert(mesh, i0, basis.vp),
-            preview_make_raw_vert(mesh, i1, basis.vp),
-            preview_make_raw_vert(mesh, i2, basis.vp),
-            mesh.two_sided, false, basis, sun_dir, light, width, height, mut out, mut zbuf,
-        )
+        preview_shadow_rasterize_projected_tri(projected[i0], projected[i1], projected[i2], mut sm)
     }
+}
+
+priv fn preview_rasterize_mesh_instance(
+    mesh: RawMesh,
+    inst: PreviewInstance,
+    ctx: PreviewRenderContext,
+    mut out: Vec<u8>,
+    mut zbuf: Vec<f32>,
+) {
+    let n_verts = mesh.positions.len()
+    if n_verts == 0u64 || mesh.indices.len() < 3u64 {
+        return
+    }
+    let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
+    let inv_sx = if std.f32.abs(inst.scale.x) > 1.0e-5 { 1.0 / inst.scale.x } else { 1.0 }
+    let inv_sy = if std.f32.abs(inst.scale.y) > 1.0e-5 { 1.0 / inst.scale.y } else { 1.0 }
+    let inv_sz = if std.f32.abs(inst.scale.z) > 1.0e-5 { 1.0 / inst.scale.z } else { 1.0 }
+
+    let verts: Vec<PreviewRasterVert> = Vec.with_capacity(n_verts)
+    for i in 0..n_verts {
+        let wp = preview_transform_point(mesh.positions[i], inst, sy, cy)
+        let (ln, tint_word, mw) = raw_mesh_vertex_attrs(mesh, i)
+        let nx = ln.x * inv_sx
+        let ny = ln.y * inv_sy
+        let nz = ln.z * inv_sz
+        let wn = safe_normalize_up(core.vec3(nx * cy + nz * sy, ny, -nx * sy + nz * cy))
+        let (albedo, ao) = preview_unpack_srgb_tint_ao(tint_word, ctx.srgb_lut)
+        let (mat_id, mat_sub, _, _) = core.unpack_material_wind(mw)
+        verts.push(PreviewRasterVert {
+            clip: core.mat4_mul_vec4(ctx.basis.vp, core.vec4(wp.x, wp.y, wp.z, 1.0)),
+            world_pos: wp, normal: wn, albedo: albedo, ao: ao, mat_id: mat_id, mat_sub: mat_sub,
+        })
+    }
+
+    for t in 0..(mesh.indices.len() / 3u64) {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
+        preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut out, mut zbuf)
+    }
+}
+
+priv fn preview_make_cooked_vert(
+    v: ClusterVertex,
+    vp: core.Mat4,
+    color_by_cluster: bool,
+    cluster_col: core.Vec3,
+    srgb_lut: [f32],
+) -> PreviewRasterVert {
+    let p = core.vec3(v.px, v.py, v.pz)
+    let (mat_id, mat_sub, _, _) = core.unpack_material_wind(v.material_wind)
+    let (albedo, ao) = if color_by_cluster { (cluster_col, 1.0f32) } else { preview_unpack_srgb_tint_ao(v.tint_ao, srgb_lut) }
+    PreviewRasterVert {
+        clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
+        world_pos: p, normal: core.unpack_normal_oct16(v.packed_normal),
+        albedo: albedo, ao: ao, mat_id: mat_id, mat_sub: mat_sub,
+    }
+}
+
+/// Resolves a cooked cluster's valid vertex range `(v_off, vc)` and unpacks its valid local
+/// triangle indices `(l0, l1, l2)` into `tri_out`.
+priv fn preview_unpack_cluster_tris(
+    cooked: CookedMesh,
+    ch: core.ClusterHeader,
+    mut tri_out: Vec<u32>,
+) -> (u64, u64) {
+    tri_out.clear()
+    let v_total = cooked.vertices.len()
+    let v_off = ch.vertex_offset.to_u64()
+    if v_off >= v_total {
+        return (v_off, 0u64)
+    }
+    let (vc_raw, tc) = core.unpack_cluster_counts(ch.counts)
+    let vc = if v_off + vc_raw.to_u64() <= v_total { vc_raw.to_u64() } else { v_total - v_off }
+    let t_off = ch.triangle_offset.to_u64()
+    let t_total = cooked.packed_triangles.len()
+    for ti in 0..tc.to_u64() {
+        if t_off + ti >= t_total { break }
+        let (l0, l1, l2) = core.unpack_triangle_u8x3(cooked.packed_triangles[t_off + ti])
+        if l0.to_u64() >= vc || l1.to_u64() >= vc || l2.to_u64() >= vc { continue }
+        tri_out.push(l0.to_u32())
+        tri_out.push(l1.to_u32())
+        tri_out.push(l2.to_u32())
+    }
+    (v_off, vc)
+}
+
+/// Renders a procedural `RawMesh` to an `RGBA8` buffer (`width * height * 4` bytes)
+/// ready for `core.png_encode_rgba8`, with a 256x256 directional PCF 3x3 shadow map,
+/// GGX microfacet shading + backlit SSS, Mie sky, and studio ground disc.
+pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let has_asset = mesh.positions.len() > 0u64
+    let (bounds_box, _) = core.bounds_from_points(mesh.positions)
+    let basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let ident = PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }
+
+    let shadow = if has_asset {
+        preview_shadow_map_new(bounds_box, sun_dir, 256u32, 1.18)
+    } else {
+        preview_shadow_map_disabled()
+    }
+    preview_shadow_rasterize_mesh_instance(mesh, ident, mut shadow)
+
+    let ctx = PreviewRenderContext {
+        basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
+        fog_color: preview_default_fog_color(light.sky_color),
+        fog_density: 0.0, fog_rho: 0.0, width: width, height: height,
+        srgb_lut: preview_build_srgb_lut(),
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    preview_rasterize_mesh_instance(mesh, ident, ctx, mut out, mut zbuf)
+    preview_fill_background(ctx, preview_ground_from_aabb(bounds_box, has_asset), zbuf, mut out)
+    out
+}
+
+/// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
+/// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
+/// GGX microfacet shading + backlit foliage SSS, and seamless Henyey-Greenstein Mie height fog.
+pub fn render_scene_preview(
+    meshes: [RawMesh],
+    instances: [PreviewInstance],
+    cam: PreviewCamera,
+    light: PreviewLight,
+    fog_color: core.Vec3,
+    ground_y: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let basis = preview_make_camera_basis(cam, width, height)
+    let n_meshes = meshes.len()
+    let mesh_bounds: Vec<core.Aabb> = Vec.with_capacity(n_meshes)
+    for m in 0..n_meshes {
+        let (mb, _) = core.bounds_from_points(meshes[m].positions)
+        mesh_bounds.push(mb)
+    }
+
+    // Fit the shadow AABB tightly around the foreground clearing so oversized terrain patches
+    // outside the camera/clearing radius don't dilute 512x512 shadow texel density.
+    let focus_r: f32 = 32.0
+    let focus_r_sq: f32 = focus_r * focus_r
+    let n_inst = instances.len()
+    let inst_bounds: Vec<core.Aabb> = Vec.with_capacity(n_inst)
+    let scene_bounds = core.aabb_empty()
+    let shadow_bounds = core.aabb_empty()
+    let has_geo = false
+    for i in 0..n_inst {
+        let inst = instances[i]
+        let mi = inst.mesh_index.to_u64()
+        if mi < n_meshes && meshes[mi].positions.len() > 0u64 {
+            let wb = preview_transform_aabb(mesh_bounds[mi], inst)
+            inst_bounds.push(wb)
+            scene_bounds = core.aabb_union(scene_bounds, wb)
+            has_geo = true
+            let span_x = wb.max.x - wb.min.x
+            let span_z = wb.max.z - wb.min.z
+            if span_x > 48.0 || span_z > 48.0 {
+                let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
+                let pts = meshes[mi].positions
+                let any_in_focus = false
+                for v in 0..pts.len() {
+                    let wp = preview_transform_point(pts[v], inst, sy, cy)
+                    let dx = wp.x - cam.target.x
+                    let dz = wp.z - cam.target.z
+                    if dx * dx + dz * dz <= focus_r_sq &&
+                        core.vec3_dot(core.vec3_sub(wp, basis.eye), basis.forward) >= -2.0 {
+                        shadow_bounds = core.aabb_expand_point(shadow_bounds, wp)
+                        any_in_focus = true
+                    }
+                }
+                if !any_in_focus {
+                    let cx0 = std.f32.max(wb.min.x, cam.target.x - focus_r)
+                    let cx1 = std.f32.min(wb.max.x, cam.target.x + focus_r)
+                    let cz0 = std.f32.max(wb.min.z, cam.target.z - focus_r)
+                    let cz1 = std.f32.min(wb.max.z, cam.target.z + focus_r)
+                    if cx0 <= cx1 && cz0 <= cz1 {
+                        shadow_bounds = core.aabb_union(shadow_bounds, core.Aabb {
+                            min: core.vec3(cx0, wb.min.y, cz0),
+                            max: core.vec3(cx1, wb.max.y, cz1),
+                        })
+                    }
+                }
+            } else {
+                let c = core.aabb_center(wb)
+                let dx = c.x - cam.target.x
+                let dz = c.z - cam.target.z
+                if dx * dx + dz * dz <= focus_r_sq &&
+                    core.vec3_dot(core.vec3_sub(c, basis.eye), basis.forward) >= -4.0 {
+                    shadow_bounds = core.aabb_union(shadow_bounds, wb)
+                }
+            }
+        } else {
+            inst_bounds.push(core.aabb_empty())
+        }
+    }
+
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let fit_bounds = if shadow_bounds.min.x <= shadow_bounds.max.x { shadow_bounds } else { scene_bounds }
+    let shadow = if has_geo {
+        preview_shadow_map_new(fit_bounds, sun_dir, 512u32, 1.04)
+    } else {
+        preview_shadow_map_disabled()
+    }
+    for i in 0..n_inst {
+        let mi = instances[i].mesh_index.to_u64()
+        if mi < n_meshes {
+            preview_shadow_rasterize_mesh_instance(meshes[mi], instances[i], mut shadow)
+        }
+    }
+
+    let ctx = PreviewRenderContext {
+        basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
+        fog_color: fog_color,
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        width: width, height: height,
+        srgb_lut: preview_build_srgb_lut(),
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
+
+    let frustum = core.frustum_from_vp_rev_z(ctx.basis.vp)
+    for i in 0..n_inst {
+        let mi = instances[i].mesh_index.to_u64()
+        if mi >= n_meshes { continue }
+        let wb = inst_bounds[i]
+        if wb.min.x <= wb.max.x && core.frustum_intersects_aabb(frustum, wb) {
+            preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut out, mut zbuf)
+        }
+    }
+    preview_fill_background(ctx, no_disc, zbuf, mut out)
     out
 }
 
@@ -604,36 +1208,79 @@ pub fn render_cooked_mesh_preview(
 ) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let box_all = core.aabb_empty()
-    for i in 0..cooked.vertices.len() {
+    let v_total = cooked.vertices.len()
+    for i in 0..v_total {
         let v = cooked.vertices[i]
         box_all = core.aabb_expand_point(box_all, core.vec3(v.px, v.py, v.pz))
     }
-    let (basis, sun_dir, out, zbuf) = preview_begin_frame(cam, light, box_all, cooked.vertices.len() > 0u64, width, height)
-    let v_total = cooked.vertices.len()
-    let t_total = cooked.packed_triangles.len()
-    for c_idx in 0..cooked.clusters.len() {
-        let ch = cooked.clusters[c_idx]
-        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
-        let v_off = ch.vertex_offset.to_u64()
-        let t_off = ch.triangle_offset.to_u64()
-        let cluster_col = if color_by_cluster { preview_cluster_hash_color(c_idx.to_u32()) } else { core.vec3_zero() }
-        for ti in 0..tc.to_u64() {
-            if t_off + ti >= t_total { break }
-            let (l0, l1, l2) = core.unpack_triangle_u8x3(cooked.packed_triangles[t_off + ti])
-            if l0.to_u32() >= vc || l1.to_u32() >= vc || l2.to_u32() >= vc { continue }
-            let g0 = v_off + l0.to_u64(); let g1 = v_off + l1.to_u64(); let g2 = v_off + l2.to_u64()
-            if g0 >= v_total || g1 >= v_total || g2 >= v_total { continue }
-            let v0 = preview_make_cooked_vert(cooked.vertices[g0], basis.vp, color_by_cluster, cluster_col)
-            let v1 = preview_make_cooked_vert(cooked.vertices[g1], basis.vp, color_by_cluster, cluster_col)
-            let v2 = preview_make_cooked_vert(cooked.vertices[g2], basis.vp, color_by_cluster, cluster_col)
-            // Infer two-sided strictly from vertex foliage/fern materials rather than normal_cone.
-            let two_sided = preview_is_foliage_mat(v0.mat_id) ||
-                preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
-            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, basis, sun_dir, light, width, height, mut out, mut zbuf)
+    let has_asset = v_total > 0u64
+    let basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+
+    let shadow = if has_asset && !color_by_cluster {
+        preview_shadow_map_new(box_all, sun_dir, 256u32, 1.18)
+    } else {
+        preview_shadow_map_disabled()
+    }
+    let tri_buf: Vec<u32> = Vec.with_capacity(384u64)
+    if shadow.enabled {
+        let shadow_verts: Vec<core.Vec3> = Vec.with_capacity(64u64)
+        for c_idx in 0..cooked.clusters.len() {
+            let (v_off, vc) = preview_unpack_cluster_tris(cooked, cooked.clusters[c_idx], mut tri_buf)
+            if tri_buf.len() == 0u64 { continue }
+            shadow_verts.clear()
+            for vi in 0..vc {
+                let cv = cooked.vertices[v_off + vi]
+                shadow_verts.push(preview_shadow_project(shadow, core.vec3(cv.px, cv.py, cv.pz)))
+            }
+            for t in 0..(tri_buf.len() / 3u64) {
+                preview_shadow_rasterize_projected_tri(
+                    shadow_verts[tri_buf[t * 3u64].to_u64()],
+                    shadow_verts[tri_buf[t * 3u64 + 1u64].to_u64()],
+                    shadow_verts[tri_buf[t * 3u64 + 2u64].to_u64()],
+                    mut shadow,
+                )
+            }
         }
     }
+
+    let ctx = PreviewRenderContext {
+        basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
+        fog_color: preview_default_fog_color(light.sky_color),
+        fog_density: 0.0, fog_rho: 0.0, width: width, height: height,
+        srgb_lut: preview_build_srgb_lut(),
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+
+    let raster_verts: Vec<PreviewRasterVert> = Vec.with_capacity(64u64)
+    for c_idx in 0..cooked.clusters.len() {
+        let (v_off, vc) = preview_unpack_cluster_tris(cooked, cooked.clusters[c_idx], mut tri_buf)
+        if tri_buf.len() == 0u64 { continue }
+        let cluster_col = if color_by_cluster { preview_cluster_hash_color(c_idx.to_u32()) } else { core.vec3_zero() }
+        raster_verts.clear()
+        for vi in 0..vc {
+            raster_verts.push(preview_make_cooked_vert(
+                cooked.vertices[v_off + vi], ctx.basis.vp, color_by_cluster, cluster_col, ctx.srgb_lut,
+            ))
+        }
+        for t in 0..(tri_buf.len() / 3u64) {
+            let v0 = raster_verts[tri_buf[t * 3u64].to_u64()]
+            let v1 = raster_verts[tri_buf[t * 3u64 + 1u64].to_u64()]
+            let v2 = raster_verts[tri_buf[t * 3u64 + 2u64].to_u64()]
+            let two_sided = preview_is_foliage_mat(v0.mat_id) ||
+                preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
+            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, ctx, mut out, mut zbuf)
+        }
+    }
+    preview_fill_background(ctx, preview_ground_from_aabb(box_all, has_asset), zbuf, mut out)
     out
 }
+
+// ============================================================================
+// Sparse 4x4x4 Voxel Brick Raymarcher + Contact Sheet Blitter
+// ============================================================================
 
 priv fn preview_project_aabb_rect(bmin: core.Vec3, bmax: core.Vec3, basis: PreviewCameraBasis, width: u32, height: u32) -> (bool, u32, u32, u32, u32) {
     let wf = width.to_f32(); let hf = height.to_f32()
@@ -684,6 +1331,7 @@ priv fn preview_march_brick_dda(
     exit_t: f32,
     sun_dir: core.Vec3,
     light: PreviewLight,
+    srgb_lut: [f32],
     mut acc: Vec<f32>,
     acc_off: u64,
 ) {
@@ -720,10 +1368,10 @@ priv fn preview_march_brick_dda(
             let .Some(attr_idx) = core.voxel_brick_attr_index(brick, ux, uy, uz) else { break }
             if attr_idx.to_u64() < attrs.len() {
                 let attr = attrs[attr_idx.to_u64()]
-                let (albedo, ext) = preview_unpack_srgb_tint_ao(attr.albedo_extinction)
+                let (albedo, ext) = preview_unpack_srgb_tint_ao(attr.albedo_extinction, srgb_lut)
                 let n = safe_normalize_up(core.unpack_normal_snorm8x3(attr.packed_normal))
                 let ndl_raw = core.vec3_dot(n, sun_dir)
-                let s_term = preview_sat(ndl_raw) + 0.38 * preview_sat(-ndl_raw)
+                let s_term = (preview_sat(ndl_raw) + 0.38 * preview_sat(-ndl_raw)) * std.f32.INV_PI
                 let hemi = preview_vec3_lerp(ground_fill, sky_fill, preview_sat(n.y * 0.5 + 0.5))
                 let lit = preview_vec3_mul(albedo, core.vec3_add(core.vec3_scale(light.sun_color, s_term), hemi))
                 let alpha = preview_sat(ext * std.f32.clamp(dt * inv_vs, 0.4, 1.25) * 0.85)
@@ -739,8 +1387,8 @@ priv fn preview_march_brick_dda(
 }
 
 /// Raymarches sparse 4x4x4 `VoxelBrickHeader` bricks using exact `core.voxel_brick_is_occupied`
-/// and `core.voxel_brick_attr_index` popcount indirection, shaded with directional sun + sky bounce
-/// and ACES tonemapping for direct visual comparison against LOD0 meshes.
+/// and `core.voxel_brick_attr_index` popcount indirection, shaded with directional sun + sky bounce,
+/// exact IEC sRGB8 albedo decode, and ACES tonemapping for direct visual comparison against LOD0 meshes.
 pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let pixel_count = width.to_u64() * height.to_u64()
@@ -750,6 +1398,7 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
 
     let basis = preview_make_camera_basis(cam, width, height)
     let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let srgb_lut = preview_build_srgb_lut()
     let vox_box = core.aabb_empty()
     let order: Vec<PreviewBrickOrder> = Vec.with_capacity(vox.bricks.len())
     for bi in 0..vox.bricks.len() {
@@ -781,18 +1430,24 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
                 let rd = preview_pixel_ray_dir(basis, px, py, inv_w, inv_h)
                 let (enter_t, exit_t) = preview_intersect_ray_aabb(basis.eye, rd, bmin, bmax)
                 if enter_t < exit_t {
-                    preview_march_brick_dda(b, vox.attrs, basis.eye, rd, enter_t, exit_t, sun_dir, light, mut acc, acc_off)
+                    preview_march_brick_dda(b, vox.attrs, basis.eye, rd, enter_t, exit_t, sun_dir, light, srgb_lut, mut acc, acc_off)
                 }
             }
         }
     }
 
-    let ground = preview_ground_from_aabb(vox_box, vox.bricks.len() > 0u64)
+    let has_vox = vox.bricks.len() > 0u64
+    let ctx = PreviewRenderContext {
+        basis: basis, sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: preview_default_fog_color(light.sky_color),
+        fog_density: 0.0, fog_rho: 0.0, width: width, height: height, srgb_lut: srgb_lut,
+    }
+    let ground = preview_ground_from_aabb(vox_box, has_vox)
     for py in 0..height {
         let row_idx = py.to_u64() * w_u64
         for px in 0..width {
             let off = (row_idx + px.to_u64()) * 4u64
-            let bg = preview_eval_background(preview_pixel_ray_dir(basis, px, py, inv_w, inv_h), basis.eye, sun_dir, light, ground)
+            let bg = preview_eval_background(preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h), ctx, ground)
             let trans = acc[off + 3u64]
             preview_write_rgba(core.vec3(acc[off] + bg.x * trans, acc[off + 1u64] + bg.y * trans, acc[off + 2u64] + bg.z * trans), mut out, off)
         }

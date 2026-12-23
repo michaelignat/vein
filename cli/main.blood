@@ -307,7 +307,7 @@ priv fn run_bench_parallel(n: u64) -> str needs { std.tasks.Tasks } {
 priv fn preview_default_light() -> geom.PreviewLight {
     geom.PreviewLight {
         sun_dir: core.vec3_normalize(core.vec3(0.58, 0.62, 0.52)),
-        sun_color: core.vec3(2.8, 2.55, 2.15),
+        sun_color: core.vec3(8.4, 7.65, 6.45),
         sky_color: core.vec3(0.42, 0.65, 0.98),
         ground_color: core.vec3(0.10, 0.16, 0.08),
     }
@@ -331,7 +331,7 @@ priv fn run_preview_assets(path: str) -> str needs { std.sys.Fs } fails { std.sy
     geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t0, tw, th, 0, 0)
 
     let spruce = geom.gen_spruce_tree(77)
-    let spruce_cam = geom.PreviewCamera { eye: core.vec3(13.0, 8.6, 15.8), target: core.vec3(0.0, 6.8, 0.0), fov_y_rad: fov }
+    let spruce_cam = geom.PreviewCamera { eye: core.vec3(15.2, 10.2, 18.2), target: core.vec3(0.0, 8.2, 0.0), fov_y_rad: fov }
     let t1 = geom.render_raw_mesh_preview(spruce, spruce_cam, light, tw, th)
     geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t1, tw, th, tw, 0)
 
@@ -374,6 +374,139 @@ priv fn run_preview_assets(path: str) -> str needs { std.sys.Fs } fails { std.sy
     })
 }
 
+priv fn forest_place(
+    mesh_index: u32,
+    x: f32,
+    z: f32,
+    yaw_rad: f32,
+    scale_xz: f32,
+    scale_y: f32,
+    y_offset: f32,
+    terrain_seed: u32,
+) -> geom.PreviewInstance {
+    let y = geom.terrain_height(x, z, terrain_seed) + y_offset
+    geom.PreviewInstance {
+        mesh_index: mesh_index,
+        pos: core.vec3(x, y, z),
+        yaw_rad: yaw_rad,
+        scale: core.vec3(scale_xz, scale_y, scale_xz),
+    }
+}
+
+priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w: u32 = 1024u32
+    let h: u32 = 576u32
+    let t_seed: u32 = 101u32
+
+    // Mesh catalogue: terrain hillside, 3 Douglas Firs, 2 Norway Spruces, 2 Boulders, 2 Ferns, 2 Logs.
+    let meshes: Vec<geom.RawMesh> = [
+        geom.gen_terrain_patch(-55.0, -75.0, 110.0, 48u32, t_seed),
+        geom.gen_douglas_fir(42u32),
+        geom.gen_douglas_fir(137u32),
+        geom.gen_douglas_fir(271u32),
+        geom.gen_spruce_tree(77u32),
+        geom.gen_spruce_tree(211u32),
+        geom.gen_mossy_boulder(123u32, 1.35),
+        geom.gen_mossy_boulder(409u32, 1.05),
+        geom.gen_fern_clump(99u32),
+        geom.gen_fern_clump(233u32),
+        geom.gen_fallen_log(55u32, 4.4),
+        geom.gen_fallen_log(88u32, 3.6),
+    ]
+
+    let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(48u64)
+    // Terrain hillside base.
+    instances.push(geom.PreviewInstance {
+        mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
+    })
+
+    // 27 Douglas Firs & Norway Spruces framing a sunlit clearing and trailing into misty background hills.
+    // Left clearing edge (catching warm grazing sunlight & framing the misty valley).
+    instances.push(forest_place(1u32, -13.2, -10.8, 0.40, 1.04, 1.08, -0.22, t_seed))
+    instances.push(forest_place(4u32, -17.5, -16.8, 1.95, 0.98, 1.06, -0.22, t_seed))
+    instances.push(forest_place(2u32, -10.8, -22.5, 3.10, 1.08, 1.12, -0.22, t_seed))
+    instances.push(forest_place(5u32, -21.0, -26.5, 0.85, 1.02, 1.10, -0.22, t_seed))
+    instances.push(forest_place(3u32, -13.8, -34.0, 4.20, 1.12, 1.15, -0.22, t_seed))
+    instances.push(forest_place(1u32, -26.5, -37.5, 2.30, 1.05, 1.08, -0.22, t_seed))
+
+    // Right clearing edge (filtering golden-hour sunbeams & casting dappled canopy shadows across the clearing).
+    instances.push(forest_place(2u32, 11.4,  -10.2, 2.15, 1.00, 1.04, -0.22, t_seed))
+    instances.push(forest_place(5u32, 16.5,  -16.4, 4.60, 1.04, 1.12, -0.22, t_seed))
+    instances.push(forest_place(3u32, 9.8,   -23.2, 1.15, 1.06, 1.08, -0.22, t_seed))
+    instances.push(forest_place(1u32, 20.2,  -28.5, 5.10, 1.10, 1.14, -0.22, t_seed))
+    instances.push(forest_place(4u32, 13.8,  -36.0, 0.55, 1.02, 1.10, -0.22, t_seed))
+    instances.push(forest_place(2u32, 26.8,  -39.5, 3.45, 1.08, 1.12, -0.22, t_seed))
+
+    // Mid-distant & misty background hillside ridge trees trailing into blue-gold alpine mist.
+    instances.push(forest_place(4u32, -5.2,  -38.5, 1.40, 1.08, 1.16, -0.22, t_seed))
+    instances.push(forest_place(3u32,  4.6,  -43.0, 2.75, 1.12, 1.18, -0.22, t_seed))
+    instances.push(forest_place(4u32, -11.5, -45.5, 0.65, 1.10, 1.18, -0.22, t_seed))
+    instances.push(forest_place(5u32, -34.0, -47.5, 1.25, 1.14, 1.22, -0.22, t_seed))
+    instances.push(forest_place(3u32,  21.5, -47.5, 5.20, 1.14, 1.20, -0.22, t_seed))
+    instances.push(forest_place(1u32, -18.5, -50.0, 5.40, 1.18, 1.24, -0.22, t_seed))
+    instances.push(forest_place(5u32,  35.5, -51.5, 2.40, 1.18, 1.26, -0.22, t_seed))
+    instances.push(forest_place(1u32,   6.2, -52.5, 4.85, 1.16, 1.24, -0.22, t_seed))
+    instances.push(forest_place(2u32,  14.8, -54.0, 3.85, 1.15, 1.22, -0.22, t_seed))
+    instances.push(forest_place(5u32,  -2.8, -56.0, 0.90, 1.16, 1.25, -0.22, t_seed))
+    instances.push(forest_place(2u32, -25.5, -58.5, 3.60, 1.20, 1.28, -0.22, t_seed))
+    instances.push(forest_place(4u32,  27.5, -59.0, 1.70, 1.20, 1.26, -0.22, t_seed))
+    instances.push(forest_place(3u32, -11.2, -62.5, 2.95, 1.22, 1.30, -0.22, t_seed))
+    instances.push(forest_place(1u32,  19.0, -64.0, 0.45, 1.22, 1.28, -0.22, t_seed))
+    instances.push(forest_place(5u32,   4.2, -65.0, 1.55, 1.24, 1.32, -0.22, t_seed))
+
+    // 4 Mossy Boulders anchored in the sunlit foreground clearing.
+    instances.push(forest_place(6u32, -4.6, -11.2, 0.65, 1.12, 1.02, -0.10, t_seed))
+    instances.push(forest_place(7u32,  5.2, -12.4, 2.40, 1.08, 0.96, -0.08, t_seed))
+    instances.push(forest_place(6u32, -2.0, -19.0, 4.10, 0.96, 0.90, -0.10, t_seed))
+    instances.push(forest_place(7u32,  6.2, -18.2, 1.25, 1.18, 1.06, -0.08, t_seed))
+
+    // 2 Fallen Mossy Logs angling across the sunlit clearing catching golden rim light & cast shadows.
+    instances.push(forest_place(10u32, -2.0, -11.4,  0.38, 1.08, 1.08, -0.02, t_seed))
+    instances.push(forest_place(11u32,  2.6, -15.4, -0.62, 1.05, 1.05, -0.02, t_seed))
+
+    // 12 Sword Fern Clumps framing the foreground boulders, logs, and clearing floor.
+    instances.push(forest_place(8u32, -6.0,  -9.2, 0.30, 1.18, 1.12, -0.04, t_seed))
+    instances.push(forest_place(9u32, -3.2,  -9.6, 1.85, 1.08, 1.10, -0.04, t_seed))
+    instances.push(forest_place(8u32, -0.6,  -8.0, 2.75, 1.16, 1.10, -0.04, t_seed))
+    instances.push(forest_place(8u32,  2.4,  -9.5, 3.15, 1.14, 1.10, -0.04, t_seed))
+    instances.push(forest_place(9u32,  4.4,  -8.2, 5.45, 1.20, 1.12, -0.04, t_seed))
+    instances.push(forest_place(9u32,  6.4, -10.8, 4.50, 1.20, 1.14, -0.04, t_seed))
+    instances.push(forest_place(9u32, -7.8, -12.4, 1.15, 1.22, 1.14, -0.04, t_seed))
+    instances.push(forest_place(8u32, -4.8, -14.6, 2.25, 1.12, 1.06, -0.04, t_seed))
+    instances.push(forest_place(9u32,  0.4, -13.6, 5.10, 1.05, 1.06, -0.04, t_seed))
+    instances.push(forest_place(8u32,  4.8, -15.2, 0.95, 1.14, 1.10, -0.04, t_seed))
+    instances.push(forest_place(8u32,  8.2, -14.2, 4.05, 1.24, 1.16, -0.04, t_seed))
+    instances.push(forest_place(9u32, -0.8, -19.8, 3.70, 1.18, 1.12, -0.04, t_seed))
+
+    let cam_y = geom.terrain_height(0.6, 4.8, t_seed) + 4.1
+    let target_y = geom.terrain_height(-0.4, -19.0, t_seed) + 2.4
+    let cam = geom.PreviewCamera {
+        eye: core.vec3(0.6, cam_y, 4.8),
+        target: core.vec3(-0.4, target_y, -19.0),
+        fov_y_rad: 0.78,
+    }
+    // Golden-hour low-angle sun filtering diagonally across the right conifers to cast rich dappled
+    // shadows across the sunlit clearing, ignite backlit needle SSS, and glow through valley mist.
+    let light = geom.PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.60, 0.41, -0.68)),
+        sun_color: core.vec3(9.8, 6.6, 3.6),
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let fog_color = core.vec3(0.17, 0.25, 0.36)
+    let ground_y = geom.terrain_height(0.0, -24.0, t_seed) - 6.8
+
+    let rgba = geom.render_scene_preview(meshes, instances, cam, light, fog_color, ground_y, w, h)
+    let png = core.png_encode_rgba8(w, h, rgba)
+    std.sys.Fs.write(path, png)?
+    std.json.encode(PngWriteReport {
+        path: path.clone(),
+        width: w,
+        height: h,
+        bytes: png.len(),
+    })
+}
+
 priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let w: u32 = 256
     let h: u32 = 256
@@ -409,6 +542,12 @@ pub fn main() -> u8 {
             } catch {
                 std.sys.IoError { .. } => return 2
             }
+        } else if args.len() > 1 && args[0] == "preview-forest" {
+            try {
+                "${run_preview_forest(args[1])?}\n"
+            } catch {
+                std.sys.IoError { .. } => return 2
+            }
         } else if args.len() > 1 && args[0] == "write-test-png" {
             try {
                 "${run_write_test_png(args[1])?}\n"
@@ -416,7 +555,7 @@ pub fn main() -> u8 {
                 std.sys.IoError { .. } => return 2
             }
         } else {
-            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | preview-assets <path> | write-test-png <path>)\n"
+            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | preview-assets <path> | preview-forest <path> | write-test-png <path>)\n"
         }
         try {
             std.sys.Stdio.write_out(out)?

@@ -190,6 +190,7 @@ static inline void vein_fill_shade_uniforms(
     out->screen_width = width;
     out->screen_height = height;
     out->debug_view = debug_view;
+    out->near_plane = (camera->proj_params[2] > 1e-4f) ? camera->proj_params[2] : 0.1f;
 }
 
 #endif // VEIN_GPU_COMMON_H

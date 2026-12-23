@@ -91,7 +91,7 @@ typedef struct VeinClusterVertex {
     float py;
     float pz;
     uint32_t packed_normal; // Octahedral SNORM16x2
-    uint32_t tint_ao;       // R8:G8:B8:AO8 (perceptual sRGB8 RGB decoded via c*c + linear AO8)
+    uint32_t tint_ao;       // R8:G8:B8:AO8 (IEC sRGB8 RGB + linear AO8)
     uint32_t material_wind; // Material12:Sub4:Bend8:Flutter8
 } VeinClusterVertex;
 
@@ -142,7 +142,7 @@ typedef struct VeinShadeUniforms {
     uint32_t screen_width;
     uint32_t screen_height;
     uint32_t debug_view;
-    uint32_t pad0;
+    float near_plane;
 } VeinShadeUniforms;
 
 _Static_assert(sizeof(VeinInstanceGpu) == 48, "InstanceGpu stride must be 48B");
@@ -212,7 +212,7 @@ _Static_assert(offsetof(VeinShadeUniforms, fog_color_and_ground_y) == 128, "Shad
 _Static_assert(offsetof(VeinShadeUniforms, screen_width) == 144, "ShadeUniforms.screen_width offset");
 _Static_assert(offsetof(VeinShadeUniforms, screen_height) == 148, "ShadeUniforms.screen_height offset");
 _Static_assert(offsetof(VeinShadeUniforms, debug_view) == 152, "ShadeUniforms.debug_view offset");
-_Static_assert(offsetof(VeinShadeUniforms, pad0) == 156, "ShadeUniforms.pad0 offset");
+_Static_assert(offsetof(VeinShadeUniforms, near_plane) == 156, "ShadeUniforms.near_plane offset");
 
 typedef enum VeinBackendKind {
     VEIN_BACKEND_SIM = 0,

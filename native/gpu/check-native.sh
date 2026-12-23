@@ -51,6 +51,7 @@ int main(void) {
     assert(offsetof(VeinShadeUniforms, fog_color_and_ground_y) == 128u);
     assert(offsetof(VeinShadeUniforms, screen_width) == 144u);
     assert(offsetof(VeinShadeUniforms, debug_view) == 152u);
+    assert(offsetof(VeinShadeUniforms, near_plane) == 156u);
 
     assert(sizeof(VeinCamera) == 336u);
     assert(offsetof(VeinCamera, time_sec) == 292u);
@@ -77,6 +78,10 @@ int main(void) {
     assert(view_u.wind_dir_and_strength[0] > 0.8f && view_u.wind_dir_and_strength[3] == 0.75f);
     assert(shade_u.fog_color_and_ground_y[0] > 0.3f && shade_u.fog_color_and_ground_y[3] == 1.25f);
     assert(shade_u.debug_view == VEIN_DEBUG_VERTEX_AO);
+    assert(shade_u.near_plane == 0.1f);
+    default_cam.proj_params[2] = 0.25f;
+    vein_fill_shade_uniforms(&shade_u, &default_cam, 640u, 360u, VEIN_DEBUG_VERTEX_AO);
+    assert(shade_u.near_plane == 0.25f);
 
     // Shared common helper checks (25-bit vis cap + HW mesh dispatch cap + work-item expansion).
     assert(vein_clamp_max_visible_clusters(0u, 0u, 0u) == 1u);

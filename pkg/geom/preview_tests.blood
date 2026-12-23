@@ -264,6 +264,198 @@ test "render_cooked_mesh_preview infers two-sided from material instead of norma
     assert preview_test_count_diff_pixels(fol_img, bg) > 200u64
 }
 
+test "shadow map darkens occluded ground pixels relative to unoccluded sunlit pixels" {
+    let w: u32 = 96u32
+    let h: u32 = 64u32
+    let ground = preview_test_ground_plane(6.0, 0.0)
+    let occluder = preview_test_ground_plane(1.3, 2.8)
+    let meshes: Vec<RawMesh> = [ground, occluder]
+
+    // Camera looks down at the ground plane so center pixel hits (0, 0, 0) under the occluder
+    // and right-side pixel hits unoccluded sunlit ground at x > 2.0.
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 4.8, 7.2),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.78,
+    }
+    let sun = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(3.0, 2.8, 2.4),
+        sky_color: core.vec3(0.35, 0.50, 0.78),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+    let fog = core.vec3(0.32, 0.42, 0.54)
+
+    let inst_ground_only: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let inst_with_occluder: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(0.0, 0.0, 0.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+
+    let unshadowed = render_scene_preview(meshes, inst_ground_only, cam, sun, fog, 0.0, w, h)
+    let shadowed = render_scene_preview(meshes, inst_with_occluder, cam, sun, fog, 0.0, w, h)
+    assert shadowed.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(shadowed)
+
+    // Center pixel (48, 36) lies on ground directly beneath the overhead occluder.
+    let shadow_luma = preview_test_pixel_luma(shadowed, w, 48u32, 36u32)
+    // Right-side pixel (82, 36) lies on sunlit ground well outside the occluder footprint.
+    let sunlit_luma = preview_test_pixel_luma(shadowed, w, 82u32, 36u32)
+    // Same center pixel when no occluder is present must also be significantly brighter.
+    let no_occ_center_luma = preview_test_pixel_luma(unshadowed, w, 48u32, 36u32)
+
+    assert sunlit_luma > shadow_luma + 25u8
+    assert no_occ_center_luma > shadow_luma + 25u8
+
+    // Single-asset render_raw_mesh_preview must also cast self-shadows onto lower geometry.
+    let combined = preview_test_combined_shadow_mesh()
+    let single_img = render_raw_mesh_preview(combined, cam, sun, w, h)
+    let single_shadow = preview_test_pixel_luma(single_img, w, 48u32, 36u32)
+    let single_sunlit = preview_test_pixel_luma(single_img, w, 82u32, 36u32)
+    assert single_sunlit > single_shadow + 25u8
+}
+
+test "render_scene_preview renders instanced forest diorama with fog, transforms, and PNG output" {
+    let w: u32 = 128u32
+    let h: u32 = 72u32
+    let terrain = gen_terrain_patch(-20.0, -25.0, 40.0, 12u32, 101u32)
+    let tree = preview_test_colored_pine(42u32)
+    let boulder = gen_mossy_boulder(123u32, 1.1)
+    let meshes: Vec<RawMesh> = [terrain, tree, boulder]
+
+    let ty_cam = terrain_height(0.0, 8.0, 101u32)
+    let ty_t0 = terrain_height(-5.0, -6.0, 101u32)
+    let ty_t1 = terrain_height(5.5, -9.0, 101u32)
+    let ty_b = terrain_height(0.5, -3.5, 101u32)
+    let instances: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(-5.0, ty_t0, -6.0), yaw_rad: 0.7, scale: core.vec3(1.0, 1.05, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(5.5, ty_t1, -9.0), yaw_rad: 2.1, scale: core.vec3(0.95, 1.1, 0.95) },
+        PreviewInstance { mesh_index: 2u32, pos: core.vec3(0.5, ty_b, -3.5), yaw_rad: 1.2, scale: core.vec3(1.0, 1.0, 1.0) },
+        // Out-of-bounds mesh_index must be safely ignored.
+        PreviewInstance { mesh_index: 99u32, pos: core.vec3(0.0, 0.0, -4.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, ty_cam + 3.2, 8.0),
+        target: core.vec3(0.0, ty_b + 1.8, -6.0),
+        fov_y_rad: 0.75,
+    }
+    let light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(-0.62, 0.36, -0.69)),
+        sun_color: core.vec3(3.2, 2.4, 1.6),
+        sky_color: core.vec3(0.40, 0.62, 0.95),
+        ground_color: core.vec3(0.10, 0.16, 0.08),
+    }
+    let fog = core.vec3(0.32, 0.40, 0.50)
+
+    // Zero-dimension guard returns empty cleanly.
+    assert render_scene_preview(meshes, instances, cam, light, fog, ty_b, 0u32, h).len() == 0u64
+
+    let empty_inst: Vec<PreviewInstance> = []
+    let sky_only = render_scene_preview(meshes, empty_inst, cam, light, fog, ty_b, w, h)
+    let scene_img = render_scene_preview(meshes, instances, cam, light, fog, ty_b, w, h)
+    assert scene_img.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(scene_img)
+    assert preview_test_count_diff_pixels(scene_img, sky_only) > 2500u64
+
+    let png = core.png_encode_rgba8(w, h, scene_img)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}
+
+test "shadow map guards NaN bounds, clips oversized terrain focus, and attenuates grazing Fresnel" {
+    // NaN bounds must cleanly disable the shadow map instead of bypassing `min > max`.
+    let nan_val = 0.0 / 0.0
+    let nan_box = core.Aabb { min: core.vec3(nan_val, 0.0, 0.0), max: core.vec3(1.0, 1.0, 1.0) }
+    let sm_nan = preview_shadow_map_new(nan_box, core.vec3(0.0, 1.0, 0.0), 128u32, 1.0)
+    assert !sm_nan.enabled
+
+    // Oversized 120m terrain patch still casts sharp shadows in the foreground clearing.
+    let w: u32 = 64u32
+    let h: u32 = 48u32
+    let big_ground = preview_test_ground_plane(60.0, 0.0)
+    let occluder = preview_test_ground_plane(1.4, 2.8)
+    let meshes: Vec<RawMesh> = [big_ground, occluder]
+    let insts: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 4.8, 7.2),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.78,
+    }
+    let sun = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(3.0, 2.8, 2.4),
+        sky_color: core.vec3(0.35, 0.50, 0.78),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+    let img = render_scene_preview(meshes, insts, cam, sun, core.vec3(0.32, 0.42, 0.54), 0.0, w, h)
+    let sh_luma = preview_test_pixel_luma(img, w, 32u32, 27u32)
+    let lit_luma = preview_test_pixel_luma(img, w, 54u32, 27u32)
+    assert lit_luma > sh_luma + 25u8
+
+    // Roughness-attenuated grazing Fresnel prevents chalky frost on dark rough conifer needles.
+    let f_needle = preview_f_schlick_roughness(0.02, 0.035, 0.48)
+    let f_full = preview_f_schlick(0.02, 0.035)
+    assert f_needle < f_full * 0.65
+    assert preview_f_schlick_roughness(0.02, 0.030, 0.90) < 0.12
+}
+
+priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
+    let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
+    let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-half, y, -half),
+            core.vec3(-half, y, half),
+            core.vec3(half, y, half),
+            core.vec3(half, y, -half),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_combined_shadow_mesh() -> RawMesh {
+    let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
+    let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-6.0, 0.0, -6.0), core.vec3(-6.0, 0.0, 6.0),
+            core.vec3(6.0, 0.0, 6.0), core.vec3(6.0, 0.0, -6.0),
+            core.vec3(-1.3, 2.8, -1.3), core.vec3(-1.3, 2.8, 1.3),
+            core.vec3(1.3, 2.8, 1.3), core.vec3(1.3, 2.8, -1.3),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [tint, tint, tint, tint, tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw, mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_pixel_luma(rgba: [u8], w: u32, px: u32, py: u32) -> u8 {
+    let off = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+    ((rgba[off].to_u32() + rgba[off + 1u64].to_u32() + rgba[off + 2u64].to_u32()) / 3u32).to_u8()
+}
+
 priv fn preview_test_backfacing_quad(mat_id: u32) -> RawMesh {
     let tint = core.pack_tint_ao(90u8, 110u8, 80u8, 255u8)
     let mw = core.pack_material_wind(mat_id, 0u32, 0u8, 0u8)

@@ -92,7 +92,7 @@ expected_uniforms = {
     "shade": ("uShade", 160, {
         "viewProj": 0, "sunDirAndIntensity": 64, "skyColorAndAmbient": 80,
         "cameraPosAndTime": 96, "windDirAndStrength": 112, "fogColorAndGroundY": 128,
-        "screenWidth": 144, "screenHeight": 148, "debugView": 152, "pad0": 156,
+        "screenWidth": 144, "screenHeight": 148, "debugView": 152, "nearPlane": 156,
     }),
     "vox": ("uVox", 112, {
         "invViewProj": 0, "cameraPos": 64, "sunDir": 80,

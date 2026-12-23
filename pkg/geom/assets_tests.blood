@@ -115,12 +115,13 @@ test "gen_douglas_fir produces deterministic lush conifer with bark, foliage, CL
     let max_flutter: u8 = 0u8
     let max_bend: u8 = 0u8
     for i in 0..fir.material_wind.len() {
-        let (mat, _, bend, flutter) = core.unpack_material_wind(fir.material_wind[i])
+        let (mat, sub, bend, flutter) = core.unpack_material_wind(fir.material_wind[i])
         if mat == core.MAT_BARK {
             bark_verts += 1u64
-            assert flutter == 0u8
+            assert sub == 0u32 && flutter == 0u8
         } else if mat == core.MAT_FOLIAGE {
             foliage_verts += 1u64
+            assert sub == 0u32
         }
         if flutter > max_flutter { max_flutter = flutter }
         if bend > max_bend { max_bend = bend }
@@ -171,6 +172,16 @@ test "gen_spruce_tree produces narrow taller blue-spruce spire with valid CLOD a
     let sp_width = sp_box.max.x - sp_box.min.x
     let fir_width = fir_box.max.x - fir_box.min.x
     assert sp_width < fir_width
+
+    let sp_fol_sub1: u64 = 0u64
+    for i in 0..spruce.material_wind.len() {
+        let (mat, sub, _, _) = core.unpack_material_wind(spruce.material_wind[i])
+        if mat == core.MAT_FOLIAGE {
+            assert sub == 1u32
+            sp_fol_sub1 += 1u64
+        }
+    }
+    assert sp_fol_sub1 > 2200u64
 
     for s in 1u32..7u32 {
         let sp = gen_spruce_tree(s * 23u32)
@@ -231,32 +242,35 @@ test "gen_fern_clump produces arching pinnate fronds with crown AO, strong flutt
     let _ = assert_cooks_meshlets_and_clod(fern, 0.12)
 }
 
-test "gen_fallen_log produces curved bark log with root flare, mossy top, ground AO, and valid CLOD" {
+test "gen_fallen_log produces curved bark log with root flare, mossy cushions, bracket fungi, and valid CLOD" {
     let log = gen_fallen_log(55, 4.2)
     assert !log.two_sided
     assert_valid_raw_asset(log, true)
     let log_tris = log.indices.len() / 3u64
-    // 12x10 furrowed barrel (216t) + jagged ends (48t) + 2-3 broken stubs (60-90t)
-    assert log_tris >= 310u64 && log_tris <= 400u64
+    // 12x10 furrowed barrel (216t) + jagged ends (48t) + 2-3 broken stubs (60-90t) + 2-4 bracket fungi (40-80t)
+    assert log_tris >= 360u64 && log_tris <= 450u64
 
     let (box_all, _) = core.bounds_from_points(log.positions)
     let len_x = box_all.max.x - box_all.min.x
     assert len_x >= 3.8 && len_x <= 4.6
 
     let bark_v: u64 = 0u64
+    let fungi_v: u64 = 0u64
     let moss_v: u64 = 0u64
     let min_ao: u8 = 255u8
     let max_ao: u8 = 0u8
     for i in 0..log.positions.len() {
         let (_, _, _, ao) = core.unpack_tint_ao(log.tint_ao[i])
-        let (mat, _, bend, flutter) = core.unpack_material_wind(log.material_wind[i])
+        let (mat, sub, bend, flutter) = core.unpack_material_wind(log.material_wind[i])
         assert bend == 0u8 && flutter == 0u8
-        if mat == core.MAT_BARK { bark_v += 1u64 }
+        if mat == core.MAT_BARK {
+            if sub == 1u32 { fungi_v += 1u64 } else { bark_v += 1u64 }
+        }
         if mat == core.MAT_MOSS { moss_v += 1u64 }
         if ao < min_ao { min_ao = ao }
         if ao > max_ao { max_ao = ao }
     }
-    assert bark_v > 40u64 && moss_v >= 16u64
+    assert bark_v > 40u64 && fungi_v >= 40u64 && moss_v >= 16u64
     assert min_ao < 110u8 && max_ao > 200u8
 
     let _ = assert_cooks_meshlets_and_clod(log, 0.15)
@@ -353,5 +367,88 @@ test "voxelize_mesh_to_bricks guards degenerate triangles against zero normals" 
     for i in 0..vox.attrs.len() {
         let n = core.unpack_normal_snorm8x3(vox.attrs[i].packed_normal)
         assert core.vec3_len(n) > 0.9
+    }
+}
+
+test "PNW asset palette and botanical features stay calibrated across seeds" {
+    // Douglas Fir: wet bark, desaturated conifer foliage (sub=0), and lower deadwood snags.
+    let fir = gen_douglas_fir(42)
+    let (fir_box, _) = core.bounds_from_points(fir.positions)
+    let snag_verts: u64 = 0u64
+    for i in 0..fir.positions.len() {
+        let p = fir.positions[i]
+        let (r, g, b, _) = core.unpack_tint_ao(fir.tint_ao[i])
+        let (mat, sub, _, _) = core.unpack_material_wind(fir.material_wind[i])
+        if mat == core.MAT_BARK {
+            assert sub == 0u32
+            assert r >= 36u8 && r <= 84u8 && g >= 28u8 && g <= 65u8 && b >= 23u8 && b <= 50u8
+            let rad_xz = std.f32.sqrt(p.x * p.x + p.z * p.z)
+            if p.y >= fir_box.max.y * 0.08 && p.y <= fir_box.max.y * 0.24 && rad_xz > 0.55 {
+                snag_verts += 1u64
+            }
+        } else if mat == core.MAT_FOLIAGE {
+            assert sub == 0u32
+            assert r >= 27u8 && r <= 68u8 && g >= 45u8 && g <= 87u8 && b >= 30u8 && b <= 55u8
+        }
+    }
+    assert snag_verts >= 6u64
+
+    // Blue Spruce: cool glaucous blue-green needles (sub=1) with b > r.
+    let spruce = gen_spruce_tree(77)
+    for i in 0..spruce.positions.len() {
+        let (r, g, b, _) = core.unpack_tint_ao(spruce.tint_ao[i])
+        let (mat, sub, _, _) = core.unpack_material_wind(spruce.material_wind[i])
+        if mat == core.MAT_FOLIAGE {
+            assert sub == 1u32
+            assert r >= 42u8 && r <= 93u8 && g >= 60u8 && g <= 113u8 && b >= 55u8 && b <= 105u8
+            assert g >= b && b >= r
+        }
+    }
+
+    // Sword Fern: deep woodland olive-emerald with subtle bronze tips (no neon greens).
+    let fern = gen_fern_clump(99)
+    for i in 0..fern.positions.len() {
+        let (r, g, b, _) = core.unpack_tint_ao(fern.tint_ao[i])
+        assert r >= 32u8 && r <= 96u8 && g >= 52u8 && g <= 111u8 && b >= 26u8 && b <= 51u8
+    }
+
+    // Mossy boulder across 6 seeds: patchy moss islands and slate granite.
+    for s in 1u32..7u32 {
+        let bld = gen_mossy_boulder(s * 31u32, 1.3)
+        assert_valid_raw_asset(bld, true)
+        let rv: u64 = 0u64
+        let mv: u64 = 0u64
+        for i in 0..bld.positions.len() {
+            let (mat, _, _, _) = core.unpack_material_wind(bld.material_wind[i])
+            if mat == core.MAT_ROCK { rv += 1u64 }
+            if mat == core.MAT_MOSS { mv += 1u64 }
+        }
+        assert rv > 30u64 && mv > 15u64
+    }
+
+    // Terrain: calibrated PNW pine-needle duff, mossy hollows, and granite cliffs.
+    let patch = gen_terrain_patch(-100.0, -100.0, 200.0, 32, 101)
+    for i in 0..patch.positions.len() {
+        let (r, g, b, _) = core.unpack_tint_ao(patch.tint_ao[i])
+        assert r >= 47u8 && r <= 118u8 && g >= 42u8 && g <= 120u8 && b >= 28u8 && b <= 118u8
+    }
+}
+
+test "gen_fallen_log bracket fungi and mossy cushions stay valid across seeds" {
+    for s in 1u32..7u32 {
+        let lg = gen_fallen_log(s * 29u32, 4.0)
+        assert_valid_raw_asset(lg, true)
+        let fv: u64 = 0u64
+        let lmv: u64 = 0u64
+        for i in 0..lg.positions.len() {
+            let (r, g, b, _) = core.unpack_tint_ao(lg.tint_ao[i])
+            let (mat, sub, _, _) = core.unpack_material_wind(lg.material_wind[i])
+            if mat == core.MAT_BARK && sub == 1u32 {
+                assert r >= 140u8 && r <= 190u8 && g >= 120u8 && g <= 170u8 && b >= 90u8 && b <= 136u8
+                fv += 1u64
+            }
+            if mat == core.MAT_MOSS { lmv += 1u64 }
+        }
+        assert fv >= 40u64 && lmv >= 12u64
     }
 }
