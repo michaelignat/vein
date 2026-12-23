@@ -6,6 +6,12 @@ namespace core
 // - Column-major Mat4 (4 columns of Vec4).
 
 @derive(Copy, Eq)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy, Eq)
 pub struct Vec3 {
     pub x: f32
     pub y: f32
@@ -59,6 +65,10 @@ pub struct Frustum {
     pub top: Vec4
     pub near: Vec4
     pub far: Vec4
+}
+
+pub fn vec2(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
 }
 
 pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
@@ -227,6 +237,52 @@ pub fn mat4_perspective_rh_inf_rev_z(fov_y_rad: f32, aspect: f32, near: f32) -> 
         c1: vec4(0.0, f, 0.0, 0.0),
         c2: vec4(0.0, 0.0, 0.0, -1.0),
         c3: vec4(0.0, 0.0, near, 0.0),
+    }
+}
+
+/// 1-indexed Halton radical inverse in `base` (returns `0.0` when `base < 2`).
+pub fn halton_seq(index: u32, base: u32) -> f32 {
+    if base < 2u32 {
+        return 0.0
+    }
+    let base_f = base.to_f32()
+    let f: f32 = 1.0
+    let r: f32 = 0.0
+    let i = index
+    while i > 0u32 {
+        f /= base_f
+        r += f * (i % base).to_f32()
+        i /= base
+    }
+    r
+}
+
+/// 8-frame Halton(2, 3) sub-pixel TAA jitter in normalized UV units
+/// (`[-0.5 / width, +0.5 / width] x [-0.5 / height, +0.5 / height]`).
+pub fn halton_jitter_uv_8(frame_index: u32, width: u32, height: u32) -> Vec2 {
+    if width == 0u32 || height == 0u32 {
+        return vec2(0.0, 0.0)
+    }
+    let idx = 1u32 + (frame_index % 8u32)
+    vec2(
+        (halton_seq(idx, 2u32) - 0.5) / width.to_f32(),
+        (halton_seq(idx, 3u32) - 0.5) / height.to_f32(),
+    )
+}
+
+/// Applies sub-pixel TAA jitter (in UV units) to a column-major right-handed projection matrix
+/// (`proj[2][0] -= 2 * jitter_uv.x`, `proj[2][1] += 2 * jitter_uv.y`), matching `vein_gpu_common.h`.
+pub fn mat4_apply_taa_jitter(proj: Mat4, jitter_uv: Vec2) -> Mat4 {
+    Mat4 {
+        c0: proj.c0,
+        c1: proj.c1,
+        c2: vec4(
+            proj.c2.x - 2.0 * jitter_uv.x,
+            proj.c2.y + 2.0 * jitter_uv.y,
+            proj.c2.z,
+            proj.c2.w,
+        ),
+        c3: proj.c3,
     }
 }
 

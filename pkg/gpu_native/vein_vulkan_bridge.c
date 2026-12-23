@@ -25,8 +25,10 @@
     X(vkCmdClearDepthStencilImage) \
     X(vkCmdCopyBuffer) \
     X(vkCmdCopyBufferToImage) \
+    X(vkCmdCopyImage) \
     X(vkCmdCopyImageToBuffer) \
     X(vkCmdDispatch) \
+    X(vkCmdDispatchIndirect) \
     X(vkCmdEndRendering) \
     X(vkCmdPipelineBarrier2) \
     X(vkCmdResetQueryPool) \
@@ -152,8 +154,10 @@ static VkResult vein_vk_create_instance(
 #define vkCmdClearDepthStencilImage (*vein_pfn_vkCmdClearDepthStencilImage)
 #define vkCmdCopyBuffer (*vein_pfn_vkCmdCopyBuffer)
 #define vkCmdCopyBufferToImage (*vein_pfn_vkCmdCopyBufferToImage)
+#define vkCmdCopyImage (*vein_pfn_vkCmdCopyImage)
 #define vkCmdCopyImageToBuffer (*vein_pfn_vkCmdCopyImageToBuffer)
 #define vkCmdDispatch (*vein_pfn_vkCmdDispatch)
+#define vkCmdDispatchIndirect (*vein_pfn_vkCmdDispatchIndirect)
 #define vkCmdEndRendering (*vein_pfn_vkCmdEndRendering)
 #define vkCmdPipelineBarrier2 (*vein_pfn_vkCmdPipelineBarrier2)
 #define vkCmdResetQueryPool (*vein_pfn_vkCmdResetQueryPool)

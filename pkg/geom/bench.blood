@@ -59,3 +59,14 @@ pub fn bench_clod_douglas_fir(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_gen_hero_douglas_fir(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let seed: u32 = 100
+    while b.step() {
+        let hero = gen_hero_douglas_fir(seed)
+        acc = acc.wrapping_add(hero.indices.len())
+        seed = seed.wrapping_add(1u32)
+    }
+    acc
+}

@@ -1,0 +1,86 @@
+namespace core
+
+test "halton_seq computes exact base-2 and base-3 radical inverses and guards base < 2" {
+    assert halton_seq(1u32, 0u32) == 0.0
+    assert halton_seq(1u32, 1u32) == 0.0
+    assert halton_seq(0u32, 2u32) == 0.0
+    assert halton_seq(0u32, 3u32) == 0.0
+
+    // Base 2: 1/2, 1/4, 3/4, 1/8, 5/8, 3/8, 7/8, 1/16
+    assert core_test_approx(halton_seq(1u32, 2u32), 0.5, 1.0e-6)
+    assert core_test_approx(halton_seq(2u32, 2u32), 0.25, 1.0e-6)
+    assert core_test_approx(halton_seq(3u32, 2u32), 0.75, 1.0e-6)
+    assert core_test_approx(halton_seq(4u32, 2u32), 0.125, 1.0e-6)
+    assert core_test_approx(halton_seq(5u32, 2u32), 0.625, 1.0e-6)
+    assert core_test_approx(halton_seq(6u32, 2u32), 0.375, 1.0e-6)
+    assert core_test_approx(halton_seq(7u32, 2u32), 0.875, 1.0e-6)
+    assert core_test_approx(halton_seq(8u32, 2u32), 0.0625, 1.0e-6)
+
+    // Base 3: 1/3, 2/3, 1/9, 4/9, 7/9, 2/9, 5/9, 8/9
+    assert core_test_approx(halton_seq(1u32, 3u32), 1.0 / 3.0, 1.0e-6)
+    assert core_test_approx(halton_seq(2u32, 3u32), 2.0 / 3.0, 1.0e-6)
+    assert core_test_approx(halton_seq(3u32, 3u32), 1.0 / 9.0, 1.0e-6)
+    assert core_test_approx(halton_seq(4u32, 3u32), 4.0 / 9.0, 1.0e-6)
+    assert core_test_approx(halton_seq(5u32, 3u32), 7.0 / 9.0, 1.0e-6)
+    assert core_test_approx(halton_seq(6u32, 3u32), 2.0 / 9.0, 1.0e-6)
+    assert core_test_approx(halton_seq(7u32, 3u32), 5.0 / 9.0, 1.0e-6)
+    assert core_test_approx(halton_seq(8u32, 3u32), 8.0 / 9.0, 1.0e-6)
+}
+
+test "halton_jitter_uv_8 stays bounded within half-texel, wraps every 8 frames, and is near zero-mean" {
+    let z0 = halton_jitter_uv_8(0u32, 0u32, 1080u32)
+    let z1 = halton_jitter_uv_8(0u32, 1920u32, 0u32)
+    assert z0.x == 0.0 && z0.y == 0.0
+    assert z1.x == 0.0 && z1.y == 0.0
+
+    let w: u32 = 1280u32
+    let h: u32 = 720u32
+    let half_w = 0.5 / w.to_f32()
+    let half_h = 0.5 / h.to_f32()
+    let sum_x: f32 = 0.0
+    let sum_y: f32 = 0.0
+
+    for f in 0u32..8u32 {
+        let j = halton_jitter_uv_8(f, w, h)
+        let j_wrap = halton_jitter_uv_8(f + 8u32, w, h)
+        assert j.x == j_wrap.x && j.y == j_wrap.y
+        assert j.x >= -half_w && j.x <= half_w
+        assert j.y >= -half_h && j.y <= half_h
+        sum_x += j.x
+        sum_y += j.y
+    }
+
+    // Base-2 8-sample mean is -0.0546875 / w; base-3 8-sample mean is exactly 0.0.
+    let mean_x = sum_x / 8.0
+    let mean_y = sum_y / 8.0
+    assert std.f32.abs(mean_x) < 0.06 / w.to_f32()
+    assert std.f32.abs(mean_y) < 1.0e-6 / h.to_f32()
+}
+
+test "mat4_apply_taa_jitter offsets column-2 xy and shifts projected screen UV by jitter_uv" {
+    let proj = mat4_perspective_rh_inf_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.1)
+    let jitter = halton_jitter_uv_8(1u32, 640u32, 360u32)
+    let jproj = mat4_apply_taa_jitter(proj, jitter)
+
+    assert jproj.c0 == proj.c0
+    assert jproj.c1 == proj.c1
+    assert jproj.c3 == proj.c3
+    assert core_test_approx(jproj.c2.x, proj.c2.x - 2.0 * jitter.x, 1.0e-7)
+    assert core_test_approx(jproj.c2.y, proj.c2.y + 2.0 * jitter.y, 1.0e-7)
+    assert jproj.c2.z == proj.c2.z
+    assert jproj.c2.w == proj.c2.w
+
+    // Projecting an on-axis point (0, 0, -2, 1) must shift screen UV (x right, y down) by +jitter.
+    let p_base = mat4_mul_vec4(proj, vec4(0.0, 0.0, -2.0, 1.0))
+    let p_jit = mat4_mul_vec4(jproj, vec4(0.0, 0.0, -2.0, 1.0))
+    let base_u = (p_base.x / p_base.w) * 0.5 + 0.5
+    let base_v = 0.5 - (p_base.y / p_base.w) * 0.5
+    let jit_u = (p_jit.x / p_jit.w) * 0.5 + 0.5
+    let jit_v = 0.5 - (p_jit.y / p_jit.w) * 0.5
+    assert core_test_approx(jit_u - base_u, jitter.x, 1.0e-6)
+    assert core_test_approx(jit_v - base_v, jitter.y, 1.0e-6)
+}
+
+priv fn core_test_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}

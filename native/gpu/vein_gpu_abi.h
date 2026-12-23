@@ -155,6 +155,30 @@ typedef struct VeinShadeUniforms {
     float cascade_texel_depth_scale[4]; // xyz = worldTexelSize / depthRange per cascade, w = shadowMapSize
 } VeinShadeUniforms;
 
+typedef struct VeinScatterUniforms {
+    float frustum_planes[24];  //   0 (96B) 6 x inward-facing normalized planes
+    float camera_and_cell[4];  //  96 (16B) xyz = camera world pos, w = cellSize
+    uint32_t instance_base;    // 112 (4B)
+    uint32_t work_base;        // 116 (4B)
+    uint32_t capacity;         // 120 (4B)
+    uint32_t seed;             // 124 (4B)
+} VeinScatterUniforms;
+
+typedef struct VeinTerrainMetaUniforms {
+    float origin_xz_inv_step_res[4]; // 0 (16B) xy = originXZ, z = invStep, w = gridRes
+} VeinTerrainMetaUniforms;
+
+typedef struct VeinTaaUniforms {
+    float inv_vp[16];          //   0 (64B) column-major inverse current view-projection
+    float prev_vp[16];         //  64 (64B) column-major previous frame view-projection
+    float jitter_uv[4];        // 128 (16B) xy = cur jitter UV, zw = prev jitter UV
+    float prev_wind[4];        // 144 (16B) xyz = prev unit wind dir, w = prev wind strength
+    float prev_time_sec;       // 160 (4B)
+    uint32_t width;            // 164 (4B)
+    uint32_t height;           // 168 (4B)
+    uint32_t reset;            // 172 (4B)
+} VeinTaaUniforms;
+
 _Static_assert(sizeof(VeinInstanceGpu) == 48, "InstanceGpu stride must be 48B");
 _Static_assert(offsetof(VeinInstanceGpu, asset_id) == 12, "InstanceGpu.asset_id offset");
 _Static_assert(offsetof(VeinInstanceGpu, rot_xy) == 16, "InstanceGpu.rot_xy offset");
@@ -233,6 +257,27 @@ _Static_assert(offsetof(VeinShadeUniforms, light_vp) == 160, "ShadeUniforms.ligh
 _Static_assert(offsetof(VeinShadeUniforms, cascade_splits) == 352, "ShadeUniforms.cascade_splits offset");
 _Static_assert(offsetof(VeinShadeUniforms, cascade_texel_depth_scale) == 368, "ShadeUniforms.cascade_texel_depth_scale offset");
 
+_Static_assert(sizeof(VeinScatterUniforms) == 128, "ScatterUniforms size must be 128B");
+_Static_assert(offsetof(VeinScatterUniforms, frustum_planes) == 0, "ScatterUniforms.frustum_planes offset");
+_Static_assert(offsetof(VeinScatterUniforms, camera_and_cell) == 96, "ScatterUniforms.camera_and_cell offset");
+_Static_assert(offsetof(VeinScatterUniforms, instance_base) == 112, "ScatterUniforms.instance_base offset");
+_Static_assert(offsetof(VeinScatterUniforms, work_base) == 116, "ScatterUniforms.work_base offset");
+_Static_assert(offsetof(VeinScatterUniforms, capacity) == 120, "ScatterUniforms.capacity offset");
+_Static_assert(offsetof(VeinScatterUniforms, seed) == 124, "ScatterUniforms.seed offset");
+
+_Static_assert(sizeof(VeinTerrainMetaUniforms) == 16, "TerrainMetaUniforms size must be 16B");
+_Static_assert(offsetof(VeinTerrainMetaUniforms, origin_xz_inv_step_res) == 0, "TerrainMetaUniforms.origin_xz_inv_step_res offset");
+
+_Static_assert(sizeof(VeinTaaUniforms) == 176, "TaaUniforms size must be 176B");
+_Static_assert(offsetof(VeinTaaUniforms, inv_vp) == 0, "TaaUniforms.inv_vp offset");
+_Static_assert(offsetof(VeinTaaUniforms, prev_vp) == 64, "TaaUniforms.prev_vp offset");
+_Static_assert(offsetof(VeinTaaUniforms, jitter_uv) == 128, "TaaUniforms.jitter_uv offset");
+_Static_assert(offsetof(VeinTaaUniforms, prev_wind) == 144, "TaaUniforms.prev_wind offset");
+_Static_assert(offsetof(VeinTaaUniforms, prev_time_sec) == 160, "TaaUniforms.prev_time_sec offset");
+_Static_assert(offsetof(VeinTaaUniforms, width) == 164, "TaaUniforms.width offset");
+_Static_assert(offsetof(VeinTaaUniforms, height) == 168, "TaaUniforms.height offset");
+_Static_assert(offsetof(VeinTaaUniforms, reset) == 172, "TaaUniforms.reset offset");
+
 typedef enum VeinBackendKind {
     VEIN_BACKEND_SIM = 0,
     VEIN_BACKEND_METAL3 = 1,
@@ -307,14 +352,48 @@ typedef struct VeinShaderBlob {
 } VeinShaderBlob;
 
 typedef struct VeinShaderBundleDesc {
-    VeinShaderBlob cull_clusters;     // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob vis_mesh;          // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob vis_frag;          // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob hiz_reduce;        // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob shade_visibility;  // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob synth_pbr_compute; // Optional: GPU-synthesized 6-layer PBR texture compute shader
-    VeinShaderBlob shadow_mesh;       // Optional: Depth-only 3-cascade CSM mesh shader
+    VeinShaderBlob cull_clusters;       // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_mesh;            // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_frag;            // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob hiz_reduce;          // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob shade_visibility;    // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob synth_pbr_compute;   // Optional: GPU-synthesized 6-layer PBR texture compute shader
+    VeinShaderBlob shadow_mesh;         // Optional: Depth-only 3-cascade CSM mesh shader
+    VeinShaderBlob scatter_groundcover; // Optional: GPU-driven micro-groundcover scatter compute shader
+    VeinShaderBlob taa_resolve;         // Optional: Temporal anti-aliasing + AgX resolve compute shader
 } VeinShaderBundleDesc;
+
+_Static_assert(sizeof(VeinShaderBundleDesc) == 144, "ShaderBundleDesc size must be 144B");
+_Static_assert(offsetof(VeinShaderBundleDesc, scatter_groundcover) == 112, "ShaderBundleDesc.scatter_groundcover offset");
+_Static_assert(offsetof(VeinShaderBundleDesc, taa_resolve) == 128, "ShaderBundleDesc.taa_resolve offset");
+
+// 16 bytes — matches gSpecies StructuredBuffer<uint4> in shaders/scatter_groundcover.slang
+typedef struct VeinGroundcoverSpecies {
+    uint32_t asset_id;
+    uint32_t first_cluster;
+    uint32_t cluster_count;
+    uint32_t material_id;
+} VeinGroundcoverSpecies;
+
+_Static_assert(sizeof(VeinGroundcoverSpecies) == 16, "GroundcoverSpecies stride must be 16B");
+_Static_assert(offsetof(VeinGroundcoverSpecies, asset_id) == 0, "GroundcoverSpecies.asset_id offset");
+_Static_assert(offsetof(VeinGroundcoverSpecies, first_cluster) == 4, "GroundcoverSpecies.first_cluster offset");
+_Static_assert(offsetof(VeinGroundcoverSpecies, cluster_count) == 8, "GroundcoverSpecies.cluster_count offset");
+_Static_assert(offsetof(VeinGroundcoverSpecies, material_id) == 12, "GroundcoverSpecies.material_id offset");
+
+typedef struct VeinGroundcoverDesc {
+    const float *terrain_height_normals_rgba32f;
+    uint32_t terrain_res;
+    float origin_x;
+    float origin_z;
+    float inv_step;
+    const VeinGroundcoverSpecies *species;
+    uint32_t species_count;
+    uint32_t instance_base;
+    uint32_t work_base;
+    uint32_t capacity;
+    uint32_t seed;
+} VeinGroundcoverDesc;
 
 typedef struct VeinSceneUploadDesc {
     const VeinInstanceGpu *instances;
@@ -341,6 +420,11 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
 
 VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDesc *desc);
 void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene);
+int32_t vein_gpu_configure_groundcover(
+    VeinGpuDevice *dev,
+    VeinGpuScene *scene,
+    const VeinGroundcoverDesc *desc
+);
 
 int32_t vein_gpu_render_headless(
     VeinGpuDevice *dev,

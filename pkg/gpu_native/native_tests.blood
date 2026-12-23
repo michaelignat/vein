@@ -9,7 +9,7 @@ test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
     assert std.mem.align_of<NativeCamera>() == 4u64
     assert std.mem.size_of<NativeShaderBlob>() == 16u64
     assert std.mem.align_of<NativeShaderBlob>() == 8u64
-    assert std.mem.size_of<NativeShaderBundleDesc>() == 112u64
+    assert std.mem.size_of<NativeShaderBundleDesc>() == 144u64
     assert std.mem.align_of<NativeShaderBundleDesc>() == 8u64
     assert std.mem.size_of<NativeSceneUploadDesc>() == 80u64
     assert std.mem.align_of<NativeSceneUploadDesc>() == 8u64

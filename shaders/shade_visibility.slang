@@ -6,8 +6,8 @@ import abi;
 // 6-step Reverse-Z screen-space contact shadows, backlit foliage SSS,
 // Reverse-Z SSAO x baked vertex AO x micro-AO, hemispherical sky + forest bounce,
 // seamless Henyey-Greenstein Mie scattering + analytic height-fog integral,
-// AgX filmic tonemapping + sRGB output, and 6 agent diagnostic views
-// (0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO).
+// linear RGBA16F HDR output + analytical wind-aware RG16F motion vectors (for TAA + AgX),
+// and 6 agent diagnostic views (0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO).
 
 struct ShadeUniforms {
     column_major float4x4 viewProj;           //   0 (64B)
@@ -33,12 +33,14 @@ struct ShadeUniforms {
 [[vk::binding(5, 0)]] StructuredBuffer<VisibleCluster> gVisibleClusters;
 [[vk::binding(6, 0)]] StructuredBuffer<ClusterVertex> gVertices;
 [[vk::binding(7, 0)]] StructuredBuffer<uint> gTriangles;
-[[vk::binding(8, 0)]] [format("rgba8")] RWTexture2D<float4> gOutHdr;
+[[vk::binding(8, 0)]] [format("rgba16f")] RWTexture2D<float4> gOutHdr;
 [[vk::binding(9, 0)]] Texture2DArray<float> gShadowMap;
 [[vk::binding(10, 0)]] SamplerComparisonState gShadowCmp;
 [[vk::binding(11, 0)]] Texture2DArray<float4> gAlbedoAO;
 [[vk::binding(12, 0)]] Texture2DArray<float4> gNormalRH;
 [[vk::binding(13, 0)]] SamplerState gMaterialSampler;
+[[vk::binding(14, 0)]] [format("rg16f")] RWTexture2D<float2> gMotion;
+[[vk::binding(15, 0)]] ConstantBuffer<TaaUniforms> uTaa;
 
 float3 hashColor(uint id) {
     uint h = id * 0x27D4EB2Du;
@@ -263,10 +265,6 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
     return baseColor * T + S * (1.0 - T);
 }
 
-float4 encodeDisplayColor(float3 hdr) {
-    return float4(linearToSrgb(agxTonemap(hdr * 1.15)), 1.0);
-}
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
@@ -274,6 +272,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    float2 pixelUv = (float2(tid.xy) + 0.5) / float2(float(uShade.screenWidth), float(uShade.screenHeight));
     float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
     float3 L = (sunLenSq > 1e-10)
         ? (uShade.sunDirAndIntensity.xyz * rsqrt(sunLenSq))
@@ -283,14 +282,32 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float depth = gDepth.Load(int3(tid.xy, 0));
     if (depth <= 0.0) {
         if (uShade.debugView != 0u) {
-            gOutHdr[tid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+            gOutHdr[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            gMotion[tid.xy] = float2(0.0, 0.0);
             return;
         }
         // Sky background (Reverse-Z clear value is 0.0) sharing the exact atmospheric integral.
         float3 R = computeSkyRay(tid.xy);
         float3 zenithSky = uShade.skyColorAndAmbient.rgb * 0.9;
         float3 skyHdr = applyAtmosphere(zenithSky, R, -1.0, L, sunLight);
-        gOutHdr[tid.xy] = encodeDisplayColor(skyHdr);
+        gOutHdr[tid.xy] = float4(skyHdr, 1.0);
+
+        // Reconstruct far world ray via uTaa.invVP and project with uTaa.prevVP for sky velocity.
+        float2 skyNdc = float2(pixelUv.x * 2.0 - 1.0, 1.0 - pixelUv.y * 2.0);
+        float4 farH = mul(uTaa.invVP, float4(skyNdc.x, skyNdc.y, 0.0, 1.0));
+        float3 rayDir = (abs(farH.w) > 1e-6)
+            ? (farH.xyz / farH.w - uShade.cameraPosAndTime.xyz)
+            : farH.xyz;
+        if (dot(rayDir, rayDir) <= 1e-10) {
+            rayDir = R;
+        }
+        float4 prevSkyClip = mul(uTaa.prevVP, float4(rayDir, 0.0));
+        float2 skyVel = float2(-2.0, -2.0);
+        if (prevSkyClip.w > 1e-6) {
+            float2 histUv = (prevSkyClip.xy / prevSkyClip.w) * float2(0.5, -0.5) + 0.5;
+            skyVel = (histUv - pixelUv) + (uTaa.jitterUV.xy - uTaa.jitterUV.zw);
+        }
+        gMotion[tid.xy] = skyVel;
         return;
     }
 
@@ -303,17 +320,20 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     InstanceGpu inst = gInstances[vc.instanceIndex];
 
     if (uShade.debugView == 1u) {
-        gOutHdr[tid.xy] = float4(hashColor(vc.clusterIndex + 1u), 1.0);
+        gOutHdr[tid.xy] = float4(hashColor(vc.clusterIndex + 1u), 0.0);
+        gMotion[tid.xy] = float2(0.0, 0.0);
         return;
     }
     if (uShade.debugView == 2u) {
         float lodHeat = saturate(cl.lodError * 2.0);
-        gOutHdr[tid.xy] = float4(lodHeat, 1.0 - lodHeat, 0.15, 1.0);
+        gOutHdr[tid.xy] = float4(lodHeat, 1.0 - lodHeat, 0.15, 0.0);
+        gMotion[tid.xy] = float2(0.0, 0.0);
         return;
     }
     if (uShade.debugView == 3u) {
         float dVis = pow(saturate(depth), 0.25);
-        gOutHdr[tid.xy] = float4(dVis, dVis, dVis, 1.0);
+        gOutHdr[tid.xy] = float4(dVis, dVis, dVis, 0.0);
+        gMotion[tid.xy] = float2(0.0, 0.0);
         return;
     }
 
@@ -327,8 +347,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 instPos = float3(inst.posX, inst.posY, inst.posZ);
     float3 rawScale = float3(inst.scaleX, inst.scaleY, inst.scaleZ);
     float timeSec = uShade.cameraPosAndTime.w;
-    bool hasWind = (uShade.windDirAndStrength.w > 1e-4) &&
-        (((v0.materialWind | v1.materialWind | v2.materialWind) >> 16u) != 0u);
+    bool hasAnimWeights = (((v0.materialWind | v1.materialWind | v2.materialWind) >> 16u) != 0u);
+    bool hasWind = (uShade.windDirAndStrength.w > 1e-4) && hasAnimWeights;
     float phi = 0.0;
     float bendWave = 0.0;
     if (hasWind) {
@@ -357,7 +377,6 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float4 c2 = mul(uShade.viewProj, float4(w2, 1.0));
 
     // Analytical perspective-correct barycentrics via homogeneous 2D determinants (no ddx/ddy).
-    float2 pixelUv = (float2(tid.xy) + 0.5) / float2(float(uShade.screenWidth), float(uShade.screenHeight));
     float2 ndcP = float2(pixelUv.x * 2.0 - 1.0, 1.0 - pixelUv.y * 2.0);
     float2 pa = c0.xy - ndcP * c0.w;
     float2 pb = c1.xy - ndcP * c1.w;
@@ -416,7 +435,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 geomN = worldN;
 
     if (uShade.debugView == 5u) {
-        gOutHdr[tid.xy] = float4(vertexAO, vertexAO, vertexAO, 1.0);
+        gOutHdr[tid.xy] = float4(vertexAO, vertexAO, vertexAO, 0.0);
+        gMotion[tid.xy] = float2(0.0, 0.0);
         return;
     }
 
@@ -531,7 +551,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     if (uShade.debugView == 4u) {
-        gOutHdr[tid.xy] = float4(worldN * 0.5 + 0.5, 1.0);
+        gOutHdr[tid.xy] = float4(worldN * 0.5 + 0.5, 0.0);
+        gMotion[tid.xy] = float2(0.0, 0.0);
         return;
     }
 
@@ -583,6 +604,22 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     // Seamless Henyey-Greenstein Mie scattering + analytic height-fog integral.
     float3 hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
 
-    // Exposure + AgX filmic tonemapping + sRGB output.
-    gOutHdr[tid.xy] = encodeDisplayColor(hdrColor);
+    // Analytical wind-aware motion vector: replay previous-frame wind only for animated vertices.
+    float3 prevWorldPos = worldPos;
+    if (hasAnimWeights) {
+        float3 pw0 = transformClusterVertex(v0, inst, uTaa.prevWind, uTaa.prevTimeSec);
+        float3 pw1 = transformClusterVertex(v1, inst, uTaa.prevWind, uTaa.prevTimeSec);
+        float3 pw2 = transformClusterVertex(v2, inst, uTaa.prevWind, uTaa.prevTimeSec);
+        prevWorldPos = beta.x * pw0 + beta.y * pw1 + beta.z * pw2;
+    }
+    float4 prevClip = mul(uTaa.prevVP, float4(prevWorldPos, 1.0));
+    float2 velocity = float2(-2.0, -2.0);
+    if (prevClip.w > 1e-6) {
+        float2 historyUV = (prevClip.xy / prevClip.w) * float2(0.5, -0.5) + 0.5;
+        velocity = (historyUV - pixelUv) + (uTaa.jitterUV.xy - uTaa.jitterUV.zw);
+    }
+
+    // Linear HDR output (a = 1.0) and RG16F screen-space motion vector for taa_resolve.slang.
+    gOutHdr[tid.xy] = float4(hdrColor, 1.0);
+    gMotion[tid.xy] = velocity;
 }

@@ -82,7 +82,7 @@ pub struct NativeShaderBlob {
     pub size: std.ffi.CSize
 }
 
-/// Matches `VeinShaderBundleDesc` in `native/gpu/vein_gpu_abi.h` (112 bytes).
+/// Matches `VeinShaderBundleDesc` in `native/gpu/vein_gpu_abi.h` (144 bytes).
 @repr(C)
 pub struct NativeShaderBundleDesc {
     pub cull_clusters: NativeShaderBlob
@@ -92,6 +92,8 @@ pub struct NativeShaderBundleDesc {
     pub shade_visibility: NativeShaderBlob
     pub synth_pbr_compute: NativeShaderBlob
     pub shadow_mesh: NativeShaderBlob
+    pub scatter_groundcover: NativeShaderBlob
+    pub taa_resolve: NativeShaderBlob
 }
 
 /// Matches `VeinSceneUploadDesc` in `native/gpu/vein_gpu_abi.h` (80 bytes).
@@ -189,6 +191,8 @@ pub fn native_shader_bundle_empty() -> NativeShaderBundleDesc {
         shade_visibility: empty,
         synth_pbr_compute: empty,
         shadow_mesh: empty,
+        scatter_groundcover: empty,
+        taa_resolve: empty,
     }
 }
 

@@ -31,8 +31,23 @@ struct VeinGpuScene {
     VkBufAlloc mesh_dispatch_args;
     VkBufAlloc indexed_fallback_args;
     VkBufAlloc raw_counter;
+    uint32_t instance_capacity;
+    uint32_t cluster_count;
     uint32_t work_item_count;
+    uint32_t work_capacity;
     uint32_t max_visible_clusters;
+
+    // Optional GPU-driven groundcover resources (vein_gpu_configure_groundcover).
+    uint32_t gc_enabled;
+    VkImgAlloc gc_terrain_field;
+    VkBufAlloc gc_species;
+    VkBufAlloc gc_dispatch_args;
+    VkBufAlloc gc_counters;
+    VeinTerrainMetaUniforms gc_terrain_meta;
+    uint32_t gc_instance_base;
+    uint32_t gc_work_base;
+    uint32_t gc_capacity;
+    uint32_t gc_seed;
 };
 
 struct VeinGpuDevice {
@@ -60,23 +75,31 @@ struct VeinGpuDevice {
     VkDescriptorSetLayout dsl_hiz;
     VkDescriptorSetLayout dsl_shade;
     VkDescriptorSetLayout dsl_synth_pbr;
+    VkDescriptorSetLayout dsl_scatter;
+    VkDescriptorSetLayout dsl_taa;
     VkDescriptorSet ds_cull;
     VkDescriptorSet ds_vis;
     VkDescriptorSet ds_hiz[VEIN_MAX_HIZ_MIPS];
     VkDescriptorSet ds_shade;
     VkDescriptorSet ds_synth_pbr;
+    VkDescriptorSet ds_scatter;
+    VkDescriptorSet ds_taa;
 
     VkPipelineLayout pl_cull;
     VkPipelineLayout pl_vis;
     VkPipelineLayout pl_hiz;
     VkPipelineLayout pl_shade;
     VkPipelineLayout pl_synth_pbr;
+    VkPipelineLayout pl_scatter;
+    VkPipelineLayout pl_taa;
     VkPipeline pipe_cull;
     VkPipeline pipe_vis;
     VkPipeline pipe_hiz;
     VkPipeline pipe_shade;
     VkPipeline pipe_synth_pbr;
     VkPipeline pipe_shadow;
+    VkPipeline pipe_scatter;
+    VkPipeline pipe_taa;
     uint32_t pipelines_ready;
 
     // Small persistent uniform + stats readback buffers.
@@ -86,11 +109,16 @@ struct VeinGpuDevice {
     VkDeviceSize ubo_hiz_stride;
     VkBufAlloc ubo_shade;
     VkBufAlloc ubo_synth_pbr;
+    VkBufAlloc ubo_scatter;
+    VkBufAlloc ubo_terrain_meta;
+    VkBufAlloc ubo_taa;
+    VkBufAlloc dummy_scatter_counter;
     VkBufAlloc readback_stats;
 
     // Persistent PBR texture arrays, 3-cascade CSM shadow map array, and samplers.
     VkSampler shadow_cmp_sampler;
     VkSampler material_sampler;
+    VkSampler linear_clamp_sampler;
     VkImgAlloc pbr_albedo_ao;
     VkImgAlloc pbr_normal_rh;
     VkImageView pbr_albedo_ao_mip0;
@@ -107,11 +135,17 @@ struct VeinGpuDevice {
     uint32_t hiz_height;
     uint32_t hiz_mip_count;
     uint32_t hiz_layout_ready;
+    uint32_t taa_images_initialized;
+    VeinTaaHistoryState taa_state;
     VkImgAlloc rt_vis;
     VkImgAlloc rt_depth;
     VkImgAlloc rt_hiz;
     VkImageView rt_hiz_mips[VEIN_MAX_HIZ_MIPS];
     VkImgAlloc rt_out_hdr;
+    VkImgAlloc rt_motion;
+    VkImgAlloc rt_history_hdr[2];
+    VkImgAlloc rt_prev_depth;
+    VkImgAlloc rt_display;
     VkBufAlloc readback_rgba;
 };
 
@@ -468,7 +502,16 @@ static void destroy_pipelines(VeinGpuDevice *dev) {
         vkDestroyPipeline(dev->device, dev->pipe_shadow, NULL);
         dev->pipe_shadow = VK_NULL_HANDLE;
     }
+    if (dev->pipe_scatter != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev->device, dev->pipe_scatter, NULL);
+        dev->pipe_scatter = VK_NULL_HANDLE;
+    }
+    if (dev->pipe_taa != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev->device, dev->pipe_taa, NULL);
+        dev->pipe_taa = VK_NULL_HANDLE;
+    }
     dev->pipelines_ready = 0u;
+    vein_taa_history_reset(&dev->taa_state);
 }
 
 static void destroy_pbr_textures(VeinGpuDevice *dev) {
@@ -507,6 +550,11 @@ static void destroy_render_targets(VeinGpuDevice *dev) {
     destroy_image(dev->device, &dev->rt_depth);
     destroy_image(dev->device, &dev->rt_hiz);
     destroy_image(dev->device, &dev->rt_out_hdr);
+    destroy_image(dev->device, &dev->rt_motion);
+    destroy_image(dev->device, &dev->rt_history_hdr[0]);
+    destroy_image(dev->device, &dev->rt_history_hdr[1]);
+    destroy_image(dev->device, &dev->rt_prev_depth);
+    destroy_image(dev->device, &dev->rt_display);
     destroy_buffer(dev->device, &dev->readback_rgba);
     dev->rt_width = 0u;
     dev->rt_height = 0u;
@@ -514,6 +562,8 @@ static void destroy_render_targets(VeinGpuDevice *dev) {
     dev->hiz_height = 0u;
     dev->hiz_mip_count = 0u;
     dev->hiz_layout_ready = 0u;
+    dev->taa_images_initialized = 0u;
+    vein_taa_history_reset(&dev->taa_state);
 }
 
 static int32_t ensure_render_targets(VeinGpuDevice *dev, uint32_t width, uint32_t height) {
@@ -538,7 +588,7 @@ static int32_t ensure_render_targets(VeinGpuDevice *dev, uint32_t width, uint32_
     }
     if (create_image_2d(
             dev, width, height, 1u, VK_FORMAT_D32_SFLOAT,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             VK_IMAGE_ASPECT_DEPTH_BIT, &dev->rt_depth) != 0) {
         destroy_render_targets(dev);
         return -1;
@@ -570,15 +620,46 @@ static int32_t ensure_render_targets(VeinGpuDevice *dev, uint32_t width, uint32_
         }
     }
     if (create_image_2d(
-            dev, width, height, 1u, VK_FORMAT_R8G8B8A8_UNORM,
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            dev, width, height, 1u, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, &dev->rt_out_hdr) != 0) {
         destroy_render_targets(dev);
         return -1;
     }
-    VkDeviceSize rgba_bytes = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
+    if (create_image_2d(
+            dev, width, height, 1u, VK_FORMAT_R16G16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &dev->rt_motion) != 0) {
+        destroy_render_targets(dev);
+        return -1;
+    }
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        if (create_image_2d(
+                dev, width, height, 1u, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_ASPECT_COLOR_BIT, &dev->rt_history_hdr[h]) != 0) {
+            destroy_render_targets(dev);
+            return -1;
+        }
+    }
+    if (create_image_2d(
+            dev, width, height, 1u, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, &dev->rt_prev_depth) != 0) {
+        destroy_render_targets(dev);
+        return -1;
+    }
+    if (create_image_2d(
+            dev, width, height, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &dev->rt_display) != 0) {
+        destroy_render_targets(dev);
+        return -1;
+    }
+    // Allocate 8 bytes/pixel so staging buffer handles both RGBA8 (TAA) and RGBA16F (fallback) readback.
+    VkDeviceSize readback_bytes = (VkDeviceSize)width * (VkDeviceSize)height * 8u;
     if (create_buffer(
-            dev, rgba_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            dev, readback_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             &dev->readback_rgba) != 0) {
         destroy_render_targets(dev);
@@ -591,12 +672,14 @@ static int32_t ensure_render_targets(VeinGpuDevice *dev, uint32_t width, uint32_
     dev->hiz_height = hiz_h;
     dev->hiz_mip_count = hiz_mips;
     dev->hiz_layout_ready = 0u;
+    dev->taa_images_initialized = 0u;
+    vein_taa_history_reset(&dev->taa_state);
     return 0;
 }
 
 static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
-    // Pass 1: cull_clusters (bindings 0..8)
-    const VkDescriptorSetLayoutBinding cull_b[9] = {
+    // Pass 1: cull_clusters (bindings 0..9)
+    const VkDescriptorSetLayoutBinding cull_b[10] = {
         { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -606,6 +689,7 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
         { 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
     };
     VkShaderStageFlags vis_stage = dev->caps.supports_mesh_shaders
         ? (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)
@@ -625,8 +709,8 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
         { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
     };
-    // Pass 4: shade_visibility (bindings 0..13)
-    const VkDescriptorSetLayoutBinding shade_b[14] = {
+    // Pass 4: shade_visibility (bindings 0..15)
+    const VkDescriptorSetLayoutBinding shade_b[16] = {
         {  0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         {  1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         {  2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -641,6 +725,8 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
         { 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 13, VK_DESCRIPTOR_TYPE_SAMPLER,        1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 15, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
     };
     // Init pass: synth_pbr_textures (bindings 0..2)
     const VkDescriptorSetLayoutBinding synth_pbr_b[3] = {
@@ -648,18 +734,45 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
     };
+    // Optional pass: scatter_groundcover (bindings 0..7)
+    const VkDescriptorSetLayoutBinding scatter_b[8] = {
+        { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    // Pass 5: taa_resolve (bindings 0..8)
+    const VkDescriptorSetLayoutBinding taa_b[9] = {
+        { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 5, VK_DESCRIPTOR_TYPE_SAMPLER,        1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
 
     VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    lci.bindingCount = 9; lci.pBindings = cull_b;
+    lci.bindingCount = 10; lci.pBindings = cull_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_cull) != VK_SUCCESS) return -1;
     lci.bindingCount = 6; lci.pBindings = vis_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_vis) != VK_SUCCESS) return -1;
     lci.bindingCount = 3; lci.pBindings = hiz_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_hiz) != VK_SUCCESS) return -1;
-    lci.bindingCount = 14; lci.pBindings = shade_b;
+    lci.bindingCount = 16; lci.pBindings = shade_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_shade) != VK_SUCCESS) return -1;
     lci.bindingCount = 3; lci.pBindings = synth_pbr_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_synth_pbr) != VK_SUCCESS) return -1;
+    lci.bindingCount = 8; lci.pBindings = scatter_b;
+    if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_scatter) != VK_SUCCESS) return -1;
+    lci.bindingCount = 9; lci.pBindings = taa_b;
+    if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_taa) != VK_SUCCESS) return -1;
 
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -675,35 +788,41 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
     if (vkCreatePipelineLayout(dev->device, &plci, NULL, &dev->pl_shade) != VK_SUCCESS) return -1;
     plci.pSetLayouts = &dev->dsl_synth_pbr;
     if (vkCreatePipelineLayout(dev->device, &plci, NULL, &dev->pl_synth_pbr) != VK_SUCCESS) return -1;
+    plci.pSetLayouts = &dev->dsl_scatter;
+    if (vkCreatePipelineLayout(dev->device, &plci, NULL, &dev->pl_scatter) != VK_SUCCESS) return -1;
+    plci.pSetLayouts = &dev->dsl_taa;
+    if (vkCreatePipelineLayout(dev->device, &plci, NULL, &dev->pl_taa) != VK_SUCCESS) return -1;
 
     const VkDescriptorPoolSize pool_sizes[5] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4u + VEIN_MAX_HIZ_MIPS },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7u + 5u + 5u },
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u + VEIN_MAX_HIZ_MIPS + 5u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VEIN_MAX_HIZ_MIPS + 3u },
-        { VK_DESCRIPTOR_TYPE_SAMPLER,        2u },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8u + VEIN_MAX_HIZ_MIPS },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8u + 5u + 5u + 5u },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u + VEIN_MAX_HIZ_MIPS + 5u + 5u + 1u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VEIN_MAX_HIZ_MIPS + 6u },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,        3u },
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 4u + VEIN_MAX_HIZ_MIPS,
+        .maxSets = 6u + VEIN_MAX_HIZ_MIPS,
         .poolSizeCount = 5,
         .pPoolSizes = pool_sizes,
     };
     if (vkCreateDescriptorPool(dev->device, &dpci, NULL, &dev->desc_pool) != VK_SUCCESS) return -1;
 
-    VkDescriptorSetLayout layouts[4u + VEIN_MAX_HIZ_MIPS];
+    VkDescriptorSetLayout layouts[6u + VEIN_MAX_HIZ_MIPS];
     layouts[0] = dev->dsl_cull;
     layouts[1] = dev->dsl_vis;
     layouts[2] = dev->dsl_shade;
     layouts[3] = dev->dsl_synth_pbr;
+    layouts[4] = dev->dsl_scatter;
+    layouts[5] = dev->dsl_taa;
     for (uint32_t i = 0; i < VEIN_MAX_HIZ_MIPS; ++i) {
-        layouts[4u + i] = dev->dsl_hiz;
+        layouts[6u + i] = dev->dsl_hiz;
     }
-    VkDescriptorSet sets[4u + VEIN_MAX_HIZ_MIPS];
+    VkDescriptorSet sets[6u + VEIN_MAX_HIZ_MIPS];
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = dev->desc_pool,
-        .descriptorSetCount = 4u + VEIN_MAX_HIZ_MIPS,
+        .descriptorSetCount = 6u + VEIN_MAX_HIZ_MIPS,
         .pSetLayouts = layouts,
     };
     if (vkAllocateDescriptorSets(dev->device, &dsai, sets) != VK_SUCCESS) return -1;
@@ -711,8 +830,10 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
     dev->ds_vis = sets[1];
     dev->ds_shade = sets[2];
     dev->ds_synth_pbr = sets[3];
+    dev->ds_scatter = sets[4];
+    dev->ds_taa = sets[5];
     for (uint32_t i = 0; i < VEIN_MAX_HIZ_MIPS; ++i) {
-        dev->ds_hiz[i] = sets[4u + i];
+        dev->ds_hiz[i] = sets[6u + i];
     }
     return 0;
 }
@@ -807,6 +928,21 @@ static int32_t init_samplers(VeinGpuDevice *dev) {
         .maxLod = VK_LOD_CLAMP_NONE,
     };
     if (vkCreateSampler(dev->device, &mat_ci, NULL, &dev->material_sampler) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkSamplerCreateInfo clamp_ci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .minLod = 0.0f,
+        .maxLod = 0.0f,
+    };
+    if (vkCreateSampler(dev->device, &clamp_ci, NULL, &dev->linear_clamp_sampler) != VK_SUCCESS) {
         return -1;
     }
     return 0;
@@ -1413,6 +1549,12 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
         create_buffer(dev, dev->ubo_hiz_stride * VEIN_MAX_HIZ_MIPS, ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_hiz) != 0 ||
         create_buffer(dev, sizeof(VeinShadeUniforms), ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_shade) != 0 ||
         create_buffer(dev, sizeof(VeinSynthPbrUniforms), ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_synth_pbr) != 0 ||
+        create_buffer(dev, sizeof(VeinScatterUniforms), ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_scatter) != 0 ||
+        create_buffer(dev, sizeof(VeinTerrainMetaUniforms), ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_terrain_meta) != 0 ||
+        create_buffer(dev, sizeof(VeinTaaUniforms), ubo_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &dev->ubo_taa) != 0 ||
+        create_buffer(dev, sizeof(uint32_t) * 2u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &dev->dummy_scatter_counter) != 0 ||
         create_buffer(dev, sizeof(VeinDispatchIndirectArgs), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &dev->readback_stats) != 0 ||
@@ -1421,6 +1563,16 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
         ensure_shadow_map(dev, 1u) != 0) {
         vein_gpu_destroy(dev);
         return NULL;
+    }
+
+    {
+        void *mapped = NULL;
+        if (vkMapMemory(dev->device, dev->dummy_scatter_counter.memory, 0, dev->dummy_scatter_counter.size, 0, &mapped) != VK_SUCCESS) {
+            vein_gpu_destroy(dev);
+            return NULL;
+        }
+        memset(mapped, 0, (size_t)dev->dummy_scatter_counter.size);
+        vkUnmapMemory(dev->device, dev->dummy_scatter_counter.memory);
     }
 
     if (out_caps) {
@@ -1441,11 +1593,16 @@ void vein_gpu_destroy(VeinGpuDevice *dev) {
         destroy_pipelines(dev);
         if (dev->shadow_cmp_sampler != VK_NULL_HANDLE) vkDestroySampler(dev->device, dev->shadow_cmp_sampler, NULL);
         if (dev->material_sampler != VK_NULL_HANDLE) vkDestroySampler(dev->device, dev->material_sampler, NULL);
+        if (dev->linear_clamp_sampler != VK_NULL_HANDLE) vkDestroySampler(dev->device, dev->linear_clamp_sampler, NULL);
         destroy_buffer(dev->device, &dev->ubo_cull);
         destroy_buffer(dev->device, &dev->ubo_view);
         destroy_buffer(dev->device, &dev->ubo_hiz);
         destroy_buffer(dev->device, &dev->ubo_shade);
         destroy_buffer(dev->device, &dev->ubo_synth_pbr);
+        destroy_buffer(dev->device, &dev->ubo_scatter);
+        destroy_buffer(dev->device, &dev->ubo_terrain_meta);
+        destroy_buffer(dev->device, &dev->ubo_taa);
+        destroy_buffer(dev->device, &dev->dummy_scatter_counter);
         destroy_buffer(dev->device, &dev->readback_stats);
         if (dev->desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev->device, dev->desc_pool, NULL);
         if (dev->pl_cull != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_cull, NULL);
@@ -1453,11 +1610,15 @@ void vein_gpu_destroy(VeinGpuDevice *dev) {
         if (dev->pl_hiz != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_hiz, NULL);
         if (dev->pl_shade != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_shade, NULL);
         if (dev->pl_synth_pbr != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_synth_pbr, NULL);
+        if (dev->pl_scatter != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_scatter, NULL);
+        if (dev->pl_taa != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev->device, dev->pl_taa, NULL);
         if (dev->dsl_cull != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_cull, NULL);
         if (dev->dsl_vis != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_vis, NULL);
         if (dev->dsl_hiz != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_hiz, NULL);
         if (dev->dsl_shade != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_shade, NULL);
         if (dev->dsl_synth_pbr != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_synth_pbr, NULL);
+        if (dev->dsl_scatter != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_scatter, NULL);
+        if (dev->dsl_taa != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(dev->device, dev->dsl_taa, NULL);
         if (dev->ts_pool != VK_NULL_HANDLE) vkDestroyQueryPool(dev->device, dev->ts_pool, NULL);
         if (dev->frame_fence != VK_NULL_HANDLE) vkDestroyFence(dev->device, dev->frame_fence, NULL);
         if (dev->cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(dev->device, dev->cmd_pool, NULL);
@@ -1496,17 +1657,28 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
 
     const uint32_t want_synth = (bundle->synth_pbr_compute.data != NULL && bundle->synth_pbr_compute.size > 0u) ? 1u : 0u;
     const uint32_t want_shadow = (bundle->shadow_mesh.data != NULL && bundle->shadow_mesh.size > 0u) ? 1u : 0u;
+    const uint32_t want_scatter = (bundle->scatter_groundcover.data != NULL && bundle->scatter_groundcover.size > 0u) ? 1u : 0u;
+    const uint32_t want_taa = (bundle->taa_resolve.data != NULL && bundle->taa_resolve.size > 0u) ? 1u : 0u;
     VkShaderModule m_synth = want_synth ? create_shader_module(dev->device, bundle->synth_pbr_compute) : VK_NULL_HANDLE;
     VkShaderModule m_shadow = want_shadow ? create_shader_module(dev->device, bundle->shadow_mesh) : VK_NULL_HANDLE;
+    VkShaderModule m_scatter = want_scatter ? create_shader_module(dev->device, bundle->scatter_groundcover) : VK_NULL_HANDLE;
+    VkShaderModule m_taa = want_taa ? create_shader_module(dev->device, bundle->taa_resolve) : VK_NULL_HANDLE;
 
     int32_t rc = -1;
     if (m_cull && m_vis_mesh && m_vis_frag && m_hiz && m_shade &&
-        (!want_synth || m_synth) && (!want_shadow || m_shadow)) {
+        (!want_synth || m_synth) && (!want_shadow || m_shadow) &&
+        (!want_scatter || m_scatter) && (!want_taa || m_taa)) {
         dev->pipe_cull = create_compute_pipeline(dev->device, dev->pl_cull, m_cull, "cullClustersMain");
         dev->pipe_hiz = create_compute_pipeline(dev->device, dev->pl_hiz, m_hiz, "hizReduceMinMain");
         dev->pipe_shade = create_compute_pipeline(dev->device, dev->pl_shade, m_shade, "shadeVisibilityMain");
         if (want_synth) {
             dev->pipe_synth_pbr = create_compute_pipeline(dev->device, dev->pl_synth_pbr, m_synth, "synthPbrMain");
+        }
+        if (want_scatter) {
+            dev->pipe_scatter = create_compute_pipeline(dev->device, dev->pl_scatter, m_scatter, "scatterGroundcoverMain");
+        }
+        if (want_taa) {
+            dev->pipe_taa = create_compute_pipeline(dev->device, dev->pl_taa, m_taa, "taaResolveMain");
         }
 
         const VkPipelineShaderStageCreateInfo vis_stages[2] = {
@@ -1619,7 +1791,8 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
 
         if (vkCreateGraphicsPipelines(dev->device, VK_NULL_HANDLE, 1, &gpci, NULL, &dev->pipe_vis) == VK_SUCCESS &&
             dev->pipe_cull && dev->pipe_vis && dev->pipe_hiz && dev->pipe_shade &&
-            (!want_synth || dev->pipe_synth_pbr) && shadow_ok) {
+            (!want_synth || dev->pipe_synth_pbr) && shadow_ok &&
+            (!want_scatter || dev->pipe_scatter) && (!want_taa || dev->pipe_taa)) {
             int32_t aux_ok = 0;
             if (want_synth) {
                 aux_ok = run_synth_pbr_textures(dev, VEIN_PBR_TEX_SIZE);
@@ -1643,6 +1816,8 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
     if (m_shade) vkDestroyShaderModule(dev->device, m_shade, NULL);
     if (m_synth) vkDestroyShaderModule(dev->device, m_synth, NULL);
     if (m_shadow) vkDestroyShaderModule(dev->device, m_shadow, NULL);
+    if (m_scatter) vkDestroyShaderModule(dev->device, m_scatter, NULL);
+    if (m_taa) vkDestroyShaderModule(dev->device, m_taa, NULL);
 
     if (rc != 0) {
         destroy_pipelines(dev);
@@ -1670,13 +1845,16 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
 
     uint32_t max_vis = vein_clamp_max_visible_clusters(
         desc->max_visible_clusters, work_count, dev->max_mesh_workgroup_count_x);
+    scene->instance_capacity = desc->instance_count;
+    scene->cluster_count = desc->cluster_count;
     scene->work_item_count = work_count;
+    scene->work_capacity = work_count;
     scene->max_visible_clusters = max_vis;
 
     const VkUploadJob jobs[5] = {
-        { desc->instances, (VkDeviceSize)desc->instance_count * sizeof(VeinInstanceGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scene->instances },
+        { desc->instances, (VkDeviceSize)desc->instance_count * sizeof(VeinInstanceGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &scene->instances },
         { desc->clusters,  (VkDeviceSize)desc->cluster_count * sizeof(VeinClusterHeader), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scene->clusters },
-        { work_ptr,        (VkDeviceSize)work_count * sizeof(VeinCullWorkItem),           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scene->work_items },
+        { work_ptr,        (VkDeviceSize)work_count * sizeof(VeinCullWorkItem),           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &scene->work_items },
         { desc->vertices,  (VkDeviceSize)desc->vertex_count * sizeof(VeinClusterVertex),  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scene->vertices },
         { desc->triangles, (VkDeviceSize)desc->triangle_count * sizeof(uint32_t),         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scene->triangles },
     };
@@ -1704,11 +1882,259 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
     return scene;
 }
 
+static void destroy_scene_groundcover(VkDevice device, VeinGpuScene *scene) {
+    if (!scene) {
+        return;
+    }
+    destroy_image(device, &scene->gc_terrain_field);
+    destroy_buffer(device, &scene->gc_species);
+    destroy_buffer(device, &scene->gc_dispatch_args);
+    destroy_buffer(device, &scene->gc_counters);
+    scene->gc_enabled = 0u;
+    scene->gc_instance_base = 0u;
+    scene->gc_work_base = 0u;
+    scene->gc_capacity = 0u;
+    scene->gc_seed = 0u;
+    memset(&scene->gc_terrain_meta, 0, sizeof(scene->gc_terrain_meta));
+}
+
+static int32_t grow_device_buffer_preserve(
+    VeinGpuDevice *dev,
+    VkBufAlloc *buf,
+    VkDeviceSize old_bytes,
+    VkDeviceSize new_bytes,
+    VkBufferUsageFlags usage
+) {
+    VkBufAlloc grown = {0};
+    if (create_buffer(
+            dev, new_bytes,
+            usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &grown) != 0) {
+        return -1;
+    }
+    if (old_bytes > 0u && buf->buffer != VK_NULL_HANDLE) {
+        VkDeviceSize copy_bytes = old_bytes < buf->size ? old_bytes : buf->size;
+        vkResetFences(dev->device, 1, &dev->frame_fence);
+        vkResetCommandBuffer(dev->cmd_buf, 0);
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        if (vkBeginCommandBuffer(dev->cmd_buf, &bi) != VK_SUCCESS) {
+            destroy_buffer(dev->device, &grown);
+            return -1;
+        }
+        VkBufferCopy region = { .srcOffset = 0u, .dstOffset = 0u, .size = copy_bytes };
+        vkCmdCopyBuffer(dev->cmd_buf, buf->buffer, grown.buffer, 1, &region);
+        if (vkEndCommandBuffer(dev->cmd_buf) != VK_SUCCESS) {
+            destroy_buffer(dev->device, &grown);
+            return -1;
+        }
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &dev->cmd_buf,
+        };
+        if (vkQueueSubmit(dev->graphics_queue, 1, &si, dev->frame_fence) != VK_SUCCESS ||
+            vkWaitForFences(dev->device, 1, &dev->frame_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            destroy_buffer(dev->device, &grown);
+            return -1;
+        }
+    }
+    destroy_buffer(dev->device, buf);
+    *buf = grown;
+    return 0;
+}
+
+int32_t vein_gpu_configure_groundcover(
+    VeinGpuDevice *dev,
+    VeinGpuScene *scene,
+    const VeinGroundcoverDesc *desc
+) {
+    if (!dev || !scene || vein_validate_groundcover_desc(desc, scene->cluster_count) != 0) {
+        return -1;
+    }
+
+    vkDeviceWaitIdle(dev->device);
+    destroy_scene_groundcover(dev->device, scene);
+
+    const uint32_t species_slots = (desc->species_count < VEIN_SCATTER_MIN_SPECIES)
+        ? VEIN_SCATTER_MIN_SPECIES
+        : desc->species_count;
+    VeinGroundcoverSpecies *species_padded =
+        (VeinGroundcoverSpecies *)calloc(species_slots, sizeof(VeinGroundcoverSpecies));
+    if (!species_padded) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < species_slots; ++i) {
+        species_padded[i] = desc->species[i % desc->species_count];
+    }
+
+    const VkDeviceSize terrain_bytes =
+        (VkDeviceSize)desc->terrain_res * (VkDeviceSize)desc->terrain_res * 4u * sizeof(float);
+    const VkDeviceSize species_bytes = (VkDeviceSize)species_slots * sizeof(VeinGroundcoverSpecies);
+
+    int32_t rc = -1;
+    VkBufAlloc staging = {0};
+    if (create_image_2d(
+            dev, desc->terrain_res, desc->terrain_res, 1u, VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &scene->gc_terrain_field) == 0 &&
+        create_buffer(
+            dev, species_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->gc_species) == 0 &&
+        create_buffer(
+            dev, sizeof(VeinDispatchIndirectArgs),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->gc_dispatch_args) == 0 &&
+        create_buffer(
+            dev, sizeof(uint32_t) * 2u,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->gc_counters) == 0) {
+
+        const VkDeviceSize species_off = align_up_size(terrain_bytes, 16u);
+        const VkDeviceSize total_staging = species_off + species_bytes;
+        if (create_buffer(
+                dev, total_staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                &staging) == 0) {
+            void *mapped = NULL;
+            if (vkMapMemory(dev->device, staging.memory, 0, total_staging, 0, &mapped) == VK_SUCCESS) {
+                uint8_t *dst = (uint8_t *)mapped;
+                memcpy(dst, desc->terrain_height_normals_rgba32f, (size_t)terrain_bytes);
+                memcpy(dst + species_off, species_padded, (size_t)species_bytes);
+                vkUnmapMemory(dev->device, staging.memory);
+
+                vkResetFences(dev->device, 1, &dev->frame_fence);
+                vkResetCommandBuffer(dev->cmd_buf, 0);
+                VkCommandBufferBeginInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                };
+                if (vkBeginCommandBuffer(dev->cmd_buf, &bi) == VK_SUCCESS) {
+                    cmd_image_barrier2(
+                        dev->cmd_buf, scene->gc_terrain_field.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+                    VkBufferImageCopy img_copy = {
+                        .bufferOffset = 0u,
+                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+                        .imageExtent = { desc->terrain_res, desc->terrain_res, 1u },
+                    };
+                    vkCmdCopyBufferToImage(
+                        dev->cmd_buf, staging.buffer, scene->gc_terrain_field.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &img_copy);
+
+                    cmd_image_barrier2(
+                        dev->cmd_buf, scene->gc_terrain_field.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+                    VkBufferCopy sp_copy = {
+                        .srcOffset = species_off,
+                        .dstOffset = 0u,
+                        .size = species_bytes,
+                    };
+                    vkCmdCopyBuffer(dev->cmd_buf, staging.buffer, scene->gc_species.buffer, 1, &sp_copy);
+
+                    if (vkEndCommandBuffer(dev->cmd_buf) == VK_SUCCESS) {
+                        VkSubmitInfo si = {
+                            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .commandBufferCount = 1,
+                            .pCommandBuffers = &dev->cmd_buf,
+                        };
+                        if (vkQueueSubmit(dev->graphics_queue, 1, &si, dev->frame_fence) == VK_SUCCESS &&
+                            vkWaitForFences(dev->device, 1, &dev->frame_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+                            rc = 0;
+                        }
+                    }
+                }
+            }
+            destroy_buffer(dev->device, &staging);
+        }
+    }
+
+    free(species_padded);
+    if (rc != 0) {
+        destroy_scene_groundcover(dev->device, scene);
+        return -1;
+    }
+
+    // Ensure scene instance, work-item, and visible-cluster buffers cover desc->capacity.
+    if (desc->capacity > scene->instance_capacity) {
+        if (grow_device_buffer_preserve(
+                dev, &scene->instances,
+                (VkDeviceSize)scene->instance_capacity * sizeof(VeinInstanceGpu),
+                (VkDeviceSize)desc->capacity * sizeof(VeinInstanceGpu),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0) {
+            destroy_scene_groundcover(dev->device, scene);
+            return -1;
+        }
+        scene->instance_capacity = desc->capacity;
+    }
+    if (desc->capacity > scene->work_capacity) {
+        if (grow_device_buffer_preserve(
+                dev, &scene->work_items,
+                (VkDeviceSize)scene->work_capacity * sizeof(VeinCullWorkItem),
+                (VkDeviceSize)desc->capacity * sizeof(VeinCullWorkItem),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0) {
+            destroy_scene_groundcover(dev->device, scene);
+            return -1;
+        }
+        scene->work_capacity = desc->capacity;
+    }
+    uint32_t needed_max_vis = vein_clamp_max_visible_clusters(
+        desc->capacity, desc->capacity, dev->max_mesh_workgroup_count_x);
+    if (needed_max_vis > scene->max_visible_clusters) {
+        VkBufAlloc new_vis = {0};
+        VkBufAlloc new_fb = {0};
+        if (create_buffer(
+                dev, (VkDeviceSize)needed_max_vis * sizeof(VeinVisibleCluster),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &new_vis) != 0 ||
+            create_buffer(
+                dev, (VkDeviceSize)needed_max_vis * sizeof(VeinDrawIndexedIndirectArgs),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &new_fb) != 0) {
+            destroy_buffer(dev->device, &new_vis);
+            destroy_buffer(dev->device, &new_fb);
+            destroy_scene_groundcover(dev->device, scene);
+            return -1;
+        }
+        destroy_buffer(dev->device, &scene->visible_out);
+        destroy_buffer(dev->device, &scene->indexed_fallback_args);
+        scene->visible_out = new_vis;
+        scene->indexed_fallback_args = new_fb;
+        scene->max_visible_clusters = needed_max_vis;
+    }
+
+    vein_fill_terrain_meta_uniforms(
+        &scene->gc_terrain_meta, desc->origin_x, desc->origin_z, desc->inv_step, desc->terrain_res);
+    scene->gc_instance_base = desc->instance_base;
+    scene->gc_work_base = desc->work_base;
+    scene->gc_capacity = desc->capacity;
+    scene->gc_seed = desc->seed;
+    scene->gc_enabled = 1u;
+    if (dev->taa_state.last_scene == scene) {
+        vein_taa_history_reset(&dev->taa_state);
+    }
+    return 0;
+}
+
 void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene) {
     if (!dev || !scene) {
         return;
     }
     vkDeviceWaitIdle(dev->device);
+    if (dev->taa_state.last_scene == scene) {
+        vein_taa_history_reset(&dev->taa_state);
+    }
+    destroy_scene_groundcover(dev->device, scene);
     destroy_buffer(dev->device, &scene->instances);
     destroy_buffer(dev->device, &scene->clusters);
     destroy_buffer(dev->device, &scene->work_items);
@@ -1722,8 +2148,38 @@ void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene) {
 }
 
 static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *scene) {
-    // 1. Cull pass descriptor set
-    VkDescriptorBufferInfo cull_bufs[8] = {
+    const uint32_t scatter_active = (scene->gc_enabled != 0u && dev->pipe_scatter != VK_NULL_HANDLE) ? 1u : 0u;
+
+    // 0. Optional scatter_groundcover descriptor set (bindings 0..7)
+    if (scatter_active != 0u) {
+        VkDescriptorBufferInfo sc_bufs[7] = {
+            { dev->ubo_scatter.buffer, 0, sizeof(VeinScatterUniforms) },
+            { scene->gc_species.buffer, 0, VK_WHOLE_SIZE },
+            { scene->instances.buffer, 0, VK_WHOLE_SIZE },
+            { scene->work_items.buffer, 0, VK_WHOLE_SIZE },
+            { scene->gc_dispatch_args.buffer, 0, VK_WHOLE_SIZE },
+            { scene->gc_counters.buffer, 0, VK_WHOLE_SIZE },
+            { dev->ubo_terrain_meta.buffer, 0, sizeof(VeinTerrainMetaUniforms) },
+        };
+        VkDescriptorImageInfo sc_terrain_img = {
+            .imageView = scene->gc_terrain_field.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet sc_w[8] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &sc_bufs[0] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &sc_terrain_img },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sc_bufs[1] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sc_bufs[2] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sc_bufs[3] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sc_bufs[4] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sc_bufs[5] },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_scatter, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &sc_bufs[6] },
+        };
+        vkUpdateDescriptorSets(dev->device, 8, sc_w, 0, NULL);
+    }
+
+    // 1. Cull pass descriptor set (bindings 0..9)
+    VkDescriptorBufferInfo cull_bufs[9] = {
         { dev->ubo_cull.buffer, 0, sizeof(VeinCullUniforms) },
         { scene->instances.buffer, 0, VK_WHOLE_SIZE },
         { scene->clusters.buffer, 0, VK_WHOLE_SIZE },
@@ -1732,12 +2188,13 @@ static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *sce
         { scene->mesh_dispatch_args.buffer, 0, VK_WHOLE_SIZE },
         { scene->indexed_fallback_args.buffer, 0, VK_WHOLE_SIZE },
         { scene->raw_counter.buffer, 0, VK_WHOLE_SIZE },
+        { scatter_active ? scene->gc_counters.buffer : dev->dummy_scatter_counter.buffer, 0, VK_WHOLE_SIZE },
     };
     VkDescriptorImageInfo hiz_full_img = {
         .imageView = dev->rt_hiz.view,
         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    VkWriteDescriptorSet cull_w[9] = {
+    VkWriteDescriptorSet cull_w[10] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &cull_bufs[0] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[1] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[2] },
@@ -1747,8 +2204,9 @@ static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *sce
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[5] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[6] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[7] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_cull, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &cull_bufs[8] },
     };
-    vkUpdateDescriptorSets(dev->device, 9, cull_w, 0, NULL);
+    vkUpdateDescriptorSets(dev->device, 10, cull_w, 0, NULL);
 
     // 2. Visibility mesh pass descriptor set
     VkDescriptorBufferInfo vis_bufs[6] = {
@@ -1792,14 +2250,15 @@ static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *sce
         vkUpdateDescriptorSets(dev->device, 3, hiz_w, 0, NULL);
     }
 
-    // 4. Shade visibility pass descriptor set (bindings 0..13)
-    VkDescriptorBufferInfo shade_bufs[6] = {
+    // 4. Shade visibility pass descriptor set (bindings 0..15)
+    VkDescriptorBufferInfo shade_bufs[7] = {
         { dev->ubo_shade.buffer, 0, sizeof(VeinShadeUniforms) },
         { scene->instances.buffer, 0, VK_WHOLE_SIZE },
         { scene->clusters.buffer, 0, VK_WHOLE_SIZE },
         { scene->visible_out.buffer, 0, VK_WHOLE_SIZE },
         { scene->vertices.buffer, 0, VK_WHOLE_SIZE },
         { scene->triangles.buffer, 0, VK_WHOLE_SIZE },
+        { dev->ubo_taa.buffer, 0, sizeof(VeinTaaUniforms) },
     };
     VkDescriptorImageInfo vis_img = { .imageView = dev->rt_vis.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo depth_img = { .imageView = dev->rt_depth.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -1809,7 +2268,8 @@ static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *sce
     VkDescriptorImageInfo albedo_img = { .imageView = dev->pbr_albedo_ao.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo normal_img = { .imageView = dev->pbr_normal_rh.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo mat_sampler = { .sampler = dev->material_sampler };
-    VkWriteDescriptorSet shade_w[14] = {
+    VkDescriptorImageInfo motion_rw_img = { .imageView = dev->rt_motion.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet shade_w[16] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding =  0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &shade_bufs[0] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding =  1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &vis_img },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding =  2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &depth_img },
@@ -1824,8 +2284,33 @@ static void update_frame_descriptors(VeinGpuDevice *dev, const VeinGpuScene *sce
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &albedo_img },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &normal_img },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding = 13, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .pImageInfo  = &mat_sampler },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding = 14, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &motion_rw_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_shade, .dstBinding = 15, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &shade_bufs[6] },
     };
-    vkUpdateDescriptorSets(dev->device, 14, shade_w, 0, NULL);
+    vkUpdateDescriptorSets(dev->device, 16, shade_w, 0, NULL);
+
+    // 5. TAA resolve pass descriptor set (bindings 0..8)
+    const uint32_t read_hist_idx = dev->taa_state.history_idx & 1u;
+    const uint32_t write_hist_idx = read_hist_idx ^ 1u;
+    VkDescriptorImageInfo taa_cur_img = { .imageView = dev->rt_out_hdr.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo taa_hist_img = { .imageView = dev->rt_history_hdr[read_hist_idx].view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo taa_motion_img = { .imageView = dev->rt_motion.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo taa_clamp_samp = { .sampler = dev->linear_clamp_sampler };
+    VkDescriptorImageInfo taa_next_hist_img = { .imageView = dev->rt_history_hdr[write_hist_idx].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo taa_disp_img = { .imageView = dev->rt_display.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo taa_prev_depth_img = { .imageView = dev->rt_prev_depth.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet taa_w[9] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &shade_bufs[6] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &taa_cur_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &taa_hist_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &depth_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &taa_motion_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,        .pImageInfo  = &taa_clamp_samp },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &taa_next_hist_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  .pImageInfo  = &taa_disp_img },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_taa, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  .pImageInfo  = &taa_prev_depth_img },
+    };
+    vkUpdateDescriptorSets(dev->device, 9, taa_w, 0, NULL);
 }
 
 int32_t vein_gpu_render_headless(
@@ -1850,13 +2335,33 @@ int32_t vein_gpu_render_headless(
     // Headless renders are independent single frames: never consume stale cross-frame Hi-Z history.
     const uint32_t enable_hiz = 0u;
     const uint32_t enable_csm = (dev->pipe_shadow != VK_NULL_HANDLE) ? 1u : 0u;
+    const uint32_t enable_taa = (dev->pipe_taa != VK_NULL_HANDLE) ? 1u : 0u;
+    const uint32_t enable_scatter = (scene->gc_enabled != 0u && dev->pipe_scatter != VK_NULL_HANDLE) ? 1u : 0u;
+
+    // Automatic 8-frame Halton(2, 3) sub-pixel jitter when TAA is active and caller didn't pre-jitter.
+    float cur_jitter[2] = { 0.0f, 0.0f };
+    vein_extract_taa_jitter_col_major(camera->view, camera->view_proj, width, height, &cur_jitter[0], &cur_jitter[1]);
+    float active_vp[16];
+    memcpy(active_vp, camera->view_proj, sizeof(active_vp));
+    if (enable_taa != 0u && debug_view == 0u &&
+        fabsf(cur_jitter[0]) < 1e-7f && fabsf(cur_jitter[1]) < 1e-7f) {
+        const uint32_t taa_reset = (!dev->taa_state.valid || dev->taa_state.last_scene != scene) ? 1u : 0u;
+        const uint32_t jitter_frame_idx = taa_reset ? 0u : dev->taa_state.frame_index;
+        vein_halton_jitter_8(jitter_frame_idx, width, height, &cur_jitter[0], &cur_jitter[1]);
+        vein_apply_taa_jitter_to_vp_col_major(camera->view_proj, cur_jitter[0], cur_jitter[1], active_vp);
+    }
 
     VeinCsmCascades csm;
     vein_compute_csm_cascades(camera, dev->shadow_map_size, enable_csm, &csm);
 
+    const uint32_t csm_work_count = enable_scatter ? scene->gc_work_base : scene->work_item_count;
+    const uint32_t main_work_count = enable_scatter
+        ? (VEIN_CULL_DYNAMIC_WORK_FLAG | scene->gc_work_base)
+        : scene->work_item_count;
+
     VeinCullUniforms cull_u;
     vein_fill_cull_uniforms(
-        &cull_u, camera, scene->work_item_count, scene->max_visible_clusters,
+        &cull_u, camera, main_work_count, scene->max_visible_clusters,
         dev->hiz_width, dev->hiz_height, dev->hiz_mip_count, enable_hiz, 0u);
     cull_u.disable_normal_cone = 0u;
 
@@ -1864,13 +2369,29 @@ int32_t vein_gpu_render_headless(
     // Indirect mesh dispatch executes exactly gMeshDispatchArgs[0].x threadgroups;
     // max_visible_clusters provides an upper safety bound without a CPU sync stall.
     vein_fill_view_uniforms(&view_u, camera, scene->max_visible_clusters);
+    memcpy(view_u.view_proj, active_vp, sizeof(view_u.view_proj));
 
     VeinShadeUniforms shade_u;
     vein_fill_shade_uniforms(&shade_u, camera, width, height, debug_view);
+    memcpy(shade_u.view_proj, active_vp, sizeof(shade_u.view_proj));
     vein_apply_csm_to_shade_uniforms(&shade_u, &csm);
+
+    VeinTaaUniforms taa_u;
+    vein_fill_taa_uniforms(&taa_u, &dev->taa_state, camera, active_vp, cur_jitter, scene, width, height, debug_view);
+    if (!enable_taa) {
+        taa_u.reset = 1u;
+    }
+
+    VeinScatterUniforms scatter_u;
+    if (enable_scatter != 0u) {
+        vein_fill_scatter_uniforms(
+            &scatter_u, camera, scene->gc_instance_base, scene->gc_work_base,
+            scene->gc_capacity, scene->gc_seed);
+    }
 
     const VeinDispatchIndirectArgs init_dispatch = { 0u, 1u, 1u };
     const uint32_t zero_counter = 0u;
+    const uint32_t zero_scatter_counters[2] = { 0u, 0u };
 
     vkResetFences(dev->device, 1, &dev->frame_fence);
     vkResetCommandBuffer(dev->cmd_buf, 0);
@@ -1894,6 +2415,20 @@ int32_t vein_gpu_render_headless(
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
+    if (!dev->taa_images_initialized) {
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            cmd_image_barrier2(
+                cmd, dev->rt_history_hdr[h].image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        cmd_image_barrier2(
+            cmd, dev->rt_prev_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
 
     // Pass 0: 3-cascade Reverse-Z CSM depth-only meshlet passes (when shadow_mesh is loaded).
     if (enable_csm != 0u) {
@@ -1908,6 +2443,7 @@ int32_t vein_gpu_render_headless(
         for (uint32_t c = 0u; c < VEIN_CSM_CASCADE_COUNT; ++c) {
             VeinCullUniforms csm_cull_u = cull_u;
             memcpy(csm_cull_u.frustum_planes, csm.frustum_planes[c], sizeof(csm_cull_u.frustum_planes));
+            csm_cull_u.work_item_count = csm_work_count;
             csm_cull_u.enable_hiz = 0u;
             csm_cull_u.disable_normal_cone = 1u;
 
@@ -1945,10 +2481,10 @@ int32_t vein_gpu_render_headless(
                 vkCmdPipelineBarrier2(cmd, &dep);
             }
 
-            if (scene->work_item_count > 0u) {
+            if (csm_work_count > 0u) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_cull);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_cull, 0, 1, &dev->ds_cull, 0, NULL);
-                vkCmdDispatch(cmd, vein_div_ceil_u32(scene->work_item_count, 64u), 1u, 1u);
+                vkCmdDispatch(cmd, vein_div_ceil_u32(csm_work_count, 64u), 1u, 1u);
             }
 
             {
@@ -2034,6 +2570,7 @@ int32_t vein_gpu_render_headless(
     vkCmdUpdateBuffer(cmd, dev->ubo_cull.buffer, 0, sizeof(cull_u), &cull_u);
     vkCmdUpdateBuffer(cmd, dev->ubo_view.buffer, 0, sizeof(view_u), &view_u);
     vkCmdUpdateBuffer(cmd, dev->ubo_shade.buffer, 0, sizeof(shade_u), &shade_u);
+    vkCmdUpdateBuffer(cmd, dev->ubo_taa.buffer, 0, sizeof(taa_u), &taa_u);
     if (enable_hiz != 0u) {
         uint32_t sw = width;
         uint32_t sh = height;
@@ -2048,22 +2585,53 @@ int32_t vein_gpu_render_headless(
     }
     vkCmdUpdateBuffer(cmd, scene->mesh_dispatch_args.buffer, 0, sizeof(init_dispatch), &init_dispatch);
     vkCmdUpdateBuffer(cmd, scene->raw_counter.buffer, 0, sizeof(zero_counter), &zero_counter);
+    if (enable_scatter != 0u) {
+        const VeinDispatchIndirectArgs init_scatter_cull = { (scene->gc_work_base + 63u) / 64u, 1u, 1u };
+        vkCmdUpdateBuffer(cmd, dev->ubo_scatter.buffer, 0, sizeof(scatter_u), &scatter_u);
+        vkCmdUpdateBuffer(cmd, dev->ubo_terrain_meta.buffer, 0, sizeof(scene->gc_terrain_meta), &scene->gc_terrain_meta);
+        vkCmdUpdateBuffer(cmd, scene->gc_dispatch_args.buffer, 0, sizeof(init_scatter_cull), &init_scatter_cull);
+        vkCmdUpdateBuffer(cmd, scene->gc_counters.buffer, 0, sizeof(zero_scatter_counters), zero_scatter_counters);
+    }
 
     {
         VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
-            .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+                            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
         };
         VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
         vkCmdPipelineBarrier2(cmd, &dep);
     }
 
-    // Pass 1: cull_clusters
+    // Pass 0.5: GPU-driven micro-groundcover scatter into scene->instances + scene->work_items.
+    if (enable_scatter != 0u) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_scatter);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_scatter, 0, 1, &dev->ds_scatter, 0, NULL);
+        vkCmdDispatch(cmd, VEIN_SCATTER_THREADGROUPS, 1u, 1u);
+
+        VkMemoryBarrier2 sc_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                            VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        };
+        VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &sc_mb };
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    // Pass 1: cull_clusters (static + GPU-scattered groundcover in one dispatch)
     if (dev->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, dev->ts_pool, 0);
-    if (scene->work_item_count > 0u) {
+    if (enable_scatter != 0u) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_cull);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_cull, 0, 1, &dev->ds_cull, 0, NULL);
+        vkCmdDispatchIndirect(cmd, scene->gc_dispatch_args.buffer, 0u);
+    } else if (scene->work_item_count > 0u) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_cull);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_cull, 0, 1, &dev->ds_cull, 0, NULL);
         vkCmdDispatch(cmd, vein_div_ceil_u32(scene->work_item_count, 64u), 1u, 1u);
@@ -2237,9 +2805,14 @@ int32_t vein_gpu_render_headless(
         if (dev->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dev->ts_pool, 5);
     }
 
-    // Pass 4: shade_visibility -> RGBA8
+    // Pass 4: shade_visibility -> linear RGBA16F HDR + RG16F motion vectors
     cmd_image_barrier2(
         cmd, dev->rt_out_hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    cmd_image_barrier2(
+        cmd, dev->rt_motion.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -2250,24 +2823,183 @@ int32_t vein_gpu_render_headless(
     vkCmdDispatch(cmd, vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1u);
     if (dev->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dev->ts_pool, 7);
 
-    // Staging readback of RGBA8 framebuffer + visible cluster count.
-    cmd_image_barrier2(
-        cmd, dev->rt_out_hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-
-    if (out_rgba8) {
-        VkBufferImageCopy img_copy = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .imageOffset = { 0, 0, 0 },
-            .imageExtent = { width, height, 1u },
+    // Pass 5: taa_resolve -> RGBA8 display + ping-ponged linear HDR history + prev depth copy.
+    if (enable_taa != 0u) {
+        const uint32_t write_hist_idx = (dev->taa_state.history_idx & 1u) ^ 1u;
+        VkImageMemoryBarrier2 pre_taa[4] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_out_hdr.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_motion.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .srcAccessMask = 0,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_history_hdr[write_hist_idx].image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                .srcAccessMask = 0,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_display.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
         };
-        vkCmdCopyImageToBuffer(cmd, dev->rt_out_hdr.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               dev->readback_rgba.buffer, 1, &img_copy);
+        VkDependencyInfo pre_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 4,
+            .pImageMemoryBarriers = pre_taa,
+        };
+        vkCmdPipelineBarrier2(cmd, &pre_dep);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pipe_taa);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dev->pl_taa, 0, 1, &dev->ds_taa, 0, NULL);
+        vkCmdDispatch(cmd, vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1u);
+
+        VkImageMemoryBarrier2 post_taa[4] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_display.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_history_hdr[write_hist_idx].image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_depth.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dev->rt_prev_depth.image,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+        };
+        VkDependencyInfo post_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 4,
+            .pImageMemoryBarriers = post_taa,
+        };
+        vkCmdPipelineBarrier2(cmd, &post_dep);
+
+        VkImageCopy depth_copy = {
+            .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u },
+            .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u },
+            .extent = { width, height, 1u },
+        };
+        vkCmdCopyImage(
+            cmd,
+            dev->rt_depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            dev->rt_prev_depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1, &depth_copy);
+        cmd_image_barrier2(
+            cmd, dev->rt_prev_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        if (out_rgba8) {
+            VkBufferImageCopy img_copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageOffset = { 0, 0, 0 },
+                .imageExtent = { width, height, 1u },
+            };
+            vkCmdCopyImageToBuffer(cmd, dev->rt_display.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dev->readback_rgba.buffer, 1, &img_copy);
+        }
+    } else {
+        // Legacy fallback without taa_resolve: copy RGBA16F HDR and convert to AgX sRGB8 on CPU.
+        cmd_image_barrier2(
+            cmd, dev->rt_out_hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+        if (out_rgba8) {
+            VkBufferImageCopy img_copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageOffset = { 0, 0, 0 },
+                .imageExtent = { width, height, 1u },
+            };
+            vkCmdCopyImageToBuffer(cmd, dev->rt_out_hdr.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dev->readback_rgba.buffer, 1, &img_copy);
+        }
     }
     {
         VkBufferCopy stats_copy = { .srcOffset = 0, .dstOffset = 0, .size = sizeof(VeinDispatchIndirectArgs) };
@@ -2299,15 +3031,28 @@ int32_t vein_gpu_render_headless(
     }
 
     dev->hiz_layout_ready = 1u;
+    dev->taa_images_initialized = 1u;
+    vein_taa_history_commit(&dev->taa_state, active_vp, camera, scene, cur_jitter, debug_view, enable_taa);
 
     if (out_rgba8) {
-        VkDeviceSize rgba_bytes = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
-        void *mapped = NULL;
-        if (vkMapMemory(dev->device, dev->readback_rgba.memory, 0, rgba_bytes, 0, &mapped) != VK_SUCCESS) {
-            return -1;
+        const uint32_t pixel_count = width * height;
+        if (enable_taa != 0u) {
+            VkDeviceSize rgba_bytes = (VkDeviceSize)pixel_count * 4u;
+            void *mapped = NULL;
+            if (vkMapMemory(dev->device, dev->readback_rgba.memory, 0, rgba_bytes, 0, &mapped) != VK_SUCCESS) {
+                return -1;
+            }
+            memcpy(out_rgba8, mapped, (size_t)rgba_bytes);
+            vkUnmapMemory(dev->device, dev->readback_rgba.memory);
+        } else {
+            VkDeviceSize hdr_bytes = (VkDeviceSize)pixel_count * 8u;
+            void *mapped = NULL;
+            if (vkMapMemory(dev->device, dev->readback_rgba.memory, 0, hdr_bytes, 0, &mapped) != VK_SUCCESS) {
+                return -1;
+            }
+            vein_convert_hdr16f_to_agx_rgba8((const uint16_t *)mapped, pixel_count, out_rgba8);
+            vkUnmapMemory(dev->device, dev->readback_rgba.memory);
         }
-        memcpy(out_rgba8, mapped, (size_t)rgba_bytes);
-        vkUnmapMemory(dev->device, dev->readback_rgba.memory);
     }
 
     if (out_timings) {

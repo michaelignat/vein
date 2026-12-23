@@ -1,0 +1,150 @@
+import abi;
+
+// Temporal Anti-Aliasing + AgX filmic tonemapping & sRGB display resolve pass.
+// Performs 5-tap Catmull-Rom history sampling, Reverse-Z depth disocclusion rejection,
+// 3x3 neighborhood YCoCg variance clipping (gamma = 1.25), velocity-weighted temporal
+// blending in linear HDR, and final AgX + sRGB encoding into gOutDisplay.
+// Debug views (current.a < 0.5) bypass temporal blending and tonemapping cleanly.
+
+[[vk::binding(0, 0)]] ConstantBuffer<TaaUniforms> uTaa;
+[[vk::binding(1, 0)]] Texture2D<float4> gCurrentHdr;
+[[vk::binding(2, 0)]] Texture2D<float4> gHistoryHdr;
+[[vk::binding(3, 0)]] Texture2D<float> gDepth;
+[[vk::binding(4, 0)]] Texture2D<float2> gMotion;
+[[vk::binding(5, 0)]] SamplerState gLinearClamp;
+[[vk::binding(6, 0)]] [format("rgba16f")] RWTexture2D<float4> gNextHistoryHdr;
+[[vk::binding(7, 0)]] [format("rgba8")] RWTexture2D<float4> gOutDisplay;
+[[vk::binding(8, 0)]] Texture2D<float> gPrevDepth;
+
+float3 rgbToYCoCg(float3 rgb) {
+    float y  =  0.25 * rgb.r + 0.50 * rgb.g + 0.25 * rgb.b;
+    float co =  0.50 * rgb.r                - 0.50 * rgb.b;
+    float cg = -0.25 * rgb.r + 0.50 * rgb.g - 0.25 * rgb.b;
+    return float3(y, co, cg);
+}
+
+float3 yCoCgToRgb(float3 ycocg) {
+    float tmp = ycocg.x - ycocg.z;
+    float r = tmp + ycocg.y;
+    float g = ycocg.x + ycocg.z;
+    float b = tmp - ycocg.y;
+    return max(float3(r, g, b), float3(0.0, 0.0, 0.0));
+}
+
+// 5-tap Catmull-Rom bicubic history fetch leveraging hardware bilinear filtering.
+float3 sampleHistoryCatmullRom5(float2 uv, float2 texSize, float2 invTexSize) {
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 f2 = f * f;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f2 * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 tc0 = (texPos1 - 1.0) * invTexSize;
+    float2 tc3 = (texPos1 + 2.0) * invTexSize;
+    float2 tc12 = (texPos1 + offset12) * invTexSize;
+
+    float wt0 = w12.x * w0.y;
+    float wt1 = w0.x * w12.y;
+    float wt2 = w12.x * w12.y;
+    float wt3 = w3.x * w12.y;
+    float wt4 = w12.x * w3.y;
+
+    float3 sum = float3(0.0, 0.0, 0.0);
+    sum += gHistoryHdr.SampleLevel(gLinearClamp, float2(tc12.x, tc0.y),  0.0).rgb * wt0;
+    sum += gHistoryHdr.SampleLevel(gLinearClamp, float2(tc0.x,  tc12.y), 0.0).rgb * wt1;
+    sum += gHistoryHdr.SampleLevel(gLinearClamp, float2(tc12.x, tc12.y), 0.0).rgb * wt2;
+    sum += gHistoryHdr.SampleLevel(gLinearClamp, float2(tc3.x,  tc12.y), 0.0).rgb * wt3;
+    sum += gHistoryHdr.SampleLevel(gLinearClamp, float2(tc12.x, tc3.y),  0.0).rgb * wt4;
+
+    float weightSum = wt0 + wt1 + wt2 + wt3 + wt4;
+    return max(sum / max(weightSum, 1e-5), float3(0.0, 0.0, 0.0));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= uTaa.width || tid.y >= uTaa.height) {
+        return;
+    }
+
+    float4 current = gCurrentHdr.Load(int3(tid.xy, 0));
+    if (current.a < 0.5) {
+        gNextHistoryHdr[tid.xy] = current;
+        gOutDisplay[tid.xy] = float4(saturate(current.rgb), 1.0);
+        return;
+    }
+
+    float2 texSize = float2(float(uTaa.width), float(uTaa.height));
+    float2 invTexSize = 1.0 / texSize;
+    float2 uv = (float2(tid.xy) + 0.5) * invTexSize;
+    float2 motion = gMotion.Load(int3(tid.xy, 0));
+    float2 histUV = uv + motion;
+    float2 depthUV = histUV - (uTaa.jitterUV.xy - uTaa.jitterUV.zw);
+
+    int2 maxPx = int2(int(uTaa.width) - 1, int(uTaa.height) - 1);
+    bool useHistory = (uTaa.reset == 0u) &&
+        !(any(histUV <= 0.0) || any(histUV >= 1.0)) &&
+        !(any(depthUV <= 0.0) || any(depthUV >= 1.0));
+    if (useHistory) {
+        float curD = gDepth.Load(int3(tid.xy, 0));
+        int2 prevPx = clamp(int2(floor(depthUV * texSize)), int2(0, 0), maxPx);
+        float prevD = gPrevDepth.Load(int3(prevPx, 0));
+        if (curD <= 0.0) {
+            // Sky pixel (Reverse-Z clear value is 0.0): reject history if previous pixel had geometry.
+            if (prevD > 1e-5) {
+                useHistory = false;
+            }
+        } else {
+            float2 curNdc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+            float4 worldH = mul(uTaa.invVP, float4(curNdc.x, curNdc.y, curD, 1.0));
+            if (abs(worldH.w) <= 1e-6) {
+                useHistory = false;
+            } else {
+                float4 worldPos = float4(worldH.xyz / worldH.w, 1.0);
+                float4 prevClip = mul(uTaa.prevVP, worldPos);
+                float expectedPrevD = prevClip.z / max(prevClip.w, 1e-6);
+                if (prevClip.w <= 0.0 || abs(prevD - expectedPrevD) / max(expectedPrevD, 1e-4) > 0.02) {
+                    useHistory = false;
+                }
+            }
+        }
+    }
+
+    float3 curRgb = max(current.rgb, float3(0.0, 0.0, 0.0));
+    float3 resolved = curRgb;
+
+    if (useHistory) {
+        // 3x3 neighborhood YCoCg variance clipping (gamma = 1.25).
+        float3 sum = float3(0.0, 0.0, 0.0);
+        float3 sumSq = float3(0.0, 0.0, 0.0);
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                int2 p = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), maxPx);
+                float3 c = rgbToYCoCg(max(gCurrentHdr.Load(int3(p, 0)).rgb, float3(0.0, 0.0, 0.0)));
+                sum += c;
+                sumSq += c * c;
+            }
+        }
+        float3 mu = sum * (1.0 / 9.0);
+        float3 sigma = sqrt(max(sumSq * (1.0 / 9.0) - mu * mu, float3(0.0, 0.0, 0.0)));
+        float3 boxMin = mu - 1.25 * sigma;
+        float3 boxMax = mu + 1.25 * sigma;
+
+        float3 histRgb = sampleHistoryCatmullRom5(histUV, texSize, invTexSize);
+        float3 histClamped = yCoCgToRgb(clamp(rgbToYCoCg(histRgb), boxMin, boxMax));
+        float alpha = lerp(0.08, 0.25, saturate(length(motion) * 40.0));
+        resolved = lerp(histClamped, curRgb, alpha);
+    }
+
+    gNextHistoryHdr[tid.xy] = float4(resolved, 1.0);
+    gOutDisplay[tid.xy] = float4(encodeDisplayColor(resolved), 1.0);
+}

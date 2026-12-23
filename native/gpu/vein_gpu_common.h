@@ -14,6 +14,11 @@
 #define VEIN_SHADOW_MAP_SIZE 2048u
 #define VEIN_PBR_LAYER_COUNT 6u
 #define VEIN_PBR_TEX_SIZE 1024u
+#define VEIN_SCATTER_GRID_DIM 640u
+#define VEIN_SCATTER_THREADGROUPS ((VEIN_SCATTER_GRID_DIM * VEIN_SCATTER_GRID_DIM) / 64u)
+#define VEIN_SCATTER_DEFAULT_CELL_SIZE 0.12f
+#define VEIN_SCATTER_MIN_SPECIES 5u
+#define VEIN_CULL_DYNAMIC_WORK_FLAG 0x80000000u
 
 typedef struct VeinCsmCascades {
     float light_vp[VEIN_CSM_CASCADE_COUNT][16];
@@ -72,6 +77,61 @@ static inline int32_t vein_validate_scene_upload(const VeinSceneUploadDesc *desc
         }
     }
     return 0;
+}
+
+static inline int32_t vein_validate_groundcover_desc(
+    const VeinGroundcoverDesc *desc,
+    uint32_t cluster_count
+) {
+    if (!desc || !desc->terrain_height_normals_rgba32f || !desc->species) {
+        return -1;
+    }
+    if (desc->terrain_res < 2u || desc->terrain_res > 8192u ||
+        !(desc->inv_step > 0.0f) || desc->species_count == 0u ||
+        desc->capacity == 0u || desc->capacity > 0x7FFFFFFFu ||
+        desc->instance_base > desc->capacity || desc->work_base > desc->capacity) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < desc->species_count; ++i) {
+        if (desc->species[i].cluster_count > 0u &&
+            (cluster_count == 0u || desc->species[i].first_cluster >= cluster_count)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline void vein_fill_scatter_uniforms(
+    VeinScatterUniforms *out,
+    const VeinCamera *camera,
+    uint32_t instance_base,
+    uint32_t work_base,
+    uint32_t capacity,
+    uint32_t seed
+) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->frustum_planes, camera->frustum_planes, sizeof(out->frustum_planes));
+    out->camera_and_cell[0] = camera->camera_pos_and_lod_scale[0];
+    out->camera_and_cell[1] = camera->camera_pos_and_lod_scale[1];
+    out->camera_and_cell[2] = camera->camera_pos_and_lod_scale[2];
+    out->camera_and_cell[3] = VEIN_SCATTER_DEFAULT_CELL_SIZE;
+    out->instance_base = instance_base;
+    out->work_base = work_base;
+    out->capacity = capacity;
+    out->seed = seed;
+}
+
+static inline void vein_fill_terrain_meta_uniforms(
+    VeinTerrainMetaUniforms *out,
+    float origin_x,
+    float origin_z,
+    float inv_step,
+    uint32_t terrain_res
+) {
+    out->origin_xz_inv_step_res[0] = origin_x;
+    out->origin_xz_inv_step_res[1] = origin_z;
+    out->origin_xz_inv_step_res[2] = inv_step;
+    out->origin_xz_inv_step_res[3] = (terrain_res > 1u) ? (float)(terrain_res - 1u) : 0.0f;
 }
 
 static inline uint32_t vein_clamp_max_visible_clusters(
@@ -416,6 +476,342 @@ static inline void vein_fill_fallback_pbr_texels(
         normal_rh[i][1] = 128u;
         normal_rh[i][2] = default_rough[i];
         normal_rh[i][3] = 128u;
+    }
+}
+
+// Halton(2, 3) 8-frame sub-pixel jitter in UV units ([-0.5/W, +0.5/W], [-0.5/H, +0.5/H]).
+static inline void vein_halton_jitter_8(
+    uint32_t frame_idx,
+    uint32_t width,
+    uint32_t height,
+    float *out_jx,
+    float *out_jy
+) {
+    static const float halton2[8] = {
+        1.0f / 2.0f,  1.0f / 4.0f,  3.0f / 4.0f,  1.0f / 8.0f,
+        5.0f / 8.0f,  3.0f / 8.0f,  7.0f / 8.0f,  1.0f / 16.0f,
+    };
+    static const float halton3[8] = {
+        1.0f / 3.0f,  2.0f / 3.0f,  1.0f / 9.0f,  4.0f / 9.0f,
+        7.0f / 9.0f,  2.0f / 9.0f,  5.0f / 9.0f,  8.0f / 9.0f,
+    };
+    const uint32_t idx = frame_idx & 7u;
+    const float w = (width > 0u) ? (float)width : 1.0f;
+    const float h = (height > 0u) ? (float)height : 1.0f;
+    if (out_jx) {
+        *out_jx = (halton2[idx] - 0.5f) / w;
+    }
+    if (out_jy) {
+        *out_jy = (halton3[idx] - 0.5f) / h;
+    }
+}
+
+// Apply sub-pixel UV jitter (jx, jy) onto column-major projection matrix proj[2][0] / proj[2][1].
+static inline void vein_apply_taa_jitter_col_major(
+    const float proj[16],
+    float jx,
+    float jy,
+    float out_proj[16]
+) {
+    if (out_proj != proj) {
+        memcpy(out_proj, proj, 16u * sizeof(float));
+    }
+    out_proj[8] -= 2.0f * jx;
+    out_proj[9] += 2.0f * jy;
+}
+
+// Apply sub-pixel UV jitter (jx, jy) directly onto a column-major view-projection matrix.
+static inline void vein_apply_taa_jitter_to_vp_col_major(
+    const float vp[16],
+    float jx,
+    float jy,
+    float out_vp[16]
+) {
+    for (uint32_t col = 0u; col < 4u; ++col) {
+        const float w = vp[col * 4u + 3u];
+        out_vp[col * 4u + 0u] = vp[col * 4u + 0u] + 2.0f * jx * w;
+        out_vp[col * 4u + 1u] = vp[col * 4u + 1u] - 2.0f * jy * w;
+        out_vp[col * 4u + 2u] = vp[col * 4u + 2u];
+        out_vp[col * 4u + 3u] = w;
+    }
+}
+
+// Recover UV jitter (jx, jy) embedded in a column-major view_proj = proj_jittered * view.
+static inline void vein_extract_taa_jitter_col_major(
+    const float view[16],
+    const float view_proj[16],
+    uint32_t width,
+    uint32_t height,
+    float *out_jx,
+    float *out_jy
+) {
+    float jx = 0.0f;
+    float jy = 0.0f;
+    const float cam_b[3] = { view[2], view[6], view[10] };
+    const float b_len_sq = vein_dot3(cam_b, cam_b);
+    if (b_len_sq > 0.9f && b_len_sq < 1.1f && width > 0u && height > 0u) {
+        const float p20 = view_proj[0] * cam_b[0] + view_proj[4] * cam_b[1] + view_proj[8]  * cam_b[2];
+        const float p21 = view_proj[1] * cam_b[0] + view_proj[5] * cam_b[1] + view_proj[9]  * cam_b[2];
+        const float cand_jx = -0.5f * p20;
+        const float cand_jy =  0.5f * p21;
+        if (fabsf(cand_jx) <= 1.0f / (float)width && fabsf(cand_jy) <= 1.0f / (float)height) {
+            jx = cand_jx;
+            jy = cand_jy;
+        }
+    }
+    if (out_jx) *out_jx = jx;
+    if (out_jy) *out_jy = jy;
+}
+
+// Exact 4x4 column-major matrix inversion in double precision (identity fallback if singular).
+static inline int32_t vein_invert_mat4_col_major(const float m[16], float out_inv[16]) {
+    double a[16];
+    for (int i = 0; i < 16; ++i) {
+        a[i] = (double)m[i];
+    }
+
+    double inv[16];
+    inv[0]  =  a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4]  = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8]  =  a[4] * a[9]  * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9]  * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+
+    inv[1]  = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5]  =  a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9]  = -a[0] * a[9]  * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] =  a[0] * a[9]  * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+
+    inv[2]  =  a[1] * a[6]  * a[15] - a[1] * a[7]  * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7]  - a[13] * a[3] * a[6];
+    inv[6]  = -a[0] * a[6]  * a[15] + a[0] * a[7]  * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7]  + a[12] * a[3] * a[6];
+    inv[10] =  a[0] * a[5]  * a[15] - a[0] * a[7]  * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7]  - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5]  * a[14] + a[0] * a[6]  * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6]  + a[12] * a[2] * a[5];
+
+    inv[3]  = -a[1] * a[6]  * a[11] + a[1] * a[7]  * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9]  * a[2] * a[7]  + a[9]  * a[3] * a[6];
+    inv[7]  =  a[0] * a[6]  * a[11] - a[0] * a[7]  * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8]  * a[2] * a[7]  - a[8]  * a[3] * a[6];
+    inv[11] = -a[0] * a[5]  * a[11] + a[0] * a[7]  * a[9]  + a[4] * a[1] * a[11] - a[4] * a[3] * a[9]  - a[8]  * a[1] * a[7]  + a[8]  * a[3] * a[5];
+    inv[15] =  a[0] * a[5]  * a[10] - a[0] * a[6]  * a[9]  - a[4] * a[1] * a[10] + a[4] * a[2] * a[9]  + a[8]  * a[1] * a[6]  - a[8]  * a[2] * a[5];
+
+    double det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (fabs(det) <= 1e-18) {
+        memset(out_inv, 0, 16u * sizeof(float));
+        out_inv[0] = 1.0f;
+        out_inv[5] = 1.0f;
+        out_inv[10] = 1.0f;
+        out_inv[15] = 1.0f;
+        return -1;
+    }
+    double inv_det = 1.0 / det;
+    for (int i = 0; i < 16; ++i) {
+        out_inv[i] = (float)(inv[i] * inv_det);
+    }
+    return 0;
+}
+
+// Shared temporal history state used identically by both Vulkan 1.3 and Metal 3 drivers.
+typedef struct VeinTaaHistoryState {
+    uint32_t history_idx;
+    uint32_t valid;
+    uint32_t frame_index;
+    const void *last_scene;
+    float prev_vp[16];
+    float prev_jitter[2];
+    float prev_wind[4];
+    float prev_time_sec;
+} VeinTaaHistoryState;
+
+static inline void vein_taa_history_reset(VeinTaaHistoryState *st) {
+    st->valid = 0u;
+    st->frame_index = 0u;
+    st->last_scene = NULL;
+}
+
+static inline void vein_fill_taa_uniforms(
+    VeinTaaUniforms *out,
+    const VeinTaaHistoryState *st,
+    const VeinCamera *camera,
+    const float active_vp[16],
+    const float cur_jitter[2],
+    const void *scene_key,
+    uint32_t width,
+    uint32_t height,
+    uint32_t debug_view
+) {
+    memset(out, 0, sizeof(*out));
+    vein_invert_mat4_col_major(active_vp, out->inv_vp);
+
+    float cur_wind[4];
+    vein_resolve_wind(camera, cur_wind);
+
+    const uint32_t reset = (!st->valid || st->last_scene != scene_key || debug_view != 0u) ? 1u : 0u;
+    if (reset) {
+        memcpy(out->prev_vp, active_vp, sizeof(out->prev_vp));
+        out->jitter_uv[0] = cur_jitter[0];
+        out->jitter_uv[1] = cur_jitter[1];
+        out->jitter_uv[2] = cur_jitter[0];
+        out->jitter_uv[3] = cur_jitter[1];
+        memcpy(out->prev_wind, cur_wind, sizeof(out->prev_wind));
+        out->prev_time_sec = camera->time_sec;
+    } else {
+        memcpy(out->prev_vp, st->prev_vp, sizeof(out->prev_vp));
+        out->jitter_uv[0] = cur_jitter[0];
+        out->jitter_uv[1] = cur_jitter[1];
+        out->jitter_uv[2] = st->prev_jitter[0];
+        out->jitter_uv[3] = st->prev_jitter[1];
+        memcpy(out->prev_wind, st->prev_wind, sizeof(out->prev_wind));
+        out->prev_time_sec = st->prev_time_sec;
+    }
+    out->width = width;
+    out->height = height;
+    out->reset = reset;
+}
+
+static inline void vein_taa_history_commit(
+    VeinTaaHistoryState *st,
+    const float active_vp[16],
+    const VeinCamera *camera,
+    const void *scene_key,
+    const float cur_jitter[2],
+    uint32_t debug_view,
+    uint32_t taa_active
+) {
+    if (taa_active && debug_view == 0u) {
+        const uint32_t was_reset = (!st->valid || st->last_scene != scene_key) ? 1u : 0u;
+        st->history_idx ^= 1u;
+        st->valid = 1u;
+        st->frame_index = was_reset ? 1u : (st->frame_index + 1u);
+        st->last_scene = scene_key;
+        memcpy(st->prev_vp, active_vp, sizeof(st->prev_vp));
+        st->prev_jitter[0] = cur_jitter[0];
+        st->prev_jitter[1] = cur_jitter[1];
+        vein_resolve_wind(camera, st->prev_wind);
+        st->prev_time_sec = camera->time_sec;
+    } else {
+        vein_taa_history_reset(st);
+    }
+}
+
+// IEEE-754 binary16 -> binary32 decode for RGBA16F CPU fallback readback.
+static inline float vein_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15u) << 31u;
+    const uint32_t exp = (uint32_t)((h >> 10u) & 0x1Fu);
+    const uint32_t mant = (uint32_t)(h & 0x03FFu);
+    if (exp == 0u) {
+        if (mant == 0u) {
+            uint32_t bits = sign;
+            float out = 0.0f;
+            memcpy(&out, &bits, sizeof(out));
+            return out;
+        }
+        float val = ldexpf((float)mant, -24);
+        return sign ? -val : val;
+    }
+    if (exp == 31u) {
+        return (mant == 0u && sign == 0u) ? 65504.0f : 0.0f;
+    }
+    uint32_t bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline uint16_t vein_f32_to_f16(float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = (int32_t)((bits >> 23u) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp == 128) {
+        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    if (exp > 15) {
+        return (uint16_t)(sign | 0x7BFFu);
+    }
+    if (exp < -14) {
+        if (exp < -24) {
+            return (uint16_t)sign;
+        }
+        mant |= 0x00800000u;
+        const uint32_t shift = (uint32_t)(-14 - exp + 13);
+        const uint32_t sub = (mant + (1u << (shift - 1u))) >> shift;
+        return (uint16_t)(sign | sub);
+    }
+    uint32_t h_exp = (uint32_t)(exp + 15) << 10u;
+    uint32_t h_mant = (mant + 0x00001000u) >> 13u;
+    if (h_mant == 0x0400u) {
+        h_mant = 0u;
+        h_exp += 0x0400u;
+        if (h_exp >= 0x7C00u) {
+            return (uint16_t)(sign | 0x7BFFu);
+        }
+    }
+    return (uint16_t)(sign | h_exp | h_mant);
+}
+
+static inline float vein_clamp01(float x) {
+    return (x < 0.0f) ? 0.0f : ((x > 1.0f) ? 1.0f : x);
+}
+
+static inline float vein_linear_to_srgb_channel(float c) {
+    c = vein_clamp01(c);
+    if (c <= 0.0031308f) {
+        return c * 12.92f;
+    }
+    return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+// Exact C23 mirror of abi.slang agxTonemap(hdr * 1.15) -> linearToSrgb.
+// Used when callers omit optional taa_resolve so legacy 5-shader bundles read back exact AgX sRGB8.
+static inline void vein_convert_hdr16f_to_agx_rgba8(
+    const uint16_t *hdr_rgba16f,
+    uint32_t pixel_count,
+    uint8_t *out_rgba8
+) {
+    for (uint32_t i = 0u; i < pixel_count; ++i) {
+        const float r_raw = vein_f16_to_f32(hdr_rgba16f[i * 4u + 0u]);
+        const float g_raw = vein_f16_to_f32(hdr_rgba16f[i * 4u + 1u]);
+        const float b_raw = vein_f16_to_f32(hdr_rgba16f[i * 4u + 2u]);
+        const float a_raw = vein_f16_to_f32(hdr_rgba16f[i * 4u + 3u]);
+
+        float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+        if (a_raw < 0.5f) {
+            // Debug view passthrough (matches taa_resolve.slang).
+            sr = vein_clamp01(r_raw);
+            sg = vein_clamp01(g_raw);
+            sb = vein_clamp01(b_raw);
+        } else {
+            const float hr = fmaxf(r_raw * 1.15f, 0.0f);
+            const float hg = fmaxf(g_raw * 1.15f, 0.0f);
+            const float hb = fmaxf(b_raw * 1.15f, 0.0f);
+
+            const float in_r = 0.842479f * hr + 0.078434f * hg + 0.079224f * hb;
+            const float in_g = 0.042328f * hr + 0.878469f * hg + 0.079166f * hb;
+            const float in_b = 0.042375f * hr + 0.078434f * hg + 0.879143f * hb;
+
+            const float xr = vein_clamp01((log2f(fmaxf(in_r, 1e-10f)) + 12.47393f) / 16.5f);
+            const float xg = vein_clamp01((log2f(fmaxf(in_g, 1e-10f)) + 12.47393f) / 16.5f);
+            const float xb = vein_clamp01((log2f(fmaxf(in_b, 1e-10f)) + 12.47393f) / 16.5f);
+
+            const float xr2 = xr * xr, xr4 = xr2 * xr2;
+            const float xg2 = xg * xg, xg4 = xg2 * xg2;
+            const float xb2 = xb * xb, xb4 = xb2 * xb2;
+
+            const float yr = 15.5f * xr4 * xr2 - 40.14f * xr4 * xr + 31.96f * xr4 - 6.868f * xr2 * xr + 0.4298f * xr2 + 0.1191f * xr - 0.00232f;
+            const float yg = 15.5f * xg4 * xg2 - 40.14f * xg4 * xg + 31.96f * xg4 - 6.868f * xg2 * xg + 0.4298f * xg2 + 0.1191f * xg - 0.00232f;
+            const float yb = 15.5f * xb4 * xb2 - 40.14f * xb4 * xb + 31.96f * xb4 - 6.868f * xb2 * xb + 0.4298f * xb2 + 0.1191f * xb - 0.00232f;
+
+            const float or_lin = powf(fmaxf( 1.1968790f * yr - 0.0980213f * yg - 0.0990301f * yb, 0.0f), 2.2f);
+            const float og_lin = powf(fmaxf(-0.0528966f * yr + 1.1519027f * yg - 0.0989610f * yb, 0.0f), 2.2f);
+            const float ob_lin = powf(fmaxf(-0.0529707f * yr - 0.0980440f * yg + 1.1510736f * yb, 0.0f), 2.2f);
+
+            sr = vein_linear_to_srgb_channel(or_lin);
+            sg = vein_linear_to_srgb_channel(og_lin);
+            sb = vein_linear_to_srgb_channel(ob_lin);
+        }
+
+        out_rgba8[i * 4u + 0u] = (uint8_t)(sr * 255.0f + 0.5f);
+        out_rgba8[i * 4u + 1u] = (uint8_t)(sg * 255.0f + 0.5f);
+        out_rgba8[i * 4u + 2u] = (uint8_t)(sb * 255.0f + 0.5f);
+        out_rgba8[i * 4u + 3u] = 255u;
     }
 }
 

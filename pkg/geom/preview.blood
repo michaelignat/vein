@@ -35,6 +35,7 @@ struct PreviewCameraBasis {
     aspect: f32
     near: f32
     vp: core.Mat4
+    jitter_uv: core.Vec2
 }
 
 @derive(Copy)
@@ -85,8 +86,13 @@ struct PreviewRasterVert {
     mat_sub: u32
 }
 
+struct PreviewSceneSetup {
+    inst_bounds: Vec<core.Aabb>
+    shadow: PreviewShadowMap
+}
+
 @derive(Copy, Eq)
-struct PreviewBrickOrder {
+struct PreviewSortOrder {
     dist_key: u32
     idx: u32
 }
@@ -211,10 +217,32 @@ priv fn preview_unpack_srgb_tint_ao(word: u32, srgb_lut: [f32]) -> (core.Vec3, f
     )
 }
 
+// Uses core.hash_3d(ix, 0, iz, seed) for exact parity with y = 0 value_noise_3d.
+@inline(always)
+priv fn preview_value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+
+    let v00 = core.hash_to_f32_01(core.hash_3d(ix, 0, iz, seed))
+    let v10 = core.hash_to_f32_01(core.hash_3d(ix + 1, 0, iz, seed))
+    let v01 = core.hash_to_f32_01(core.hash_3d(ix, 0, iz + 1, seed))
+    let v11 = core.hash_to_f32_01(core.hash_3d(ix + 1, 0, iz + 1, seed))
+
+    let nx0 = std.f32.lerp(v00, v10, ux)
+    let nx1 = std.f32.lerp(v01, v11, ux)
+    std.f32.lerp(nx0, nx1, uz)
+}
+
 @inline(always)
 priv fn preview_fbm_2d(x: f32, z: f32, seed: u32) -> f32 {
-    0.65 * value_noise_3d(x, 0.0, z, seed) +
-        0.35 * value_noise_3d(x * 2.13 + 17.3, 0.0, z * 2.13 + 9.7, seed + 31u32)
+    0.65 * preview_value_noise_2d(x, z, seed) +
+        0.35 * preview_value_noise_2d(x * 2.13 + 17.3, z * 2.13 + 9.7, seed + 31u32)
 }
 
 @inline(always)
@@ -230,6 +258,37 @@ priv fn preview_write_rgba(lin: core.Vec3, mut out: Vec<u8>, off: u64) {
     out[off + 1u64] = preview_linear_to_srgb_u8(mapped.y)
     out[off + 2u64] = preview_linear_to_srgb_u8(mapped.z)
     out[off + 3u64] = 255u8
+}
+
+priv fn preview_tonemap_hdr_to_rgba(hdr: [f32], pixel_count: u64, scale: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    for p in 0..pixel_count {
+        let ho = p * 3u64
+        let lin = core.vec3(hdr[ho] * scale, hdr[ho + 1u64] * scale, hdr[ho + 2u64] * scale)
+        preview_write_rgba(lin, mut out, p * 4u64)
+    }
+    out
+}
+
+/// Returns strictly zero-mean centered rotated-grid sub-pixel jitter offsets in UV units
+/// for `sample_idx in 0..n_samples` (`n_samples in 1..=4`).
+priv fn preview_aa_jitter_uv(sample_idx: u32, n_samples: u32, width: u32, height: u32) -> core.Vec2 {
+    if width == 0u32 || height == 0u32 || n_samples <= 1u32 {
+        return core.vec2(0.0, 0.0)
+    }
+    let (ox, oy) = if n_samples == 2u32 {
+        if sample_idx == 0u32 { (-0.25f32, 0.25f32) } else { (0.25f32, -0.25f32) }
+    } else if n_samples == 3u32 {
+        if sample_idx == 0u32 { (-0.25f32, -0.20f32) }
+        else if sample_idx == 1u32 { (0.30f32, -0.10f32) }
+        else { (-0.05f32, 0.30f32) }
+    } else {
+        if sample_idx == 0u32 { (-0.375f32, -0.125f32) }
+        else if sample_idx == 1u32 { (0.125f32, -0.375f32) }
+        else if sample_idx == 2u32 { (-0.125f32, 0.375f32) }
+        else { (0.375f32, 0.125f32) }
+    }
+    core.vec2(ox / width.to_f32(), oy / height.to_f32())
 }
 
 /// Vivid deterministic linear RGB color per meshlet cluster ID for visual cluster inspection.
@@ -250,7 +309,12 @@ priv fn preview_cluster_hash_color(cluster_id: u32) -> core.Vec3 {
     core.vec3(preview_srgb_to_linear(rgb.x), preview_srgb_to_linear(rgb.y), preview_srgb_to_linear(rgb.z))
 }
 
-priv fn preview_make_camera_basis(cam: PreviewCamera, width: u32, height: u32) -> PreviewCameraBasis {
+priv fn preview_make_camera_basis_jittered(
+    cam: PreviewCamera,
+    width: u32,
+    height: u32,
+    jitter_uv: core.Vec2,
+) -> PreviewCameraBasis {
     let aspect = width.to_f32() / height.to_f32()
     let raw_fwd = core.vec3_sub(cam.target, cam.eye)
     let forward = if core.vec3_len_sq(raw_fwd) > 1.0e-12 { core.vec3_normalize(raw_fwd) } else { core.vec3(0.0, 0.0, -1.0) }
@@ -258,14 +322,19 @@ priv fn preview_make_camera_basis(cam: PreviewCamera, width: u32, height: u32) -
     let right = core.vec3_normalize(core.vec3_cross(forward, up_ref))
     let fov = std.f32.clamp(cam.fov_y_rad, 0.05, 2.8)
     let near: f32 = 0.05
+    let proj = core.mat4_apply_taa_jitter(core.mat4_perspective_rh_inf_rev_z(fov, aspect, near), jitter_uv)
     let vp = core.mat4_mul(
-        core.mat4_perspective_rh_inf_rev_z(fov, aspect, near),
+        proj,
         core.mat4_look_at_rh(cam.eye, core.vec3_add(cam.eye, forward), up_ref),
     )
     PreviewCameraBasis {
         eye: cam.eye, forward: forward, right: right, up: core.vec3_cross(right, forward),
-        tan_half_y: std.f32.tan(fov * 0.5), aspect: aspect, near: near, vp: vp,
+        tan_half_y: std.f32.tan(fov * 0.5), aspect: aspect, near: near, vp: vp, jitter_uv: jitter_uv,
     }
+}
+
+priv fn preview_make_camera_basis(cam: PreviewCamera, width: u32, height: u32) -> PreviewCameraBasis {
+    preview_make_camera_basis_jittered(cam, width, height, core.vec2(0.0, 0.0))
 }
 
 priv fn preview_ground_from_aabb(b: core.Aabb, has_asset: bool) -> PreviewGroundBackdrop {
@@ -291,8 +360,8 @@ priv fn preview_default_fog_color(sky_color: core.Vec3) -> core.Vec3 {
 
 @inline(always)
 priv fn preview_pixel_ray_dir(basis: PreviewCameraBasis, px: u32, py: u32, inv_w: f32, inv_h: f32) -> core.Vec3 {
-    let rx = ((px.to_f32() + 0.5) * inv_w * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
-    let ry = (1.0 - (py.to_f32() + 0.5) * inv_h * 2.0) * basis.tan_half_y
+    let rx = (((px.to_f32() + 0.5) * inv_w - basis.jitter_uv.x) * 2.0 - 1.0) * basis.aspect * basis.tan_half_y
+    let ry = (1.0 - ((py.to_f32() + 0.5) * inv_h - basis.jitter_uv.y) * 2.0) * basis.tan_half_y
     core.vec3_normalize(core.vec3(
         basis.forward.x + basis.right.x * rx + basis.up.x * ry,
         basis.forward.y + basis.right.y * rx + basis.up.y * ry,
@@ -352,6 +421,26 @@ priv fn preview_shadow_project(sm: PreviewShadowMap, p: core.Vec3) -> core.Vec3 
         (0.5 - core.vec3_dot(d, sm.up) * sm.inv_span_y) * size_f,
         (sm.max_z - core.vec3_dot(d, sm.sun_dir)) * sm.inv_span_z,
     )
+}
+
+priv fn preview_shadow_intersects_aabb(sm: PreviewShadowMap, wb: core.Aabb) -> bool {
+    if !sm.enabled || !(wb.min.x <= wb.max.x) {
+        return false
+    }
+    let c = core.aabb_center(wb)
+    let d = core.vec3_sub(c, sm.center)
+    let ex = (wb.max.x - wb.min.x) * 0.5
+    let ey = (wb.max.y - wb.min.y) * 0.5
+    let ez = (wb.max.z - wb.min.z) * 0.5
+    let rx = std.f32.abs(sm.right.x) * ex + std.f32.abs(sm.right.y) * ey + std.f32.abs(sm.right.z) * ez
+    let ux = std.f32.abs(sm.up.x) * ex + std.f32.abs(sm.up.y) * ey + std.f32.abs(sm.up.z) * ez
+    let zx = std.f32.abs(sm.sun_dir.x) * ex + std.f32.abs(sm.sun_dir.y) * ey + std.f32.abs(sm.sun_dir.z) * ez
+    let px = core.vec3_dot(d, sm.right)
+    let py = core.vec3_dot(d, sm.up)
+    let pz = core.vec3_dot(d, sm.sun_dir)
+    (std.f32.abs(px) - rx) * sm.inv_span_x <= 0.5 &&
+    (std.f32.abs(py) - ux) * sm.inv_span_y <= 0.5 &&
+    pz + zx >= -sm.max_z
 }
 
 priv fn preview_shadow_rasterize_projected_tri(p0_in: core.Vec3, p1_in: core.Vec3, p2_in: core.Vec3, mut sm: PreviewShadowMap) {
@@ -559,7 +648,7 @@ priv fn preview_eval_background(
                     let sz = hz + ctx.sun_dir.z * ground.foot_r * 0.42
                     0.55 + 0.45 * geom_smoothstep(0.0, 1.0, std.f32.sqrt(sx * sx + sz * sz) / (ground.foot_r * 1.25))
                 }
-                let grain = std.f32.lerp(0.88, 1.12, value_noise_3d(hx * 1.4, 0.0, hz * 1.4, 991u32))
+                let grain = std.f32.lerp(0.88, 1.12, preview_value_noise_2d(hx * 1.4, hz * 1.4, 991u32))
                 let studio_alb = core.vec3(
                     (0.055 + ctx.light.ground_color.x * 0.22) * grain,
                     (0.078 + ctx.light.ground_color.y * 0.24) * grain,
@@ -576,7 +665,7 @@ priv fn preview_eval_background(
     bg
 }
 
-priv fn preview_fill_background(ctx: PreviewRenderContext, ground: PreviewGroundBackdrop, zbuf: [f32], mut out: Vec<u8>) {
+priv fn preview_fill_background_hdr(ctx: PreviewRenderContext, ground: PreviewGroundBackdrop, zbuf: [f32], mut hdr_out: Vec<f32>) {
     let inv_w = 1.0 / ctx.width.to_f32()
     let inv_h = 1.0 / ctx.height.to_f32()
     let w_u64 = ctx.width.to_u64()
@@ -586,7 +675,11 @@ priv fn preview_fill_background(ctx: PreviewRenderContext, ground: PreviewGround
             let pidx = row_idx + px.to_u64()
             if zbuf[pidx] > 0.0 { continue }
             let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
-            preview_write_rgba(preview_eval_background(rd, ctx, ground), mut out, pidx * 4u64)
+            let bg = preview_eval_background(rd, ctx, ground)
+            let ho = pidx * 3u64
+            hdr_out[ho] = bg.x
+            hdr_out[ho + 1u64] = bg.y
+            hdr_out[ho + 2u64] = bg.z
         }
     }
 }
@@ -673,8 +766,8 @@ priv fn preview_moss_height(p: core.Vec3) -> f32 {
 
 @inline(always)
 priv fn preview_duff_height(x: f32, z: f32) -> f32 {
-    let fine_litter = value_noise_3d(x * 1.8 + 3.7, 0.0, z * 1.8 + 11.2, 809u32)
-    let needle_grain = value_noise_3d(x * 5.2 - 7.1, 0.0, z * 5.2 + 2.3, 863u32)
+    let fine_litter = preview_value_noise_2d(x * 1.8 + 3.7, z * 1.8 + 11.2, 809u32)
+    let needle_grain = preview_value_noise_2d(x * 5.2 - 7.1, z * 5.2 + 2.3, 863u32)
     fine_litter * 0.55 + needle_grain * 0.45
 }
 
@@ -758,8 +851,8 @@ priv fn preview_shade_surface(
         f0 = std.f32.lerp(0.040, 0.030, rock_lichen)
     } else if mat_id == core.MAT_TERRAIN {
         let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
-        let fine_litter = value_noise_3d(world_pos.x * 1.8 + 3.7, 0.0, world_pos.z * 1.8 + 11.2, 809u32)
-        let needle_grain = value_noise_3d(world_pos.x * 5.2 - 7.1, 0.0, world_pos.z * 5.2 + 2.3, 863u32)
+        let fine_litter = preview_value_noise_2d(world_pos.x * 1.8 + 3.7, world_pos.z * 1.8 + 11.2, 809u32)
+        let needle_grain = preview_value_noise_2d(world_pos.x * 5.2 - 7.1, world_pos.z * 5.2 + 2.3, 863u32)
         let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, geo_n.y))
         albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
         if bump_fade > 1.0e-3 {
@@ -900,7 +993,7 @@ priv fn preview_rasterize_clipped_tri(
     two_sided: bool,
     cluster_mode: bool,
     ctx: PreviewRenderContext,
-    mut out: Vec<u8>,
+    mut hdr_out: Vec<f32>,
     mut zbuf: Vec<f32>,
 ) {
     let wf = ctx.width.to_f32()
@@ -977,7 +1070,10 @@ priv fn preview_rasterize_clipped_tri(
                         world_pos, normal, albedo, ao, mat_id, mat_sub,
                         allow_two_sided, cluster_mode, ctx,
                     )
-                    preview_write_rgba(lit, mut out, pidx * 4u64)
+                    let ho = pidx * 3u64
+                    hdr_out[ho] = lit.x
+                    hdr_out[ho + 1u64] = lit.y
+                    hdr_out[ho + 2u64] = lit.z
                 }
             }
             e0 += dx0; e1 += dx1; e2 += dx2
@@ -986,25 +1082,12 @@ priv fn preview_rasterize_clipped_tri(
     }
 }
 
-/// Clips a triangle against the near plane (`clip.w >= ctx.basis.near`) in one 4-vertex
-/// Sutherland-Hodgman pass preserving exact per-vertex material & sub-material IDs, then rasterizes.
-priv fn preview_submit_triangle(
+priv fn preview_clip_near_poly(
     v0: PreviewRasterVert,
     v1: PreviewRasterVert,
     v2: PreviewRasterVert,
-    two_sided: bool,
-    cluster_mode: bool,
-    ctx: PreviewRenderContext,
-    mut out: Vec<u8>,
-    mut zbuf: Vec<f32>,
-) {
-    let near = ctx.basis.near
-    if v0.clip.w >= near && v1.clip.w >= near && v2.clip.w >= near {
-        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, ctx, mut out, mut zbuf)
-        return
-    }
-    if v0.clip.w < near && v1.clip.w < near && v2.clip.w < near { return }
-
+    near: f32,
+) -> ([PreviewRasterVert; 4], u64) {
     let inp: [PreviewRasterVert; 3] = [v0, v1, v2]
     let poly: [PreviewRasterVert; 4] = [v0, v0, v0, v0]
     let n_out: u64 = 0u64
@@ -1024,11 +1107,35 @@ priv fn preview_submit_triangle(
         prev = curr
         prev_in = curr_in
     }
+    (poly, n_out)
+}
+
+/// Clips a triangle against the near plane (`clip.w >= ctx.basis.near`) in one 4-vertex
+/// Sutherland-Hodgman pass preserving exact per-vertex material & sub-material IDs, then rasterizes
+/// linear HDR radiance into `hdr_out`.
+priv fn preview_submit_triangle(
+    v0: PreviewRasterVert,
+    v1: PreviewRasterVert,
+    v2: PreviewRasterVert,
+    two_sided: bool,
+    cluster_mode: bool,
+    ctx: PreviewRenderContext,
+    mut hdr_out: Vec<f32>,
+    mut zbuf: Vec<f32>,
+) {
+    let near = ctx.basis.near
+    if v0.clip.w >= near && v1.clip.w >= near && v2.clip.w >= near {
+        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
+        return
+    }
+    if v0.clip.w < near && v1.clip.w < near && v2.clip.w < near { return }
+
+    let (poly, n_out) = preview_clip_near_poly(v0, v1, v2, near)
     if n_out >= 3u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, ctx, mut out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
     }
     if n_out == 4u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, ctx, mut out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
     }
 }
 
@@ -1080,17 +1187,12 @@ priv fn preview_shadow_rasterize_mesh_instance(mesh: RawMesh, inst: PreviewInsta
     }
 }
 
-priv fn preview_rasterize_mesh_instance(
+priv fn preview_transform_mesh_verts(
     mesh: RawMesh,
     inst: PreviewInstance,
     ctx: PreviewRenderContext,
-    mut out: Vec<u8>,
-    mut zbuf: Vec<f32>,
-) {
+) -> Vec<PreviewRasterVert> {
     let n_verts = mesh.positions.len()
-    if n_verts == 0u64 || mesh.indices.len() < 3u64 {
-        return
-    }
     let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
     let inv_sx = if std.f32.abs(inst.scale.x) > 1.0e-5 { 1.0 / inst.scale.x } else { 1.0 }
     let inv_sy = if std.f32.abs(inst.scale.y) > 1.0e-5 { 1.0 / inst.scale.y } else { 1.0 }
@@ -1111,7 +1213,21 @@ priv fn preview_rasterize_mesh_instance(
             world_pos: wp, normal: wn, albedo: albedo, ao: ao, mat_id: mat_id, mat_sub: mat_sub,
         })
     }
+    verts
+}
 
+priv fn preview_rasterize_mesh_instance(
+    mesh: RawMesh,
+    inst: PreviewInstance,
+    ctx: PreviewRenderContext,
+    mut hdr_out: Vec<f32>,
+    mut zbuf: Vec<f32>,
+) {
+    let n_verts = mesh.positions.len()
+    if n_verts == 0u64 || mesh.indices.len() < 3u64 {
+        return
+    }
+    let verts = preview_transform_mesh_verts(mesh, inst, ctx)
     let flip_winding = inst.scale.x * inst.scale.y * inst.scale.z < 0.0
     for t in 0..(mesh.indices.len() / 3u64) {
         let i0 = mesh.indices[t * 3u64].to_u64()
@@ -1119,9 +1235,9 @@ priv fn preview_rasterize_mesh_instance(
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
         if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
         if flip_winding {
-            preview_submit_triangle(verts[i0], verts[i2], verts[i1], mesh.two_sided, false, ctx, mut out, mut zbuf)
+            preview_submit_triangle(verts[i0], verts[i2], verts[i1], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf)
         } else {
-            preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut out, mut zbuf)
+            preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf)
         }
     }
 }
@@ -1196,28 +1312,20 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
         srgb_lut: preview_build_srgb_lut(),
     }
     let pixel_count = width.to_u64() * height.to_u64()
-    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
-    preview_rasterize_mesh_instance(mesh, ident, ctx, mut out, mut zbuf)
-    preview_fill_background(ctx, preview_ground_from_aabb(bounds_box, has_asset), zbuf, mut out)
-    out
+    preview_rasterize_mesh_instance(mesh, ident, ctx, mut hdr, mut zbuf)
+    preview_fill_background_hdr(ctx, preview_ground_from_aabb(bounds_box, has_asset), zbuf, mut hdr)
+    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
 }
 
-/// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
-/// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
-/// GGX microfacet shading + backlit foliage SSS, and seamless Henyey-Greenstein Mie height fog.
-pub fn render_scene_preview(
+priv fn preview_prepare_scene_setup(
     meshes: [RawMesh],
     instances: [PreviewInstance],
     cam: PreviewCamera,
-    light: PreviewLight,
-    fog_color: core.Vec3,
-    ground_y: f32,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    if width == 0u32 || height == 0u32 { return [] }
-    let basis = preview_make_camera_basis(cam, width, height)
+    basis: PreviewCameraBasis,
+    sun_dir: core.Vec3,
+) -> PreviewSceneSetup {
     let n_meshes = meshes.len()
     let mesh_bounds: Vec<core.Aabb> = Vec.with_capacity(n_meshes)
     for m in 0..n_meshes {
@@ -1284,22 +1392,74 @@ pub fn render_scene_preview(
         }
     }
 
-    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
     let fit_bounds = if shadow_bounds.min.x <= shadow_bounds.max.x { shadow_bounds } else { scene_bounds }
     let shadow = if has_geo {
         preview_shadow_map_new(fit_bounds, sun_dir, 512u32, 1.04)
     } else {
         preview_shadow_map_disabled()
     }
+    let min_caster_r_sq: f32 = 0.45 * 0.45
     for i in 0..n_inst {
         let mi = instances[i].mesh_index.to_u64()
-        if mi < n_meshes {
-            preview_shadow_rasterize_mesh_instance(meshes[mi], instances[i], mut shadow)
+        if mi >= n_meshes { continue }
+        let wb = inst_bounds[i]
+        if !(wb.min.x <= wb.max.x) { continue }
+        let hx = (wb.max.x - wb.min.x) * 0.5
+        let hy = (wb.max.y - wb.min.y) * 0.5
+        let hz = (wb.max.z - wb.min.z) * 0.5
+        if hx * hx + hy * hy + hz * hz < min_caster_r_sq { continue }
+        if !preview_shadow_intersects_aabb(shadow, wb) { continue }
+        preview_shadow_rasterize_mesh_instance(meshes[mi], instances[i], mut shadow)
+    }
+    PreviewSceneSetup { inst_bounds: inst_bounds, shadow: shadow }
+}
+
+priv fn preview_collect_visible_instances(
+    instances: [PreviewInstance],
+    inst_bounds: [core.Aabb],
+    n_meshes: u64,
+    frustum: core.Frustum,
+    eye: core.Vec3,
+) -> Vec<u64> {
+    let n_inst = instances.len()
+    let order: Vec<PreviewSortOrder> = Vec.with_capacity(n_inst)
+    for i in 0..n_inst {
+        let mi = instances[i].mesh_index.to_u64()
+        if mi >= n_meshes { continue }
+        let wb = inst_bounds[i]
+        if wb.min.x <= wb.max.x && core.frustum_intersects_aabb(frustum, wb) {
+            let d2 = std.f32.max(core.vec3_len_sq(core.vec3_sub(core.aabb_center(wb), eye)), 0.0)
+            order.push(PreviewSortOrder { dist_key: std.f32.to_bits(d2), idx: i.to_u32() })
         }
     }
+    std.sort.sort_by_key(mut order) { e => e.dist_key }
+    let draw_indices: Vec<u64> = Vec.with_capacity(order.len())
+    for k in 0..order.len() {
+        draw_indices.push(order[k].idx.to_u64())
+    }
+    draw_indices
+}
+
+/// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
+/// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
+/// GGX microfacet shading + backlit foliage SSS, and seamless Henyey-Greenstein Mie height fog.
+pub fn render_scene_preview(
+    meshes: [RawMesh],
+    instances: [PreviewInstance],
+    cam: PreviewCamera,
+    light: PreviewLight,
+    fog_color: core.Vec3,
+    ground_y: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let setup = preview_prepare_scene_setup(meshes, instances, cam, basis, sun_dir)
 
     let ctx = PreviewRenderContext {
-        basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
+        basis: basis, sun_dir: sun_dir, light: light, shadow: setup.shadow,
         fog_color: fog_color,
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
@@ -1307,38 +1467,95 @@ pub fn render_scene_preview(
         srgb_lut: preview_build_srgb_lut(),
     }
     let pixel_count = width.to_u64() * height.to_u64()
-    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
 
     let frustum = core.frustum_from_vp_rev_z(ctx.basis.vp)
-    let draw_indices: Vec<u64> = Vec.with_capacity(n_inst)
-    let draw_dists: Vec<f32> = Vec.with_capacity(n_inst)
-    for i in 0..n_inst {
-        let mi = instances[i].mesh_index.to_u64()
-        if mi >= n_meshes { continue }
-        let wb = inst_bounds[i]
-        if wb.min.x <= wb.max.x && core.frustum_intersects_aabb(frustum, wb) {
-            let d2 = core.vec3_len_sq(core.vec3_sub(core.aabb_center(wb), ctx.basis.eye))
-            let j = draw_indices.len()
-            draw_indices.push(i)
-            draw_dists.push(d2)
-            while j > 0u64 && draw_dists[j - 1u64] > d2 {
-                draw_indices[j] = draw_indices[j - 1u64]
-                draw_dists[j] = draw_dists[j - 1u64]
-                j -= 1u64
-            }
-            draw_indices[j] = i
-            draw_dists[j] = d2
-        }
-    }
+    let draw_indices = preview_collect_visible_instances(instances, setup.inst_bounds, meshes.len(), frustum, ctx.basis.eye)
     for di in 0..draw_indices.len() {
         let i = draw_indices[di]
         let mi = instances[i].mesh_index.to_u64()
-        preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut out, mut zbuf)
+        preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut hdr, mut zbuf)
     }
-    preview_fill_background(ctx, no_disc, zbuf, mut out)
-    out
+    preview_fill_background_hdr(ctx, no_disc, zbuf, mut hdr)
+    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
+}
+
+/// Renders a multi-instance scene with zero-mean centered rotated-grid sub-pixel anti-aliasing
+/// (`samples` clamped to `1..=4`). Reuses a single 512x512 shadow map across all sub-pixel
+/// passes, accumulates linear-HDR radiance per sample, and applies AgX + IEC sRGB once at the end.
+pub fn render_scene_preview_aa(
+    meshes: [RawMesh],
+    instances: [PreviewInstance],
+    cam: PreviewCamera,
+    light: PreviewLight,
+    fog_color: core.Vec3,
+    ground_y: f32,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> Vec<u8> {
+    if width == 0u32 || height == 0u32 { return [] }
+    let n_samples = if samples <= 1u32 { 1u32 } else if samples > 4u32 { 4u32 } else { samples }
+    if n_samples == 1u32 {
+        return render_scene_preview(meshes, instances, cam, light, fog_color, ground_y, width, height)
+    }
+
+    let base_basis = preview_make_camera_basis(cam, width, height)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+    let setup = preview_prepare_scene_setup(meshes, instances, cam, base_basis, sun_dir)
+    let ctx = PreviewRenderContext {
+        basis: base_basis, sun_dir: sun_dir, light: light, shadow: setup.shadow,
+        fog_color: fog_color,
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(base_basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        width: width, height: height,
+        srgb_lut: preview_build_srgb_lut(),
+    }
+
+    let pixel_count = width.to_u64() * height.to_u64()
+    let accum_hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
+    let sample_hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
+    let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
+    let inv_w = 1.0 / width.to_f32()
+    let inv_h = 1.0 / height.to_f32()
+    let w_u64 = width.to_u64()
+    let n_meshes = meshes.len()
+
+    for s in 0u32..n_samples {
+        let jitter_uv = preview_aa_jitter_uv(s, n_samples, width, height)
+        ctx.basis = preview_make_camera_basis_jittered(cam, width, height, jitter_uv)
+        let frustum = core.frustum_from_vp_rev_z(ctx.basis.vp)
+        let draw_indices = preview_collect_visible_instances(instances, setup.inst_bounds, n_meshes, frustum, ctx.basis.eye)
+        for di in 0..draw_indices.len() {
+            let i = draw_indices[di]
+            let mi = instances[i].mesh_index.to_u64()
+            preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut sample_hdr, mut zbuf)
+        }
+        for py in 0..height {
+            let row_idx = py.to_u64() * w_u64
+            for px in 0..width {
+                let pidx = row_idx + px.to_u64()
+                let ho = pidx * 3u64
+                if zbuf[pidx] > 0.0 {
+                    accum_hdr[ho] += sample_hdr[ho]
+                    accum_hdr[ho + 1u64] += sample_hdr[ho + 1u64]
+                    accum_hdr[ho + 2u64] += sample_hdr[ho + 2u64]
+                    zbuf[pidx] = 0.0
+                } else {
+                    let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
+                    let bg = preview_eval_background(rd, ctx, no_disc)
+                    accum_hdr[ho] += bg.x
+                    accum_hdr[ho + 1u64] += bg.y
+                    accum_hdr[ho + 2u64] += bg.z
+                }
+            }
+        }
+    }
+
+    preview_tonemap_hdr_to_rgba(accum_hdr, pixel_count, 1.0 / n_samples.to_f32())
 }
 
 /// Renders a cooked 64v/124t meshlet `CookedMesh` directly from 24-byte `ClusterVertex`
@@ -1397,7 +1614,7 @@ pub fn render_cooked_mesh_preview(
         srgb_lut: preview_build_srgb_lut(),
     }
     let pixel_count = width.to_u64() * height.to_u64()
-    let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
+    let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
 
     let raster_verts: Vec<PreviewRasterVert> = Vec.with_capacity(64u64)
@@ -1417,11 +1634,11 @@ pub fn render_cooked_mesh_preview(
             let v2 = raster_verts[tri_buf[t * 3u64 + 2u64].to_u64()]
             let two_sided = preview_is_foliage_mat(v0.mat_id) ||
                 preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
-            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, ctx, mut out, mut zbuf)
+            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, ctx, mut hdr, mut zbuf)
         }
     }
-    preview_fill_background(ctx, preview_ground_from_aabb(box_all, has_asset), zbuf, mut out)
-    out
+    preview_fill_background_hdr(ctx, preview_ground_from_aabb(box_all, has_asset), zbuf, mut hdr)
+    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
 }
 
 // ============================================================================
@@ -1546,7 +1763,7 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
     let sun_dir = preview_normalize_sun_dir(light.sun_dir)
     let srgb_lut = preview_build_srgb_lut()
     let vox_box = core.aabb_empty()
-    let order: Vec<PreviewBrickOrder> = Vec.with_capacity(vox.bricks.len())
+    let order: Vec<PreviewSortOrder> = Vec.with_capacity(vox.bricks.len())
     for bi in 0..vox.bricks.len() {
         let b = vox.bricks[bi]
         let span = b.voxel_size * 4.0
@@ -1554,7 +1771,7 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
         let bmax = core.vec3(b.origin_x + span, b.origin_y + span, b.origin_z + span)
         vox_box = core.aabb_expand_point(core.aabb_expand_point(vox_box, bmin), bmax)
         let center = core.vec3(b.origin_x + span * 0.5, b.origin_y + span * 0.5, b.origin_z + span * 0.5)
-        order.push(PreviewBrickOrder { dist_key: std.f32.to_bits(core.vec3_len_sq(core.vec3_sub(center, basis.eye))), idx: bi.to_u32() })
+        order.push(PreviewSortOrder { dist_key: std.f32.to_bits(core.vec3_len_sq(core.vec3_sub(center, basis.eye))), idx: bi.to_u32() })
     }
     std.sort.sort_by_key(mut order) { e => e.dist_key }
 

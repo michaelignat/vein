@@ -78,6 +78,39 @@ public struct VisibleCluster {
     public uint clusterIndex;
 };
 
+// 8 bytes
+public struct CullWorkItem {
+    public uint instanceIndex;
+    public uint clusterIndex;
+};
+
+// 128 bytes — GPU-driven groundcover scatter uniforms
+public struct ScatterUniforms {
+    public float4 frustumPlanes[6]; //   0 (96B)
+    public float4 cameraAndCell;    //  96 (16B) xyz = camera world pos, w = cellSize
+    public uint instanceBase;       // 112 (4B)
+    public uint workBase;           // 116 (4B)
+    public uint capacity;           // 120 (4B)
+    public uint seed;               // 124 (4B)
+};
+
+// 16 bytes — terrain height/normal texture metadata
+public struct TerrainMetaUniforms {
+    public float4 originXZ_invStep_res; // 0 (16B) xy = originXZ, z = invStep, w = gridRes
+};
+
+// 176 bytes — TAA & motion vector uniforms
+public struct TaaUniforms {
+    public column_major float4x4 invVP;  //   0 (64B)
+    public column_major float4x4 prevVP; //  64 (64B)
+    public float4 jitterUV;              // 128 (16B) xy = cur jitter UV, zw = prev jitter UV
+    public float4 prevWind;              // 144 (16B)
+    public float prevTimeSec;            // 160 (4B)
+    public uint width;                   // 164 (4B)
+    public uint height;                  // 168 (4B)
+    public uint reset;                   // 172 (4B)
+};
+
 // 12 bytes
 public struct DispatchIndirectArgs {
     public uint x;
@@ -108,6 +141,18 @@ public float2 unpackSnorm16x2(uint word) {
     int lo = int(word << 16) >> 16;
     int hi = int(word) >> 16;
     return clamp(float2(float(lo), float(hi)) / 32767.0, -1.0, 1.0);
+}
+
+public uint packSnorm16x2(float a, float b) {
+    int ia = int(round(clamp(a, -1.0, 1.0) * 32767.0));
+    int ib = int(round(clamp(b, -1.0, 1.0) * 32767.0));
+    return (uint(ia) & 0xFFFFu) | ((uint(ib) & 0xFFFFu) << 16u);
+}
+
+public uint2 packQuatSnorm16(float4 q) {
+    float lenSq = dot(q, q);
+    float4 n = (lenSq > 1e-8) ? (q * rsqrt(lenSq)) : float4(0.0, 0.0, 0.0, 1.0);
+    return uint2(packSnorm16x2(n.x, n.y), packSnorm16x2(n.z, n.w));
 }
 
 // Cigolle octahedral SNORM16x2 unit normal decode (exact match to core.unpack_normal_oct16).
@@ -256,6 +301,10 @@ public float3 linearToSrgb(float3 x) {
     float3 lo = c * 12.92;
     float3 hi = 1.055 * pow(max(c, float3(0.0, 0.0, 0.0)), float3(1.0 / 2.4)) - 0.055;
     return select(c <= 0.0031308, lo, hi);
+}
+
+public float3 encodeDisplayColor(float3 hdr) {
+    return linearToSrgb(agxTonemap(hdr * 1.15));
 }
 
 public float4 decodeQuatSnorm16(uint rotXY, uint rotZW) {

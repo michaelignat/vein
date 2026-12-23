@@ -510,6 +510,127 @@ test "negative-scale instance preserves front-facing winding and NaN triangle is
     assert preview_test_all_alpha_opaque(nan_img)
 }
 
+test "render_scene_preview_aa smooths diagonal silhouette edges and matches 1-sample on flat solid regions" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.0, 3.0),
+        target: core.vec3(0.0, 1.5, 0.0),
+        fov_y_rad: 0.72,
+    }
+    let light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.15, 0.25, 0.95)),
+        sun_color: core.vec3(2.4, 2.2, 1.9),
+        sky_color: core.vec3(0.75, 0.85, 0.98),
+        ground_color: core.vec3(0.20, 0.25, 0.18),
+    }
+    let fog = core.vec3(0.72, 0.80, 0.92)
+
+    // MAT_CHARACTER has no world-space procedural noise, producing a clean flat solid interior.
+    // Diagonal dark quad framed against upper sky creates crisp slanted edges for sub-pixel AA.
+    let tint = core.pack_tint_ao(26u8, 42u8, 22u8, 255u8)
+    let mw = core.pack_material_wind(core.MAT_CHARACTER, 0u32, 0u8, 0u8)
+    let diamond = RawMesh {
+        positions: [
+            core.vec3(0.0, 0.65, 0.0),
+            core.vec3(0.85, 1.5, 0.0),
+            core.vec3(0.0, 2.35, 0.0),
+            core.vec3(-0.85, 1.5, 0.0),
+        ],
+        normals: [
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: false,
+    }
+    let meshes: Vec<RawMesh> = [diamond]
+    let instances: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let empty_inst: Vec<PreviewInstance> = []
+
+    // Zero-dimension guard returns empty cleanly, and samples <= 1 matches render_scene_preview byte-for-byte.
+    assert render_scene_preview_aa(meshes, instances, cam, light, fog, -2.0, 0u32, h, 2u32).len() == 0u64
+    let bg_only = render_scene_preview(meshes, empty_inst, cam, light, fog, -2.0, w, h)
+    let img_1 = render_scene_preview(meshes, instances, cam, light, fog, -2.0, w, h)
+    let img_aa1 = render_scene_preview_aa(meshes, instances, cam, light, fog, -2.0, w, h, 1u32)
+    assert preview_test_count_diff_pixels(img_1, img_aa1) == 0u64
+
+    let img_aa2 = render_scene_preview_aa(meshes, instances, cam, light, fog, -2.0, w, h, 2u32)
+    let img_aa4 = render_scene_preview_aa(meshes, instances, cam, light, fog, -2.0, w, h, 8u32)
+    assert img_aa2.len() == w.to_u64() * h.to_u64() * 4u64
+    assert img_aa4.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(img_aa2)
+    assert preview_test_all_alpha_opaque(img_aa4)
+
+    // Flat solid interior around the center matches 1-sample output within <= 1 LSB.
+    for py in 28u32..36u32 {
+        for px in 28u32..36u32 {
+            let off = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+            let dr = std.i32.abs(img_aa2[off].to_i32() - img_1[off].to_i32())
+            let dg = std.i32.abs(img_aa2[off + 1u64].to_i32() - img_1[off + 1u64].to_i32())
+            let db = std.i32.abs(img_aa2[off + 2u64].to_i32() - img_1[off + 2u64].to_i32())
+            assert dr <= 1 && dg <= 1 && db <= 1
+        }
+    }
+
+    // Diagonal silhouette edges must produce intermediate blended pixels strictly between dark quad and local sky.
+    let quad_luma = preview_test_pixel_luma(img_1, w, 32u32, 32u32)
+    let sky_luma = preview_test_pixel_luma(bg_only, w, 32u32, 32u32)
+    assert sky_luma > quad_luma + 50u8
+    let mid_aa1: u64 = 0u64
+    let mid_aa2: u64 = 0u64
+    let mid_aa4: u64 = 0u64
+    for py in 4u32..60u32 {
+        for px in 4u32..60u32 {
+            let bg_l = preview_test_pixel_luma(bg_only, w, px, py)
+            if bg_l <= quad_luma + 30u8 { continue }
+            let lo_mid = quad_luma + 12u8
+            let hi_mid = bg_l - 12u8
+            let l1 = preview_test_pixel_luma(img_1, w, px, py)
+            let l2 = preview_test_pixel_luma(img_aa2, w, px, py)
+            let l4 = preview_test_pixel_luma(img_aa4, w, px, py)
+            if l1 > lo_mid && l1 < hi_mid { mid_aa1 += 1u64 }
+            if l2 > lo_mid && l2 < hi_mid { mid_aa2 += 1u64 }
+            if l4 > lo_mid && l4 < hi_mid { mid_aa4 += 1u64 }
+        }
+    }
+    assert mid_aa1 == 0u64
+    assert mid_aa2 >= 12u64
+    assert mid_aa4 >= 12u64
+    assert preview_test_count_diff_pixels(img_aa2, img_aa4) > 0u64
+}
+
+test "preview_aa_jitter_uv is strictly zero-mean for 1..=4 samples and shadow AABB culls outside casters" {
+    for n_s in 1u32..5u32 {
+        let sx: f32 = 0.0
+        let sy: f32 = 0.0
+        for i in 0u32..n_s {
+            let j = preview_aa_jitter_uv(i, n_s, 100u32, 50u32)
+            assert std.f32.abs(j.x) <= 0.5 / 100.0
+            assert std.f32.abs(j.y) <= 0.5 / 50.0
+            sx += j.x
+            sy += j.y
+        }
+        assert std.f32.abs(sx) < 1.0e-6
+        assert std.f32.abs(sy) < 1.0e-6
+    }
+
+    let focus = core.Aabb { min: core.vec3(-10.0, 0.0, -10.0), max: core.vec3(10.0, 10.0, 10.0) }
+    let sm = preview_shadow_map_new(focus, core.vec3(0.0, 1.0, 0.0), 128u32, 1.0)
+    let inside = core.Aabb { min: core.vec3(-1.0, 1.0, -1.0), max: core.vec3(1.0, 3.0, 1.0) }
+    let outside = core.Aabb { min: core.vec3(40.0, 0.0, 40.0), max: core.vec3(45.0, 8.0, 45.0) }
+    let sunward = core.Aabb { min: core.vec3(-2.0, 18.0, -2.0), max: core.vec3(2.0, 22.0, 2.0) }
+    assert preview_shadow_intersects_aabb(sm, inside)
+    assert !preview_shadow_intersects_aabb(sm, outside)
+    assert preview_shadow_intersects_aabb(sm, sunward)
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

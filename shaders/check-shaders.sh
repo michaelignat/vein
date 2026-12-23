@@ -26,7 +26,7 @@ compile_pair() {
     -o "$OUT/${tag}.metal"
 }
 
-echo "Compiling all 8 Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
+echo "Compiling all 10 Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
 compile_pair "hiz_reduce.slang" "hizReduceMinMain" "compute" "hiz"
 compile_pair "cull_clusters.slang" "cullClustersMain" "compute" "cull"
 compile_pair "vis_meshlet.slang" "visMeshletMain" "mesh" "vis_mesh"
@@ -35,10 +35,12 @@ compile_pair "shadow_meshlet.slang" "shadowMeshletMain" "mesh" "shadow_mesh"
 compile_pair "synth_pbr_textures.slang" "synthPbrMain" "compute" "synth_pbr"
 compile_pair "vox_raymarch.slang" "voxRaymarchMain" "compute" "vox"
 compile_pair "shade_visibility.slang" "shadeVisibilityMain" "compute" "shade"
+compile_pair "scatter_groundcover.slang" "scatterGroundcoverMain" "compute" "scatter"
+compile_pair "taa_resolve.slang" "taaResolveMain" "compute" "taa"
 
-# Verify reflection strides, uniform layouts, matrix layout, and exact SPIR-V + Metal 3 binding slots.
+# Verify reflection strides, uniform layouts, matrix layout, SPIR-V capabilities, and exact SPIR-V + Metal 3 binding slots.
 python3 - "$OUT" <<'PY'
-import json, os, sys
+import json, os, struct, sys
 
 out = sys.argv[1]
 
@@ -78,37 +80,58 @@ expected_vox = {
     }),
 }
 
-expected_uniforms = {
-    "hiz": ("uHiZ", 16, {
+expected_scatter = {
+    "gInstancesOut": expected_cull["gInstances"],
+    "gWorkOut": (8, {"instanceIndex": 0, "clusterIndex": 4}),
+    "gCullDispatchArgs": (12, {"x": 0, "y": 4, "z": 8}),
+}
+
+expected_uniforms = [
+    ("hiz", "uHiZ", 16, {
         "srcWidth": 0, "srcHeight": 4, "dstWidth": 8, "dstHeight": 12,
     }),
-    "cull": ("uCull", 224, {
+    ("cull", "uCull", 224, {
         "view": 0, "frustumPlanes": 64, "cameraPosAndLodScale": 160, "projParams": 176,
         "workItemCount": 192, "maxVisibleClusters": 196, "hizWidth": 200, "hizHeight": 204,
         "hizMipCount": 208, "enableHiZ": 212, "emitIndexedFallback": 216, "disableNormalCone": 220,
     }),
-    "vis_mesh": ("uView", 112, {
+    ("vis_mesh", "uView", 112, {
         "viewProj": 0, "visibleClusterCount": 64, "visPad0": 68, "visPad1": 72, "visPad2": 76,
         "windDirAndStrength": 80, "timeSec": 96, "pad0": 100, "pad1": 104, "pad2": 108,
     }),
-    "shadow_mesh": ("uView", 112, {
+    ("shadow_mesh", "uView", 112, {
         "viewProj": 0, "visibleClusterCount": 64, "visPad0": 68, "visPad1": 72, "visPad2": 76,
         "windDirAndStrength": 80, "timeSec": 96, "pad0": 100, "pad1": 104, "pad2": 108,
     }),
-    "synth_pbr": ("uSynth", 16, {
+    ("synth_pbr", "uSynth", 16, {
         "texSize": 0, "layerCount": 4, "pad0": 8, "pad1": 12,
     }),
-    "shade": ("uShade", 384, {
+    ("shade", "uShade", 384, {
         "viewProj": 0, "sunDirAndIntensity": 64, "skyColorAndAmbient": 80,
         "cameraPosAndTime": 96, "windDirAndStrength": 112, "fogColorAndGroundY": 128,
         "screenWidth": 144, "screenHeight": 148, "debugView": 152, "nearPlane": 156,
         "lightVP": 160, "cascadeSplits": 352, "cascadeTexelDepthScale": 368,
     }),
-    "vox": ("uVox", 112, {
+    ("shade", "uTaa", 176, {
+        "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
+        "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
+    }),
+    ("vox", "uVox", 112, {
         "invViewProj": 0, "cameraPos": 64, "sunDir": 80,
         "screenWidth": 96, "screenHeight": 100, "brickCount": 104, "pad0": 108,
     }),
-}
+    ("scatter", "uScatter", 128, {
+        "frustumPlanes": 0, "cameraAndCell": 96,
+        "instanceBase": 112, "workBase": 116, "capacity": 120, "seed": 124,
+    }),
+    ("scatter", "uTerrainMeta", 16, {
+        "originXZ_invStep_res": 0,
+    }),
+    ("taa", "uTaa", 176, {
+        "invVP": 0, "prevVP": 64, "jitterUV": 128, "prevWind": 144,
+        "prevTimeSec": 160, "width": 164, "height": 168, "reset": 172,
+    }),
+]
 
 # Exact Vulkan SPIR-V descriptor bindings (matching native/gpu/vein_vulkan.c).
 expected_spv_bindings = {
@@ -127,6 +150,7 @@ expected_spv_bindings = {
         "gMeshDispatchArgs": ("descriptorTableSlot", 6),
         "gIndexedFallbackArgs": ("descriptorTableSlot", 7),
         "gRawCounter": ("descriptorTableSlot", 8),
+        "gScatterCounters": ("descriptorTableSlot", 9),
     },
     "vis_mesh": {
         "uView": ("descriptorTableSlot", 0),
@@ -164,6 +188,8 @@ expected_spv_bindings = {
         "gAlbedoAO": ("descriptorTableSlot", 11),
         "gNormalRH": ("descriptorTableSlot", 12),
         "gMaterialSampler": ("descriptorTableSlot", 13),
+        "gMotion": ("descriptorTableSlot", 14),
+        "uTaa": ("descriptorTableSlot", 15),
     },
     "vox": {
         "uVox": ("descriptorTableSlot", 0),
@@ -171,6 +197,27 @@ expected_spv_bindings = {
         "gVoxelAttrs": ("descriptorTableSlot", 2),
         "gDepth": ("descriptorTableSlot", 3),
         "gOutColor": ("descriptorTableSlot", 4),
+    },
+    "scatter": {
+        "uScatter": ("descriptorTableSlot", 0),
+        "gTerrainField": ("descriptorTableSlot", 1),
+        "gSpecies": ("descriptorTableSlot", 2),
+        "gInstancesOut": ("descriptorTableSlot", 3),
+        "gWorkOut": ("descriptorTableSlot", 4),
+        "gCullDispatchArgs": ("descriptorTableSlot", 5),
+        "gCounters": ("descriptorTableSlot", 6),
+        "uTerrainMeta": ("descriptorTableSlot", 7),
+    },
+    "taa": {
+        "uTaa": ("descriptorTableSlot", 0),
+        "gCurrentHdr": ("descriptorTableSlot", 1),
+        "gHistoryHdr": ("descriptorTableSlot", 2),
+        "gDepth": ("descriptorTableSlot", 3),
+        "gMotion": ("descriptorTableSlot", 4),
+        "gLinearClamp": ("descriptorTableSlot", 5),
+        "gNextHistoryHdr": ("descriptorTableSlot", 6),
+        "gOutDisplay": ("descriptorTableSlot", 7),
+        "gPrevDepth": ("descriptorTableSlot", 8),
     },
 }
 
@@ -193,6 +240,7 @@ expected_metal_bindings = {
         "gMeshDispatchArgs": ("constantBuffer", 5),
         "gIndexedFallbackArgs": ("constantBuffer", 6),
         "gRawCounter": ("constantBuffer", 7),
+        "gScatterCounters": ("constantBuffer", 8),
     },
     "vis_mesh": {
         "uView": ("constantBuffer", 0),
@@ -230,6 +278,8 @@ expected_metal_bindings = {
         "gAlbedoAO": ("shaderResource", 4),
         "gNormalRH": ("shaderResource", 5),
         "gMaterialSampler": ("samplerState", 1),
+        "gMotion": ("shaderResource", 6),
+        "uTaa": ("constantBuffer", 6),
     },
     "vox": {
         "uVox": ("constantBuffer", 0),
@@ -237,6 +287,27 @@ expected_metal_bindings = {
         "gVoxelAttrs": ("constantBuffer", 2),
         "gDepth": ("shaderResource", 0),
         "gOutColor": ("shaderResource", 1),
+    },
+    "scatter": {
+        "uScatter": ("constantBuffer", 0),
+        "gTerrainField": ("shaderResource", 0),
+        "gSpecies": ("constantBuffer", 1),
+        "gInstancesOut": ("constantBuffer", 2),
+        "gWorkOut": ("constantBuffer", 3),
+        "gCullDispatchArgs": ("constantBuffer", 4),
+        "gCounters": ("constantBuffer", 5),
+        "uTerrainMeta": ("constantBuffer", 6),
+    },
+    "taa": {
+        "uTaa": ("constantBuffer", 0),
+        "gCurrentHdr": ("shaderResource", 0),
+        "gHistoryHdr": ("shaderResource", 1),
+        "gDepth": ("shaderResource", 2),
+        "gMotion": ("shaderResource", 3),
+        "gLinearClamp": ("samplerState", 0),
+        "gNextHistoryHdr": ("shaderResource", 4),
+        "gOutDisplay": ("shaderResource", 5),
+        "gPrevDepth": ("shaderResource", 6),
     },
 }
 
@@ -287,21 +358,43 @@ verify_struct_buffers(os.path.join(out, "shade.spv.reflect.json"), expected_vert
 verify_struct_buffers(os.path.join(out, "shade.metal.reflect.json"), expected_vertices)
 verify_struct_buffers(os.path.join(out, "vox.spv.reflect.json"), expected_vox)
 verify_struct_buffers(os.path.join(out, "vox.metal.reflect.json"), expected_vox)
+verify_struct_buffers(os.path.join(out, "scatter.spv.reflect.json"), expected_scatter)
+verify_struct_buffers(os.path.join(out, "scatter.metal.reflect.json"), expected_scatter)
 
-for tag, (uname, sz, fields) in expected_uniforms.items():
+for tag, uname, sz, fields in expected_uniforms:
     verify_uniform(os.path.join(out, f"{tag}.spv.reflect.json"), uname, sz, fields)
     verify_uniform(os.path.join(out, f"{tag}.metal.reflect.json"), uname, sz, fields)
 
-for tag in ("hiz", "cull", "vis_mesh", "shadow_mesh", "synth_pbr", "shade", "vox"):
+for tag in ("hiz", "cull", "vis_mesh", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa"):
     verify_bindings(os.path.join(out, f"{tag}.spv.reflect.json"), expected_spv_bindings[tag])
     verify_bindings(os.path.join(out, f"{tag}.metal.reflect.json"), expected_metal_bindings[tag])
 
+# Assert ZERO StorageImageReadWithoutFormat (cap 55) or StorageImageWriteWithoutFormat (cap 56) in SPIR-V.
+def verify_no_formatless_storage_image(spv_path):
+    data = open(spv_path, "rb").read()
+    assert len(data) >= 20 and len(data) % 4 == 0, f"{spv_path}: invalid SPIR-V length"
+    words = struct.unpack(f"<{len(data)//4}I", data)
+    assert words[0] == 0x07230203, f"{spv_path}: invalid SPIR-V magic"
+    i = 5
+    while i < len(words):
+        wc = words[i] >> 16
+        op = words[i] & 0xFFFF
+        assert wc >= 1 and i + wc <= len(words), f"{spv_path}: malformed instruction"
+        if op == 17 and wc == 2:  # OpCapability
+            cap = words[i + 1]
+            assert cap not in (55, 56), f"{spv_path}: forbidden StorageImage*WithoutFormat capability ({cap})"
+        i += wc
+
+for tag in ("hiz", "cull", "vis_mesh", "vis_frag", "shadow_mesh", "synth_pbr", "shade", "vox", "scatter", "taa"):
+    verify_no_formatless_storage_image(os.path.join(out, f"{tag}.spv"))
+print("Verified ZERO StorageImage*WithoutFormat capabilities across all 10 SPIR-V shaders.")
+
 # Assert explicit column-major matrix storage in Metal 3 output (never row-major default).
-for tag in ("cull", "vis_mesh", "shadow_mesh", "shade", "vox"):
+for tag in ("cull", "vis_mesh", "shadow_mesh", "shade", "vox", "taa"):
     msl = open(os.path.join(out, f"{tag}.metal")).read()
     assert "_MatrixStorage_float4x4_ColMajor" in msl, f"{tag}.metal: expected column_major float4x4 storage"
     assert "_MatrixStorage_float4x4_RowMajor" not in msl, f"{tag}.metal: unexpected row_major float4x4 storage"
-print("Column-major matrix layout verified for cull.metal, vis_mesh.metal, shadow_mesh.metal, shade.metal, and vox.metal.")
+print("Column-major matrix layout verified for cull.metal, vis_mesh.metal, shadow_mesh.metal, shade.metal, vox.metal, and taa.metal.")
 PY
 
-echo "All 8 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."
+echo "All 10 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."

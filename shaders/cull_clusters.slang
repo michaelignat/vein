@@ -15,11 +15,6 @@ struct CullUniforms {
     uint disableNormalCone;
 };
 
-struct CullWorkItem {
-    uint instanceIndex;
-    uint clusterIndex;
-};
-
 [[vk::binding(0, 0)]] ConstantBuffer<CullUniforms> uCull;
 [[vk::binding(1, 0)]] StructuredBuffer<InstanceGpu> gInstances;
 [[vk::binding(2, 0)]] StructuredBuffer<ClusterHeader> gClusters;
@@ -29,6 +24,7 @@ struct CullWorkItem {
 [[vk::binding(6, 0)]] RWStructuredBuffer<DispatchIndirectArgs> gMeshDispatchArgs;
 [[vk::binding(7, 0)]] RWStructuredBuffer<DrawIndexedIndirectArgs> gIndexedFallbackArgs;
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> gRawCounter;
+[[vk::binding(9, 0)]] StructuredBuffer<uint> gScatterCounters;
 
 bool frustumContainsSphere(float3 center, float radius) {
     [unroll]
@@ -104,7 +100,11 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
     CullWorkItem item = { 0u, 0u };
     ClusterHeader cl = (ClusterHeader)0;
 
-    if (idx < uCull.workItemCount) {
+    uint effectiveWorkCount = ((uCull.workItemCount & 0x80000000u) != 0u)
+        ? ((uCull.workItemCount & 0x7FFFFFFFu) + gScatterCounters[0])
+        : uCull.workItemCount;
+
+    if (idx < effectiveWorkCount) {
         item = gWorkItems[idx];
         InstanceGpu inst = gInstances[item.instanceIndex];
         cl = gClusters[item.clusterIndex];

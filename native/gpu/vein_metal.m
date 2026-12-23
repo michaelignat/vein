@@ -15,6 +15,7 @@
 @property (nonatomic, strong) id<MTLDepthStencilState> reverseZDepthState;
 @property (nonatomic, strong) id<MTLCounterSampleBuffer> tsSampleBuffer;
 @property (nonatomic, strong) id<MTLBuffer> initDispatchBuf;
+@property (nonatomic, strong) id<MTLBuffer> dummyScatterCounter;
 
 @property (nonatomic, strong) id<MTLComputePipelineState> cullPso;
 @property (nonatomic, strong) id<MTLRenderPipelineState> visPso;
@@ -22,10 +23,13 @@
 @property (nonatomic, strong) id<MTLComputePipelineState> shadePso;
 @property (nonatomic, strong) id<MTLComputePipelineState> synthPbrPso;
 @property (nonatomic, strong) id<MTLRenderPipelineState> shadowPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> scatterPso;
+@property (nonatomic, strong) id<MTLComputePipelineState> taaPso;
 @property (nonatomic, assign) uint32_t pipelinesReady;
 
 @property (nonatomic, strong) id<MTLSamplerState> shadowCmpSampler;
 @property (nonatomic, strong) id<MTLSamplerState> materialSampler;
+@property (nonatomic, strong) id<MTLSamplerState> linearClampSampler;
 @property (nonatomic, strong) id<MTLTexture> albedoAoTex;
 @property (nonatomic, strong) id<MTLTexture> normalRhTex;
 @property (nonatomic, assign) uint32_t pbrTexSize;
@@ -42,6 +46,11 @@
 @property (nonatomic, strong) id<MTLTexture> hizTex;
 @property (nonatomic, strong) NSArray<id<MTLTexture>> *hizMipViews;
 @property (nonatomic, strong) id<MTLTexture> outHdrTex;
+@property (nonatomic, strong) id<MTLTexture> motionTex;
+@property (nonatomic, strong) id<MTLTexture> historyHdrTex0;
+@property (nonatomic, strong) id<MTLTexture> historyHdrTex1;
+@property (nonatomic, strong) id<MTLTexture> prevDepthTex;
+@property (nonatomic, strong) id<MTLTexture> displayTex;
 @end
 
 @implementation VeinMetalDevice
@@ -57,8 +66,22 @@
 @property (nonatomic, strong) id<MTLBuffer> meshDispatchArgs;
 @property (nonatomic, strong) id<MTLBuffer> indexedFallbackArgs;
 @property (nonatomic, strong) id<MTLBuffer> rawCounter;
+@property (nonatomic, assign) uint32_t instanceCapacity;
+@property (nonatomic, assign) uint32_t clusterCount;
 @property (nonatomic, assign) uint32_t workItemCount;
+@property (nonatomic, assign) uint32_t workCapacity;
 @property (nonatomic, assign) uint32_t maxVisibleClusters;
+
+@property (nonatomic, assign) uint32_t gcEnabled;
+@property (nonatomic, strong) id<MTLTexture> gcTerrainField;
+@property (nonatomic, strong) id<MTLBuffer> gcSpecies;
+@property (nonatomic, strong) id<MTLBuffer> gcDispatchArgs;
+@property (nonatomic, strong) id<MTLBuffer> gcCounters;
+@property (nonatomic, assign) VeinTerrainMetaUniforms gcTerrainMeta;
+@property (nonatomic, assign) uint32_t gcInstanceBase;
+@property (nonatomic, assign) uint32_t gcWorkBase;
+@property (nonatomic, assign) uint32_t gcCapacity;
+@property (nonatomic, assign) uint32_t gcSeed;
 @end
 
 @implementation VeinMetalScene
@@ -69,6 +92,7 @@
 struct VeinGpuDevice {
     CFTypeRef impl;
     VeinDeviceCaps caps;
+    VeinTaaHistoryState taa_state;
 };
 
 struct VeinGpuScene {
@@ -141,7 +165,16 @@ static int32_t init_metal_samplers(VeinMetalDevice *m) {
     matDesc.rAddressMode = MTLSamplerAddressModeClampToEdge;
     m.materialSampler = [m.device newSamplerStateWithDescriptor:matDesc];
 
-    return (m.shadowCmpSampler && m.materialSampler) ? 0 : -1;
+    MTLSamplerDescriptor *clampDesc = [[MTLSamplerDescriptor alloc] init];
+    clampDesc.minFilter = MTLSamplerMinMagFilterLinear;
+    clampDesc.magFilter = MTLSamplerMinMagFilterLinear;
+    clampDesc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    clampDesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    clampDesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    clampDesc.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    m.linearClampSampler = [m.device newSamplerStateWithDescriptor:clampDesc];
+
+    return (m.shadowCmpSampler && m.materialSampler && m.linearClampSampler) ? 0 : -1;
 }
 
 static int32_t init_metal_fallback_pbr_textures(VeinMetalDevice *m) {
@@ -284,7 +317,7 @@ static int32_t run_metal_synth_pbr_textures(VeinMetalDevice *m, uint32_t tex_siz
     return 0;
 }
 
-static int32_t ensure_metal_render_targets(VeinMetalDevice *m, uint32_t width, uint32_t height) {
+static int32_t ensure_metal_render_targets(VeinGpuDevice *dev, VeinMetalDevice *m, uint32_t width, uint32_t height) {
     if (m.rtWidth == width && m.rtHeight == height && m.visTex != nil) {
         return 0;
     }
@@ -309,6 +342,14 @@ static int32_t ensure_metal_render_targets(VeinMetalDevice *m, uint32_t width, u
     depthDesc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> depthTex = [m.device newTextureWithDescriptor:depthDesc];
 
+    MTLTextureDescriptor *prevDepthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                             width:width
+                                                                                            height:height
+                                                                                         mipmapped:NO];
+    prevDepthDesc.usage = MTLTextureUsageShaderRead;
+    prevDepthDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> prevDepthTex = [m.device newTextureWithDescriptor:prevDepthDesc];
+
     MTLTextureDescriptor *hizDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
                                                                                        width:hizW
                                                                                       height:hizH
@@ -318,16 +359,43 @@ static int32_t ensure_metal_render_targets(VeinMetalDevice *m, uint32_t width, u
     hizDesc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> hizTex = [m.device newTextureWithDescriptor:hizDesc];
 
-    // Unified memory shared texture for zero-copy RGBA8 CPU readback on Apple Silicon.
-    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+    // Linear RGBA16Float HDR target (shared so legacy fallback without taa_resolve reads back directly).
+    MTLTextureDescriptor *hdrDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                        width:width
                                                                                       height:height
                                                                                    mipmapped:NO];
-    outDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    outDesc.storageMode = MTLStorageModeShared;
-    id<MTLTexture> outHdrTex = [m.device newTextureWithDescriptor:outDesc];
+    hdrDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    hdrDesc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> outHdrTex = [m.device newTextureWithDescriptor:hdrDesc];
 
-    if (!visTex || !depthTex || !hizTex || !outHdrTex) {
+    MTLTextureDescriptor *motionDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                                                          width:width
+                                                                                         height:height
+                                                                                      mipmapped:NO];
+    motionDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    motionDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> motionTex = [m.device newTextureWithDescriptor:motionDesc];
+
+    MTLTextureDescriptor *histDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                        width:width
+                                                                                       height:height
+                                                                                    mipmapped:NO];
+    histDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    histDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> historyHdrTex0 = [m.device newTextureWithDescriptor:histDesc];
+    id<MTLTexture> historyHdrTex1 = [m.device newTextureWithDescriptor:histDesc];
+
+    // Unified memory shared RGBA8 display texture for zero-copy CPU readback after taaResolveMain.
+    MTLTextureDescriptor *dispDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:width
+                                                                                       height:height
+                                                                                    mipmapped:NO];
+    dispDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    dispDesc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> displayTex = [m.device newTextureWithDescriptor:dispDesc];
+
+    if (!visTex || !depthTex || !prevDepthTex || !hizTex || !outHdrTex ||
+        !motionTex || !historyHdrTex0 || !historyHdrTex1 || !displayTex) {
         return -1;
     }
 
@@ -345,14 +413,20 @@ static int32_t ensure_metal_render_targets(VeinMetalDevice *m, uint32_t width, u
 
     m.visTex = visTex;
     m.depthTex = depthTex;
+    m.prevDepthTex = prevDepthTex;
     m.hizTex = hizTex;
     m.hizMipViews = mipViews;
     m.outHdrTex = outHdrTex;
+    m.motionTex = motionTex;
+    m.historyHdrTex0 = historyHdrTex0;
+    m.historyHdrTex1 = historyHdrTex1;
+    m.displayTex = displayTex;
     m.rtWidth = width;
     m.rtHeight = height;
     m.hizWidth = hizW;
     m.hizHeight = hizH;
     m.hizMipCount = hizMips;
+    vein_taa_history_reset(&dev->taa_state);
     return 0;
 }
 
@@ -377,7 +451,8 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
 
         const VeinDispatchIndirectArgs init_dispatch = { 0u, 1u, 1u };
         id<MTLBuffer> initDispatchBuf = create_shared_buffer(mtl, &init_dispatch, sizeof(init_dispatch));
-        if (!initDispatchBuf) {
+        id<MTLBuffer> dummyScatterCounter = create_shared_buffer(mtl, NULL, sizeof(uint32_t) * 2u);
+        if (!initDispatchBuf || !dummyScatterCounter) {
             return NULL;
         }
 
@@ -386,6 +461,7 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
         m.queue = q;
         m.reverseZDepthState = dss;
         m.initDispatchBuf = initDispatchBuf;
+        m.dummyScatterCounter = dummyScatterCounter;
 
         if (init_metal_samplers(m) != 0 ||
             init_metal_fallback_pbr_textures(m) != 0 ||
@@ -471,6 +547,9 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         m.shadePso = nil;
         m.synthPbrPso = nil;
         m.shadowPso = nil;
+        m.scatterPso = nil;
+        m.taaPso = nil;
+        vein_taa_history_reset(&dev->taa_state);
         id<MTLLibrary> cullLib = load_metal_library(m.device, bundle->cull_clusters, "cull_clusters");
         id<MTLLibrary> meshLib = load_metal_library(m.device, bundle->vis_mesh, "vis_mesh");
         id<MTLLibrary> fragLib = load_metal_library(m.device, bundle->vis_frag, "vis_frag");
@@ -482,9 +561,14 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
 
         const uint32_t wantSynth = (bundle->synth_pbr_compute.data != NULL && bundle->synth_pbr_compute.size > 0u) ? 1u : 0u;
         const uint32_t wantShadow = (bundle->shadow_mesh.data != NULL && bundle->shadow_mesh.size > 0u) ? 1u : 0u;
+        const uint32_t wantScatter = (bundle->scatter_groundcover.data != NULL && bundle->scatter_groundcover.size > 0u) ? 1u : 0u;
+        const uint32_t wantTaa = (bundle->taa_resolve.data != NULL && bundle->taa_resolve.size > 0u) ? 1u : 0u;
         id<MTLLibrary> synthLib = wantSynth ? load_metal_library(m.device, bundle->synth_pbr_compute, "synth_pbr_compute") : nil;
         id<MTLLibrary> shadowLib = wantShadow ? load_metal_library(m.device, bundle->shadow_mesh, "shadow_mesh") : nil;
-        if ((wantSynth && !synthLib) || (wantShadow && !shadowLib)) {
+        id<MTLLibrary> scatterLib = wantScatter ? load_metal_library(m.device, bundle->scatter_groundcover, "scatter_groundcover") : nil;
+        id<MTLLibrary> taaLib = wantTaa ? load_metal_library(m.device, bundle->taa_resolve, "taa_resolve") : nil;
+        if ((wantSynth && !synthLib) || (wantShadow && !shadowLib) ||
+            (wantScatter && !scatterLib) || (wantTaa && !taaLib)) {
             return -1;
         }
 
@@ -495,12 +579,16 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
         id<MTLFunction> shadeFn = [shadeLib newFunctionWithName:@"shadeVisibilityMain"];
         id<MTLFunction> synthFn = wantSynth ? [synthLib newFunctionWithName:@"synthPbrMain"] : nil;
         id<MTLFunction> shadowFn = wantShadow ? [shadowLib newFunctionWithName:@"shadowMeshletMain"] : nil;
+        id<MTLFunction> scatterFn = wantScatter ? [scatterLib newFunctionWithName:@"scatterGroundcoverMain"] : nil;
+        id<MTLFunction> taaFn = wantTaa ? [taaLib newFunctionWithName:@"taaResolveMain"] : nil;
         if (!cullFn || !visMeshFn || !visFragFn || !hizFn || !shadeFn ||
-            (wantSynth && !synthFn) || (wantShadow && !shadowFn)) {
-            fprintf(stderr, "vein_metal: missing entrypoint function (cull=%p visMesh=%p visFrag=%p hiz=%p shade=%p synth=%p shadow=%p)\n",
+            (wantSynth && !synthFn) || (wantShadow && !shadowFn) ||
+            (wantScatter && !scatterFn) || (wantTaa && !taaFn)) {
+            fprintf(stderr, "vein_metal: missing entrypoint function (cull=%p visMesh=%p visFrag=%p hiz=%p shade=%p synth=%p shadow=%p scatter=%p taa=%p)\n",
                     (__bridge void *)cullFn, (__bridge void *)visMeshFn, (__bridge void *)visFragFn,
                     (__bridge void *)hizFn, (__bridge void *)shadeFn,
-                    (__bridge void *)synthFn, (__bridge void *)shadowFn);
+                    (__bridge void *)synthFn, (__bridge void *)shadowFn,
+                    (__bridge void *)scatterFn, (__bridge void *)taaFn);
             return -1;
         }
 
@@ -575,12 +663,36 @@ int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bu
             }
         }
 
+        id<MTLComputePipelineState> scatterPso = nil;
+        if (wantScatter) {
+            err = nil;
+            scatterPso = [m.device newComputePipelineStateWithFunction:scatterFn error:&err];
+            if (!scatterPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(scatterGroundcoverMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
+        id<MTLComputePipelineState> taaPso = nil;
+        if (wantTaa) {
+            err = nil;
+            taaPso = [m.device newComputePipelineStateWithFunction:taaFn error:&err];
+            if (!taaPso) {
+                fprintf(stderr, "vein_metal: newComputePipelineStateWithFunction(taaResolveMain) failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown error");
+                return -1;
+            }
+        }
+
         m.cullPso = cullPso;
         m.visPso = visPso;
         m.hizPso = hizPso;
         m.shadePso = shadePso;
         m.synthPbrPso = synthPbrPso;
         m.shadowPso = shadowPso;
+        m.scatterPso = scatterPso;
+        m.taaPso = taaPso;
 
         if (wantSynth) {
             if (run_metal_synth_pbr_textures(m, VEIN_PBR_TEX_SIZE) != 0) {
@@ -619,7 +731,10 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
         uint32_t max_vis = vein_clamp_max_visible_clusters(desc->max_visible_clusters, work_count, 0u);
 
         VeinMetalScene *s = [[VeinMetalScene alloc] init];
+        s.instanceCapacity = desc->instance_count;
+        s.clusterCount = desc->cluster_count;
         s.workItemCount = work_count;
+        s.workCapacity = work_count;
         s.maxVisibleClusters = max_vis;
         s.instances = create_shared_buffer(m.device, desc->instances, (size_t)desc->instance_count * sizeof(VeinInstanceGpu));
         s.clusters = create_shared_buffer(m.device, desc->clusters, (size_t)desc->cluster_count * sizeof(VeinClusterHeader));
@@ -647,8 +762,122 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
     }
 }
 
+int32_t vein_gpu_configure_groundcover(
+    VeinGpuDevice *dev,
+    VeinGpuScene *scene,
+    const VeinGroundcoverDesc *desc
+) {
+    if (!dev || !dev->impl || !scene || !scene->impl) {
+        return -1;
+    }
+    @autoreleasepool {
+        VeinMetalDevice *m = (__bridge VeinMetalDevice *)dev->impl;
+        VeinMetalScene *s = (__bridge VeinMetalScene *)scene->impl;
+        if (vein_validate_groundcover_desc(desc, s.clusterCount) != 0) {
+            return -1;
+        }
+
+        const uint32_t species_slots = (desc->species_count < VEIN_SCATTER_MIN_SPECIES)
+            ? VEIN_SCATTER_MIN_SPECIES
+            : desc->species_count;
+        VeinGroundcoverSpecies *species_padded =
+            (VeinGroundcoverSpecies *)calloc(species_slots, sizeof(VeinGroundcoverSpecies));
+        if (!species_padded) {
+            return -1;
+        }
+        for (uint32_t i = 0u; i < species_slots; ++i) {
+            species_padded[i] = desc->species[i % desc->species_count];
+        }
+
+        MTLTextureDescriptor *texDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                               width:desc->terrain_res
+                                                              height:desc->terrain_res
+                                                           mipmapped:NO];
+        texDesc.usage = MTLTextureUsageShaderRead;
+        texDesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> terrainTex = [m.device newTextureWithDescriptor:texDesc];
+        id<MTLBuffer> speciesBuf = create_shared_buffer(
+            m.device, species_padded, (size_t)species_slots * sizeof(VeinGroundcoverSpecies));
+        id<MTLBuffer> dispatchBuf = create_shared_buffer(m.device, NULL, sizeof(VeinDispatchIndirectArgs));
+        id<MTLBuffer> countersBuf = create_shared_buffer(m.device, NULL, sizeof(uint32_t) * 2u);
+        free(species_padded);
+
+        if (!terrainTex || !speciesBuf || !dispatchBuf || !countersBuf) {
+            return -1;
+        }
+
+        [terrainTex replaceRegion:MTLRegionMake2D(0u, 0u, desc->terrain_res, desc->terrain_res)
+                      mipmapLevel:0u
+                        withBytes:desc->terrain_height_normals_rgba32f
+                      bytesPerRow:(NSUInteger)desc->terrain_res * 4u * sizeof(float)];
+
+        // Grow scene buffers if desc->capacity exceeds the initial static scene upload.
+        if (desc->capacity > s.instanceCapacity) {
+            id<MTLBuffer> grownInst = create_shared_buffer(
+                m.device, NULL, (size_t)desc->capacity * sizeof(VeinInstanceGpu));
+            if (!grownInst) {
+                return -1;
+            }
+            if (s.instanceCapacity > 0u && s.instances != nil) {
+                memcpy(grownInst.contents, s.instances.contents,
+                       (size_t)s.instanceCapacity * sizeof(VeinInstanceGpu));
+            }
+            s.instances = grownInst;
+            s.instanceCapacity = desc->capacity;
+        }
+        if (desc->capacity > s.workCapacity) {
+            id<MTLBuffer> grownWork = create_shared_buffer(
+                m.device, NULL, (size_t)desc->capacity * sizeof(VeinCullWorkItem));
+            if (!grownWork) {
+                return -1;
+            }
+            if (s.workCapacity > 0u && s.workItems != nil) {
+                memcpy(grownWork.contents, s.workItems.contents,
+                       (size_t)s.workCapacity * sizeof(VeinCullWorkItem));
+            }
+            s.workItems = grownWork;
+            s.workCapacity = desc->capacity;
+        }
+        uint32_t needed_max_vis = vein_clamp_max_visible_clusters(desc->capacity, desc->capacity, 0u);
+        if (needed_max_vis > s.maxVisibleClusters) {
+            id<MTLBuffer> newVis = create_shared_buffer(
+                m.device, NULL, (size_t)needed_max_vis * sizeof(VeinVisibleCluster));
+            id<MTLBuffer> newFb = create_shared_buffer(
+                m.device, NULL, (size_t)needed_max_vis * sizeof(VeinDrawIndexedIndirectArgs));
+            if (!newVis || !newFb) {
+                return -1;
+            }
+            s.visibleOut = newVis;
+            s.indexedFallbackArgs = newFb;
+            s.maxVisibleClusters = needed_max_vis;
+        }
+
+        VeinTerrainMetaUniforms terrainMeta;
+        vein_fill_terrain_meta_uniforms(
+            &terrainMeta, desc->origin_x, desc->origin_z, desc->inv_step, desc->terrain_res);
+        s.gcTerrainField = terrainTex;
+        s.gcSpecies = speciesBuf;
+        s.gcDispatchArgs = dispatchBuf;
+        s.gcCounters = countersBuf;
+        s.gcTerrainMeta = terrainMeta;
+        s.gcInstanceBase = desc->instance_base;
+        s.gcWorkBase = desc->work_base;
+        s.gcCapacity = desc->capacity;
+        s.gcSeed = desc->seed;
+        s.gcEnabled = 1u;
+
+        if (dev->taa_state.last_scene == scene) {
+            vein_taa_history_reset(&dev->taa_state);
+        }
+        return 0;
+    }
+}
+
 void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene) {
-    (void)dev;
+    if (dev && dev->taa_state.last_scene == scene) {
+        vein_taa_history_reset(&dev->taa_state);
+    }
     if (!scene) {
         return;
     }
@@ -682,7 +911,7 @@ int32_t vein_gpu_render_headless(
         if (!m.pipelinesReady) {
             return -1;
         }
-        if (ensure_metal_render_targets(m, width, height) != 0) {
+        if (ensure_metal_render_targets(dev, m, width, height) != 0) {
             return -1;
         }
 
@@ -696,22 +925,66 @@ int32_t vein_gpu_render_headless(
         // Headless renders are independent single frames: never consume stale cross-frame Hi-Z history.
         const uint32_t enable_hiz = 0u;
         const uint32_t enable_csm = (m.shadowPso != nil) ? 1u : 0u;
+        const uint32_t enable_taa = (m.taaPso != nil) ? 1u : 0u;
+        const uint32_t enable_scatter = (s.gcEnabled != 0u && m.scatterPso != nil) ? 1u : 0u;
+
+        if (enable_scatter != 0u) {
+            VeinDispatchIndirectArgs *scArgs = (VeinDispatchIndirectArgs *)s.gcDispatchArgs.contents;
+            scArgs->x = (s.gcWorkBase + 63u) / 64u;
+            scArgs->y = 1u;
+            scArgs->z = 1u;
+            uint32_t *scCounters = (uint32_t *)s.gcCounters.contents;
+            scCounters[0] = 0u;
+            scCounters[1] = 0u;
+        }
+
+        // Automatic 8-frame Halton(2, 3) sub-pixel jitter when TAA is active and caller didn't pre-jitter.
+        float curJitter[2] = { 0.0f, 0.0f };
+        vein_extract_taa_jitter_col_major(camera->view, camera->view_proj, width, height, &curJitter[0], &curJitter[1]);
+        float activeVP[16];
+        memcpy(activeVP, camera->view_proj, sizeof(activeVP));
+        if (enable_taa != 0u && debug_view == 0u &&
+            fabsf(curJitter[0]) < 1e-7f && fabsf(curJitter[1]) < 1e-7f) {
+            const uint32_t taaReset = (!dev->taa_state.valid || dev->taa_state.last_scene != scene) ? 1u : 0u;
+            const uint32_t jitterFrameIdx = taaReset ? 0u : dev->taa_state.frame_index;
+            vein_halton_jitter_8(jitterFrameIdx, width, height, &curJitter[0], &curJitter[1]);
+            vein_apply_taa_jitter_to_vp_col_major(camera->view_proj, curJitter[0], curJitter[1], activeVP);
+        }
 
         VeinCsmCascades csm;
         vein_compute_csm_cascades(camera, m.shadowMapSize, enable_csm, &csm);
 
+        const uint32_t csmWorkCount = enable_scatter ? s.gcWorkBase : s.workItemCount;
+        const uint32_t mainWorkCount = enable_scatter
+            ? (VEIN_CULL_DYNAMIC_WORK_FLAG | s.gcWorkBase)
+            : s.workItemCount;
+
         VeinCullUniforms cullU;
         vein_fill_cull_uniforms(
-            &cullU, camera, s.workItemCount, s.maxVisibleClusters,
+            &cullU, camera, mainWorkCount, s.maxVisibleClusters,
             m.hizWidth, m.hizHeight, m.hizMipCount, enable_hiz, 0u);
         cullU.disable_normal_cone = 0u;
 
         VeinViewUniforms viewU;
         vein_fill_view_uniforms(&viewU, camera, s.maxVisibleClusters);
+        memcpy(viewU.view_proj, activeVP, sizeof(viewU.view_proj));
 
         VeinShadeUniforms shadeU;
         vein_fill_shade_uniforms(&shadeU, camera, width, height, debug_view);
+        memcpy(shadeU.view_proj, activeVP, sizeof(shadeU.view_proj));
         vein_apply_csm_to_shade_uniforms(&shadeU, &csm);
+
+        VeinTaaUniforms taaU;
+        vein_fill_taa_uniforms(&taaU, &dev->taa_state, camera, activeVP, curJitter, scene, width, height, debug_view);
+        if (!enable_taa) {
+            taaU.reset = 1u;
+        }
+
+        VeinScatterUniforms scatterU;
+        if (enable_scatter != 0u) {
+            vein_fill_scatter_uniforms(
+                &scatterU, camera, s.gcInstanceBase, s.gcWorkBase, s.gcCapacity, s.gcSeed);
+        }
 
         id<MTLCommandBuffer> cmdBuf = [m.queue commandBuffer];
         if (!cmdBuf) {
@@ -734,6 +1007,7 @@ int32_t vein_gpu_render_headless(
 
                 VeinCullUniforms csmCullU = cullU;
                 memcpy(csmCullU.frustum_planes, csm.frustum_planes[c], sizeof(csmCullU.frustum_planes));
+                csmCullU.work_item_count = csmWorkCount;
                 csmCullU.enable_hiz = 0u;
                 csmCullU.disable_normal_cone = 1u;
 
@@ -742,7 +1016,7 @@ int32_t vein_gpu_render_headless(
 
                 {
                     id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
-                    if (s.workItemCount > 0u) {
+                    if (csmWorkCount > 0u) {
                         [cenc setComputePipelineState:m.cullPso];
                         [cenc setBytes:&csmCullU length:sizeof(csmCullU) atIndex:0];
                         [cenc setBuffer:s.instances offset:0 atIndex:1];
@@ -752,8 +1026,9 @@ int32_t vein_gpu_render_headless(
                         [cenc setBuffer:s.meshDispatchArgs offset:0 atIndex:5];
                         [cenc setBuffer:s.indexedFallbackArgs offset:0 atIndex:6];
                         [cenc setBuffer:s.rawCounter offset:0 atIndex:7];
+                        [cenc setBuffer:m.dummyScatterCounter offset:0 atIndex:8];
                         [cenc setTexture:m.hizTex atIndex:0];
-                        [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(s.workItemCount, 64u), 1, 1)
+                        [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(csmWorkCount, 64u), 1, 1)
                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     }
                     [cenc endEncoding];
@@ -798,7 +1073,26 @@ int32_t vein_gpu_render_headless(
             [blit endEncoding];
         }
 
-        // Pass 1: cullClustersMain
+        // Pass 0.5: scatterGroundcoverMain into s.instances + s.workItems + s.gcDispatchArgs.
+        // Separate compute encoder establishes Metal's inter-pass compute/indirect memory barrier.
+        if (enable_scatter != 0u) {
+            VeinTerrainMetaUniforms terrainMetaU = s.gcTerrainMeta;
+            id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+            [cenc setComputePipelineState:m.scatterPso];
+            [cenc setBytes:&scatterU length:sizeof(scatterU) atIndex:0];
+            [cenc setBuffer:s.gcSpecies offset:0 atIndex:1];
+            [cenc setBuffer:s.instances offset:0 atIndex:2];
+            [cenc setBuffer:s.workItems offset:0 atIndex:3];
+            [cenc setBuffer:s.gcDispatchArgs offset:0 atIndex:4];
+            [cenc setBuffer:s.gcCounters offset:0 atIndex:5];
+            [cenc setBytes:&terrainMetaU length:sizeof(terrainMetaU) atIndex:6];
+            [cenc setTexture:s.gcTerrainField atIndex:0];
+            [cenc dispatchThreadgroups:MTLSizeMake(VEIN_SCATTER_THREADGROUPS, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [cenc endEncoding];
+        }
+
+        // Pass 1: cullClustersMain (static + GPU-scattered groundcover in one dispatch)
         {
             MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
             if (m.tsSampleBuffer) {
@@ -807,7 +1101,7 @@ int32_t vein_gpu_render_headless(
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1;
             }
             id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoderWithDescriptor:cpd];
-            if (s.workItemCount > 0u) {
+            if (enable_scatter != 0u || s.workItemCount > 0u) {
                 [cenc setComputePipelineState:m.cullPso];
                 [cenc setBytes:&cullU length:sizeof(cullU) atIndex:0];
                 [cenc setBuffer:s.instances offset:0 atIndex:1];
@@ -817,9 +1111,16 @@ int32_t vein_gpu_render_headless(
                 [cenc setBuffer:s.meshDispatchArgs offset:0 atIndex:5];
                 [cenc setBuffer:s.indexedFallbackArgs offset:0 atIndex:6];
                 [cenc setBuffer:s.rawCounter offset:0 atIndex:7];
+                [cenc setBuffer:(enable_scatter ? s.gcCounters : m.dummyScatterCounter) offset:0 atIndex:8];
                 [cenc setTexture:m.hizTex atIndex:0];
-                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(s.workItemCount, 64u), 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (enable_scatter != 0u) {
+                    [cenc dispatchThreadgroupsWithIndirectBuffer:s.gcDispatchArgs
+                                            indirectBufferOffset:0
+                                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(s.workItemCount, 64u), 1, 1)
+                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
             }
             [cenc endEncoding];
         }
@@ -892,7 +1193,8 @@ int32_t vein_gpu_render_headless(
             [cenc endEncoding];
         }
 
-        // Pass 4: shadeVisibilityMain -> shared RGBA8 texture (buffers 0..5, textures 0..5, samplers 0..1)
+        // Pass 4: shadeVisibilityMain -> linear RGBA16Float HDR + RG16Float motion vectors
+        // (buffers 0..6, textures 0..6, samplers 0..1)
         {
             MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
             if (m.tsSampleBuffer) {
@@ -908,17 +1210,54 @@ int32_t vein_gpu_render_headless(
             [cenc setBuffer:s.visibleOut offset:0 atIndex:3];
             [cenc setBuffer:s.vertices offset:0 atIndex:4];
             [cenc setBuffer:s.triangles offset:0 atIndex:5];
+            [cenc setBytes:&taaU length:sizeof(taaU) atIndex:6];
             [cenc setTexture:m.visTex atIndex:0];
             [cenc setTexture:m.depthTex atIndex:1];
             [cenc setTexture:m.outHdrTex atIndex:2];
             [cenc setTexture:m.shadowMapTex atIndex:3];
             [cenc setTexture:m.albedoAoTex atIndex:4];
             [cenc setTexture:m.normalRhTex atIndex:5];
+            [cenc setTexture:m.motionTex atIndex:6];
             [cenc setSamplerState:m.shadowCmpSampler atIndex:0];
             [cenc setSamplerState:m.materialSampler atIndex:1];
             [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1)
                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [cenc endEncoding];
+        }
+
+        // Pass 5: taaResolveMain -> shared RGBA8 display + ping-ponged linear HDR history + prev depth copy
+        if (enable_taa != 0u) {
+            id<MTLTexture> readHistTex = (dev->taa_state.history_idx & 1u) ? m.historyHdrTex1 : m.historyHdrTex0;
+            id<MTLTexture> writeHistTex = (dev->taa_state.history_idx & 1u) ? m.historyHdrTex0 : m.historyHdrTex1;
+            {
+                id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoder];
+                [cenc setComputePipelineState:m.taaPso];
+                [cenc setBytes:&taaU length:sizeof(taaU) atIndex:0];
+                [cenc setTexture:m.outHdrTex atIndex:0];
+                [cenc setTexture:readHistTex atIndex:1];
+                [cenc setTexture:m.depthTex atIndex:2];
+                [cenc setTexture:m.motionTex atIndex:3];
+                [cenc setTexture:writeHistTex atIndex:4];
+                [cenc setTexture:m.displayTex atIndex:5];
+                [cenc setTexture:m.prevDepthTex atIndex:6];
+                [cenc setSamplerState:m.linearClampSampler atIndex:0];
+                [cenc dispatchThreadgroups:MTLSizeMake(vein_div_ceil_u32(width, 8u), vein_div_ceil_u32(height, 8u), 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc endEncoding];
+            }
+            {
+                id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+                [blit copyFromTexture:m.depthTex
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(width, height, 1)
+                            toTexture:m.prevDepthTex
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
         }
 
         [cmdBuf commit];
@@ -929,11 +1268,27 @@ int32_t vein_gpu_render_headless(
             return -1;
         }
 
+        vein_taa_history_commit(&dev->taa_state, activeVP, camera, scene, curJitter, debug_view, enable_taa);
+
         if (out_rgba8) {
-            [m.outHdrTex getBytes:out_rgba8
-                      bytesPerRow:(NSUInteger)width * 4u
-                       fromRegion:MTLRegionMake2D(0, 0, width, height)
-                      mipmapLevel:0];
+            if (enable_taa != 0u) {
+                [m.displayTex getBytes:out_rgba8
+                           bytesPerRow:(NSUInteger)width * 4u
+                            fromRegion:MTLRegionMake2D(0, 0, width, height)
+                           mipmapLevel:0];
+            } else {
+                const uint32_t pixelCount = width * height;
+                uint16_t *hdrBuf = (uint16_t *)malloc((size_t)pixelCount * 4u * sizeof(uint16_t));
+                if (!hdrBuf) {
+                    return -1;
+                }
+                [m.outHdrTex getBytes:hdrBuf
+                          bytesPerRow:(NSUInteger)width * 8u
+                           fromRegion:MTLRegionMake2D(0, 0, width, height)
+                          mipmapLevel:0];
+                vein_convert_hdr16f_to_agx_rgba8(hdrBuf, pixelCount, out_rgba8);
+                free(hdrBuf);
+            }
         }
 
         if (out_timings) {

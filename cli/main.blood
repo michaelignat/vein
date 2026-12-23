@@ -424,14 +424,155 @@ priv fn forest_place(
     }
 }
 
+/// Evaluates the exact triangulated `gen_terrain_patch` surface height and unit upward triangle
+/// normal using the exact `u + v <= 1` diagonal rule shared with `shaders/scatter_groundcover.slang`.
+priv fn terrain_patch_sample(
+    terrain: geom.RawMesh,
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_res: u32,
+    x: f32,
+    z: f32,
+) -> (bool, f32, core.Vec3) {
+    let res_f = grid_res.to_f32()
+    let step = patch_size / res_f
+    let inv_step = res_f / patch_size
+    let gx_f = (x - origin_x) * inv_step
+    let gz_f = (z - origin_z) * inv_step
+    if gx_f < 0.0 || gz_f < 0.0 || gx_f >= res_f || gz_f >= res_f {
+        return (false, 0.0, core.vec3(0.0, 1.0, 0.0))
+    }
+    let res_u64 = grid_res.to_u64()
+    let max_idx = res_u64 - 1u64
+    let ix_raw = std.f32.floor(gx_f).to_u64()
+    let iz_raw = std.f32.floor(gz_f).to_u64()
+    let ix = if ix_raw > max_idx { max_idx } else { ix_raw }
+    let iz = if iz_raw > max_idx { max_idx } else { iz_raw }
+    let u = std.f32.clamp(gx_f - ix.to_f32(), 0.0, 1.0)
+    let v = std.f32.clamp(gz_f - iz.to_f32(), 0.0, 1.0)
+
+    let vps = res_u64 + 1u64
+    let row0 = iz * vps
+    let row1 = (iz + 1u64) * vps
+    let h00 = terrain.positions[row0 + ix].y
+    let h10 = terrain.positions[row0 + ix + 1u64].y
+    let h01 = terrain.positions[row1 + ix].y
+    let h11 = terrain.positions[row1 + ix + 1u64].y
+
+    if u + v <= 1.0 {
+        let y = h00 + u * (h10 - h00) + v * (h01 - h00)
+        let n = core.vec3_normalize(core.vec3(h00 - h10, step, h00 - h01))
+        (true, y, n)
+    } else {
+        let y = h11 + (1.0 - u) * (h01 - h11) + (1.0 - v) * (h10 - h11)
+        let n = core.vec3_normalize(core.vec3(h01 - h11, step, h10 - h11))
+        (true, y, n)
+    }
+}
+
+priv fn forest_scatter_groundcover(
+    mut instances: Vec<geom.PreviewInstance>,
+    terrain: geom.RawMesh,
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_res: u32,
+    cam_x: f32,
+    cam_z: f32,
+    base_mesh_index: u32,
+) {
+    // Mirrors shaders/scatter_groundcover.slang across the sunlit foreground clearing:
+    // world-snapped grid centered on (cam_x, cam_z), exact gen_terrain_patch diagonal
+    // height & triangle normal (Ny >= 0.79), radial density falloff, 40/25/15/10/10 species mix.
+    let cell_size: f32 = 0.56
+    let cam_gx = std.f32.floor(cam_x / cell_size).to_i32()
+    let cam_gz = std.f32.floor(cam_z / cell_size).to_i32()
+    let min_gx = cam_gx - std.f32.ceil(22.0 / cell_size).to_i32()
+    let max_gx = cam_gx + std.f32.ceil(22.0 / cell_size).to_i32()
+    let min_gz = cam_gz - std.f32.ceil(26.0 / cell_size).to_i32()
+    let max_gz = cam_gz + std.f32.ceil(2.0 / cell_size).to_i32()
+
+    for gz in min_gz..=max_gz {
+        for gx in min_gx..=max_gx {
+            let h0 = core.hash_u32(
+                (gx + 1024i32).to_u32().wrapping_mul(73856093u32)
+                    ^ (gz + 1024i32).to_u32().wrapping_mul(19349663u32)
+                    ^ 0x5EED8801u32,
+            )
+            let h1 = core.hash_u32(h0 ^ 0x9E3779B9u32)
+            let h2 = core.hash_u32(h1 ^ 0x85EBCA6Bu32)
+            let h3 = core.hash_u32(h2 ^ 0xC2B2AE35u32)
+
+            let jx = (h0 & 1023u32).to_f32() / 1024.0
+            let jz = ((h0 >> 10u32) & 1023u32).to_f32() / 1024.0
+            let x = (gx.to_f32() + jx) * cell_size
+            let z = (gz.to_f32() + jz) * cell_size
+
+            let dx = x - cam_x
+            let dz = z - cam_z
+            if dx < -22.0 || dx > 22.0 || dz < -26.0 || dz > 2.0 {
+                continue
+            }
+            let dist = std.f32.sqrt(dx * dx + dz * dz)
+            if dist < 2.2 || dist > 28.0 {
+                continue
+            }
+            let t = std.f32.clamp((dist - 9.0) / 19.0, 0.0, 1.0)
+            let keep_prob = 0.78 * (1.0 - t * t * (3.0 - 2.0 * t))
+            let r_keep = (h1 & 65535u32).to_f32() / 65536.0
+            if r_keep >= keep_prob {
+                continue
+            }
+
+            let (in_patch, hc, tri_n) = terrain_patch_sample(
+                terrain, origin_x, origin_z, patch_size, grid_res, x, z,
+            )
+            if !in_patch || tri_n.y < 0.79 {
+                continue
+            }
+
+            // Species distribution: 40% grass, 25% pine needles, 15% clover-moss, 10% twigs, 10% pebbles.
+            let sp_roll = (h2 & 1023u32).to_f32() / 1024.0
+            let sp_offset: u32 = if sp_roll < 0.40 {
+                0u32
+            } else if sp_roll < 0.65 {
+                1u32
+            } else if sp_roll < 0.80 {
+                2u32
+            } else if sp_roll < 0.90 {
+                3u32
+            } else {
+                4u32
+            }
+
+            let yaw = ((h2 >> 10u32) & 1023u32).to_f32() * (6.2831853 / 1024.0)
+            let s_base = 0.80 + (h3 & 1023u32).to_f32() * (0.65 / 1024.0)
+            let s_y = s_base * (0.85 + ((h3 >> 10u32) & 1023u32).to_f32() * (0.35 / 1024.0))
+            let y_sink = if sp_offset == 4u32 { -0.02 } else { -0.015 }
+            instances.push(geom.PreviewInstance {
+                mesh_index: base_mesh_index + sp_offset,
+                pos: core.vec3(x, hc + y_sink, z),
+                yaw_rad: yaw,
+                scale: core.vec3(s_base, s_y, s_base),
+            })
+        }
+    }
+}
+
 priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let w: u32 = 1024u32
     let h: u32 = 576u32
     let t_seed: u32 = 101u32
+    let terrain_origin_x: f32 = -55.0
+    let terrain_origin_z: f32 = -75.0
+    let terrain_size: f32 = 110.0
+    let terrain_res: u32 = 48u32
 
-    // Mesh catalogue: terrain hillside, 3 Douglas Firs, 2 Norway Spruces, 2 Boulders, 2 Ferns, 2 Logs.
+    // Mesh catalogue: terrain hillside, 3 Douglas Firs (with 2 Hero 28k-tri foreground firs),
+    // 2 Norway Spruces, 2 Boulders, 2 Ferns, 2 Logs, and 5 M8 single-cluster groundcover species.
     let meshes: Vec<geom.RawMesh> = [
-        geom.gen_terrain_patch(-55.0, -75.0, 110.0, 48u32, t_seed),
+        geom.gen_terrain_patch(terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed),
         geom.gen_douglas_fir(42u32),
         geom.gen_douglas_fir(137u32),
         geom.gen_douglas_fir(271u32),
@@ -443,27 +584,34 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         geom.gen_fern_clump(233u32),
         geom.gen_fallen_log(55u32, 4.4),
         geom.gen_fallen_log(88u32, 3.6),
+        geom.gen_grass_tuft(301u32),
+        geom.gen_needle_cluster(307u32),
+        geom.gen_clover_moss_tuft(313u32),
+        geom.gen_twig_cluster(317u32),
+        geom.gen_pebble_cluster(331u32),
+        geom.gen_hero_douglas_fir(42u32),
+        geom.gen_hero_douglas_fir(137u32),
     ]
 
-    let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(48u64)
+    let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(1024u64)
     // Terrain hillside base.
     instances.push(geom.PreviewInstance {
         mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
     })
 
     // 27 Douglas Firs & Norway Spruces framing a sunlit clearing and trailing into misty background hills.
-    // Left clearing edge (catching warm grazing sunlight & framing the misty valley).
-    instances.push(forest_place(1u32, -13.2, -10.8, 0.40, 1.04, 1.08, -0.22, t_seed))
+    // Foreground clearing-edge Hero Botanical Douglas Firs (28k-tri recursive branch + needle-spray silhouettes).
+    instances.push(forest_place(17u32, -13.2, -10.8, 0.40, 1.04, 1.08, -0.22, t_seed))
     instances.push(forest_place(4u32, -17.5, -16.8, 1.95, 0.98, 1.06, -0.22, t_seed))
-    instances.push(forest_place(2u32, -10.8, -22.5, 3.10, 1.08, 1.12, -0.22, t_seed))
+    instances.push(forest_place(17u32, -10.8, -22.5, 3.10, 1.08, 1.12, -0.22, t_seed))
     instances.push(forest_place(5u32, -21.0, -26.5, 0.85, 1.02, 1.10, -0.22, t_seed))
     instances.push(forest_place(3u32, -13.8, -34.0, 4.20, 1.12, 1.15, -0.22, t_seed))
     instances.push(forest_place(1u32, -26.5, -37.5, 2.30, 1.05, 1.08, -0.22, t_seed))
 
     // Right clearing edge (filtering golden-hour sunbeams & casting dappled canopy shadows across the clearing).
-    instances.push(forest_place(2u32, 11.4,  -10.2, 2.15, 1.00, 1.04, -0.22, t_seed))
+    instances.push(forest_place(18u32, 11.4,  -10.2, 2.15, 1.00, 1.04, -0.22, t_seed))
     instances.push(forest_place(5u32, 16.5,  -16.4, 4.60, 1.04, 1.12, -0.22, t_seed))
-    instances.push(forest_place(3u32, 9.8,   -23.2, 1.15, 1.06, 1.08, -0.22, t_seed))
+    instances.push(forest_place(18u32, 9.8,   -23.2, 1.15, 1.06, 1.08, -0.22, t_seed))
     instances.push(forest_place(1u32, 20.2,  -28.5, 5.10, 1.10, 1.14, -0.22, t_seed))
     instances.push(forest_place(4u32, 13.8,  -36.0, 0.55, 1.02, 1.10, -0.22, t_seed))
     instances.push(forest_place(2u32, 26.8,  -39.5, 3.45, 1.08, 1.12, -0.22, t_seed))
@@ -509,6 +657,13 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     instances.push(forest_place(8u32,  8.2, -14.2, 4.05, 1.24, 1.16, -0.04, t_seed))
     instances.push(forest_place(9u32, -0.8, -19.8, 3.70, 1.18, 1.12, -0.04, t_seed))
 
+    // Dense M8 micro-groundcover scatter across the foreground clearing (grass, pine needles, clover-moss, twigs, pebbles).
+    forest_scatter_groundcover(
+        mut instances, meshes[0u64],
+        terrain_origin_x, terrain_origin_z, terrain_size, terrain_res,
+        0.6, 4.8, 12u32,
+    )
+
     let cam_y = geom.terrain_height(0.6, 4.8, t_seed) + 4.1
     let target_y = geom.terrain_height(-0.4, -19.0, t_seed) + 2.4
     let cam = geom.PreviewCamera {
@@ -527,7 +682,7 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     let fog_color = core.vec3(0.17, 0.25, 0.36)
     let ground_y = geom.terrain_height(0.0, -24.0, t_seed) - 6.8
 
-    let rgba = geom.render_scene_preview(meshes, instances, cam, light, fog_color, ground_y, w, h)
+    let rgba = geom.render_scene_preview_aa(meshes, instances, cam, light, fog_color, ground_y, w, h, 2u32)
     let png = core.png_encode_rgba8(w, h, rgba)
     std.sys.Fs.write(path, png)?
     std.json.encode(PngWriteReport {
@@ -601,6 +756,8 @@ priv fn run_import_glb(path: str, preview_path: str) -> str needs { std.sys.Fs }
 priv fn build_export_asset(asset_name: str) -> Option<geom.RawMesh> {
     if asset_name == "douglas-fir" {
         .Some(geom.gen_douglas_fir(42u32))
+    } else if asset_name == "hero-fir" {
+        .Some(geom.gen_hero_douglas_fir(42u32))
     } else if asset_name == "spruce" {
         .Some(geom.gen_spruce_tree(77u32))
     } else if asset_name == "boulder" {
@@ -609,6 +766,16 @@ priv fn build_export_asset(asset_name: str) -> Option<geom.RawMesh> {
         .Some(geom.gen_fern_clump(99u32))
     } else if asset_name == "log" {
         .Some(geom.gen_fallen_log(55u32, 4.2))
+    } else if asset_name == "grass" {
+        .Some(geom.gen_grass_tuft(301u32))
+    } else if asset_name == "needles" {
+        .Some(geom.gen_needle_cluster(307u32))
+    } else if asset_name == "clover" {
+        .Some(geom.gen_clover_moss_tuft(313u32))
+    } else if asset_name == "twigs" {
+        .Some(geom.gen_twig_cluster(317u32))
+    } else if asset_name == "pebbles" {
+        .Some(geom.gen_pebble_cluster(331u32))
     } else {
         .None
     }
@@ -640,7 +807,7 @@ priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sy
 }
 
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|spruce|boulder|fern|log> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
 }
 
 priv fn glb_error_message(e: asset.GlbError) -> str {
@@ -720,11 +887,11 @@ pub fn main() -> u8 {
             }
         } else if cmd == "export-glb" {
             if args.len() < 3u64 {
-                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|spruce|boulder|fern|log> <out.glb>")
+                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb>")
                 return 1u8
             }
             let .Some(mesh) = build_export_asset(args[1]) else {
-                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | spruce | boulder | fern | log)")
+                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | hero-fir | spruce | boulder | fern | log | grass | needles | clover | twigs | pebbles)")
                 return 1u8
             }
             try {

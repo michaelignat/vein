@@ -176,6 +176,62 @@ priv fn emit_woody_limb(
     }
 }
 
+/// Emits a continuous 3-segment, 4-station tapered woody bough (`p0 -> p1 -> p2 -> p3`)
+/// with radii `r0 -> r1 -> r2 -> tip`, outward CCW winding, and zero pinch discontinuity.
+priv fn emit_tapered_bough_3seg(
+    mut out: RawMesh,
+    p0: core.Vec3,
+    p1: core.Vec3,
+    p2: core.Vec3,
+    p3: core.Vec3,
+    r0: f32,
+    r1: f32,
+    r2: f32,
+    bark_r: u8,
+    bark_g: u8,
+    bark_b: u8,
+    ao0: u8,
+    ao2: u8,
+    ao3: u8,
+    bend0: u8,
+    bend2: u8,
+    bend3: u8,
+) {
+    let v_base = out.positions.len().to_u32()
+    let (rx0, ux0, _) = frame_from_forward(core.vec3_sub(p1, p0))
+    let (rx1, ux1, _) = frame_from_forward(core.vec3_sub(p2, p0))
+    let (rx2, ux2, f2) = frame_from_forward(core.vec3_sub(p3, p2))
+
+    let ao1 = ((ao0.to_u32() + ao2.to_u32()) / 2u32).to_u8()
+    let bend1 = ((bend0.to_u32() + bend2.to_u32()) / 2u32).to_u8()
+    let t0 = core.pack_tint_ao(bark_r, bark_g, bark_b, ao0)
+    let t1 = core.pack_tint_ao(bark_r, bark_g, bark_b, ao1)
+    let t2 = core.pack_tint_ao(bark_r, bark_g, bark_b, ao2)
+    let t3 = core.pack_tint_ao(bark_r, bark_g, bark_b, ao3)
+    let mw0 = core.pack_material_wind(core.MAT_BARK, 0u32, bend0, 0u8)
+    let mw1 = core.pack_material_wind(core.MAT_BARK, 0u32, bend1, 0u8)
+    let mw2 = core.pack_material_wind(core.MAT_BARK, 0u32, bend2, 0u8)
+    let mw3 = core.pack_material_wind(core.MAT_BARK, 0u32, bend3, 0u8)
+
+    emit_tri_ring(mut out, p0, rx0, ux0, r0, t0, mw0)
+    emit_tri_ring(mut out, p1, rx1, ux1, r1, t1, mw1)
+    emit_tri_ring(mut out, p2, rx2, ux2, r2, t2, mw2)
+    let tip_idx = out.positions.len().to_u32()
+    push_vert(mut out, p3, f2, t3, mw3)
+
+    for s in 0u32..3u32 {
+        let next = (s + 1u32) % 3u32
+        let a0 = v_base + s; let a1 = v_base + next
+        let b0 = v_base + 3u32 + s; let b1 = v_base + 3u32 + next
+        let c0 = v_base + 6u32 + s; let c1 = v_base + 6u32 + next
+        push_tri(mut out, a0, a1, b0)
+        push_tri(mut out, a1, b1, b0)
+        push_tri(mut out, b0, b1, c0)
+        push_tri(mut out, b1, c1, c0)
+        push_tri(mut out, c0, c1, tip_idx)
+    }
+}
+
 /// Emits an 8-triangle (8-vertex) 3D folded V-shaped needle-cluster spray with roll around its
 /// forward axis, two sculpted longitudinal stations (mid-droop + outer taper), tip upsweep, and
 /// angled wing normals so dense overlapping boughs show lush 3D volume and pack tightly into meshlets.
@@ -1595,6 +1651,1280 @@ pub fn gen_fallen_log(seed: u32, length: f32) -> RawMesh {
         let f_d = std.f32.max(0.036, f_w * asset_rand_range(seed, f_salt + 5u32, 0.68, 0.92))
         let f_th = std.f32.max(0.014, f_d * asset_rand_range(seed, f_salt + 6u32, 0.28, 0.42))
         emit_bracket_mushroom(mut out, seed, f_salt + 10u32, root_pos, out_dir, f_w, f_d, f_th)
+    }
+    out
+}
+
+// ============================================================================
+// M8 Micro-Groundcover Assets (strictly <= 64 verts & <= 124 tris -> 1 cluster)
+// ============================================================================
+
+/// Emits one arched multi-segment opaque grass blade anchored at existing crown vertices `(b0, b1)`
+/// along radial direction `v_rad` (with `v_right x v_rad == +Y`), keeping strictly outward normals.
+priv fn emit_grass_blade(
+    mut out: RawMesh,
+    b0: u32,
+    b1: u32,
+    v_right: core.Vec3,
+    v_rad: core.Vec3,
+    reach: f32,
+    peak_h: f32,
+    arch_drop: f32,
+    curl: f32,
+    half_w: f32,
+    two_mid: bool,
+    straw_t: f32,
+    tone_var: f32,
+) {
+    let p_base = core.vec3_scale(core.vec3_add(out.positions[b0.to_u64()], out.positions[b1.to_u64()]), 0.5)
+    let tip_r = std.f32.clamp(std.f32.lerp(78.0, 114.0, straw_t) * tone_var, 62.0, 118.0)
+    let tip_g = std.f32.clamp(std.f32.lerp(98.0, 112.0, straw_t) * tone_var, 82.0, 116.0)
+    let tip_b = std.f32.clamp(std.f32.lerp(44.0, 62.0, straw_t) * tone_var, 36.0, 66.0)
+
+    if two_mid {
+        let p_c1 = core.vec3_add(p_base, core.vec3(
+            v_rad.x * reach * 0.28 + v_right.x * curl * 0.25,
+            peak_h * 0.52,
+            v_rad.z * reach * 0.28 + v_right.z * curl * 0.25,
+        ))
+        let p_c2 = core.vec3_add(p_base, core.vec3(
+            v_rad.x * reach * 0.68 + v_right.x * curl * 0.65,
+            peak_h * std.f32.clamp(1.0 - 0.14 * (arch_drop - 1.45), 0.72, 1.0),
+            v_rad.z * reach * 0.68 + v_right.z * curl * 0.65,
+        ))
+        let p_tip = core.vec3_add(p_base, core.vec3(
+            v_rad.x * reach + v_right.x * curl,
+            std.f32.max(0.04, peak_h * std.f32.clamp(2.22 - arch_drop, 0.28, 1.08)),
+            v_rad.z * reach + v_right.z * curl,
+        ))
+
+        let n1 = safe_normalize_up(core.vec3_cross(v_right, core.vec3_sub(p_c2, p_base)))
+        let n2 = safe_normalize_up(core.vec3_cross(v_right, core.vec3_sub(p_tip, p_c1)))
+        let n_tip = safe_normalize_up(core.vec3_cross(v_right, core.vec3_sub(p_tip, p_c2)))
+
+        let hw2 = half_w * 0.62
+        let t1 = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.clamp(50.0 * tone_var, 34.0, 64.0)),
+            asset_f32_to_u8(std.f32.clamp(70.0 * tone_var, 48.0, 84.0)),
+            asset_f32_to_u8(std.f32.clamp(31.0 * tone_var, 22.0, 42.0)),
+            asset_frac_to_u8(0.54),
+        )
+        let t2 = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.clamp(std.f32.lerp(64.0, 82.0, straw_t * 0.5) * tone_var, 52.0, 92.0)),
+            asset_f32_to_u8(std.f32.clamp(std.f32.lerp(86.0, 96.0, straw_t * 0.5) * tone_var, 72.0, 102.0)),
+            asset_f32_to_u8(std.f32.clamp(std.f32.lerp(39.0, 48.0, straw_t * 0.5) * tone_var, 30.0, 54.0)),
+            asset_frac_to_u8(0.80),
+        )
+        let t_tip = core.pack_tint_ao(
+            asset_f32_to_u8(tip_r), asset_f32_to_u8(tip_g), asset_f32_to_u8(tip_b),
+            asset_frac_to_u8(0.98),
+        )
+        let mw1 = core.pack_material_wind(core.MAT_FERN, 0u32, 68u8, 92u8)
+        let mw2 = core.pack_material_wind(core.MAT_FERN, 0u32, 178u8, 198u8)
+        let mw_tip = core.pack_material_wind(core.MAT_FERN, 0u32, 246u8, 255u8)
+
+        let v0 = out.positions.len().to_u32()
+        push_vert(mut out, core.vec3_sub(p_c1, core.vec3_scale(v_right, half_w)), n1, t1, mw1)
+        push_vert(mut out, core.vec3_add(p_c1, core.vec3_scale(v_right, half_w)), n1, t1, mw1)
+        push_vert(mut out, core.vec3_sub(p_c2, core.vec3_scale(v_right, hw2)), n2, t2, mw2)
+        push_vert(mut out, core.vec3_add(p_c2, core.vec3_scale(v_right, hw2)), n2, t2, mw2)
+        push_vert(mut out, p_tip, n_tip, t_tip, mw_tip)
+
+        push_tri(mut out, b0, b1, v0)
+        push_tri(mut out, b1, v0 + 1u32, v0)
+        push_tri(mut out, v0, v0 + 1u32, v0 + 2u32)
+        push_tri(mut out, v0 + 1u32, v0 + 3u32, v0 + 2u32)
+        push_tri(mut out, v0 + 2u32, v0 + 3u32, v0 + 4u32)
+    } else {
+        let p_c1 = core.vec3_add(p_base, core.vec3(
+            v_rad.x * reach * 0.46 + v_right.x * curl * 0.40,
+            peak_h * 0.72,
+            v_rad.z * reach * 0.46 + v_right.z * curl * 0.40,
+        ))
+        let p_tip = core.vec3_add(p_base, core.vec3(
+            v_rad.x * reach + v_right.x * curl,
+            std.f32.max(0.06, peak_h * std.f32.clamp(2.26 - arch_drop, 0.45, 1.06)),
+            v_rad.z * reach + v_right.z * curl,
+        ))
+
+        let n1 = safe_normalize_up(core.vec3_cross(v_right, core.vec3_sub(p_tip, p_base)))
+        let n_tip = safe_normalize_up(core.vec3_cross(v_right, core.vec3_sub(p_tip, p_c1)))
+
+        let t1 = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.clamp(62.0 * tone_var, 46.0, 76.0)),
+            asset_f32_to_u8(std.f32.clamp(84.0 * tone_var, 66.0, 96.0)),
+            asset_f32_to_u8(std.f32.clamp(38.0 * tone_var, 28.0, 48.0)),
+            asset_frac_to_u8(0.72),
+        )
+        let t_tip = core.pack_tint_ao(
+            asset_f32_to_u8(tip_r), asset_f32_to_u8(tip_g), asset_f32_to_u8(tip_b),
+            asset_frac_to_u8(0.96),
+        )
+        let mw1 = core.pack_material_wind(core.MAT_FERN, 0u32, 132u8, 156u8)
+        let mw_tip = core.pack_material_wind(core.MAT_FERN, 0u32, 232u8, 248u8)
+
+        let v0 = out.positions.len().to_u32()
+        push_vert(mut out, core.vec3_sub(p_c1, core.vec3_scale(v_right, half_w)), n1, t1, mw1)
+        push_vert(mut out, core.vec3_add(p_c1, core.vec3_scale(v_right, half_w)), n1, t1, mw1)
+        push_vert(mut out, p_tip, n_tip, t_tip, mw_tip)
+
+        push_tri(mut out, b0, b1, v0)
+        push_tri(mut out, b1, v0 + 1u32, v0)
+        push_tri(mut out, v0, v0 + 1u32, v0 + 2u32)
+    }
+}
+
+/// Opaque PNW woodland grass/sedge tuft (12-13 arched blades, 52-55 tris, 61-64 verts -> 1 cluster)
+/// radiating from a dark shaded root crown `(34,48,22)` through olive mid-blades `(64,86,39)` to
+/// sunlit dry-straw tips `(114,112,62)` with strong progressive tip wind bend/flutter.
+pub fn gen_grass_tuft(seed: u32) -> RawMesh {
+    let n_out: u32 = 8u32
+    let n_in: u32 = 4u32 + (asset_mix_seed(seed, 1u32) % 2u32)
+    let base_az = asset_rand01(seed, 2u32) * std.f32.TAU
+    let r_crown = asset_rand_range(seed, 3u32, 0.028, 0.036)
+    let tuft_h = asset_rand_range(seed, 4u32, 0.21, 0.31)
+    let tuft_r = asset_rand_range(seed, 5u32, 0.15, 0.23)
+
+    let out = raw_mesh_new(64u64, 168u64, true)
+    let mw_root = core.pack_material_wind(core.MAT_FERN, 0u32, 0u8, 0u8)
+    let t_center = core.pack_tint_ao(34u8, 48u8, 22u8, 54u8)
+    push_vert(mut out, core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0), t_center, mw_root)
+
+    for i in 0u32..n_out {
+        let ang = base_az + (i.to_f32() / n_out.to_f32()) * std.f32.TAU +
+            asset_rand_range(seed, 20u32 + i, -0.14, 0.14)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let r_i = r_crown * asset_rand_range(seed, 40u32 + i, 0.88, 1.12)
+        let t_ring = core.pack_tint_ao(36u8, 51u8, 24u8, 64u8)
+        push_vert(mut out, core.vec3(cs * r_i, 0.0, sn * r_i), core.vec3(0.0, 1.0, 0.0), t_ring, mw_root)
+    }
+
+    // 8 tall arching outer blades sharing the root crown ring.
+    for i in 0u32..n_out {
+        let salt = 100u32 + i * 29u32
+        let b0 = 1u32 + i
+        let b1 = 1u32 + ((i + 1u32) % n_out)
+        let edge = core.vec3_sub(out.positions[b1.to_u64()], out.positions[b0.to_u64()])
+        let v_right = safe_normalize_up(core.vec3(edge.x, 0.0, edge.z))
+        let v_rad = safe_normalize_up(core.vec3(v_right.z, 0.0, -v_right.x))
+        let reach = tuft_r * asset_rand_range(seed, salt + 1u32, 0.84, 1.18)
+        let peak_h = tuft_h * asset_rand_range(seed, salt + 2u32, 0.82, 1.16)
+        let arch_drop = asset_rand_range(seed, salt + 3u32, 1.48, 2.02)
+        let curl = asset_rand_range(seed, salt + 4u32, -0.042, 0.042)
+        let hw = asset_rand_range(seed, salt + 5u32, 0.011, 0.015)
+        let straw_t = asset_rand_range(seed, salt + 6u32, 0.25, 1.0)
+        let tone_var = asset_rand_range(seed, salt + 7u32, 0.90, 1.08)
+        emit_grass_blade(mut out, b0, b1, v_right, v_rad, reach, peak_h, arch_drop, curl, hw, true, straw_t, tone_var)
+    }
+
+    // 4-5 upright inner shoots anchored from crown center to alternating ring vertices.
+    let inner_slots: [u32; 5] = [0u32, 2u32, 4u32, 6u32, 1u32]
+    let slot_off = asset_mix_seed(seed, 9u32) % n_out
+    for j in 0u32..n_in {
+        let salt = 400u32 + j * 31u32
+        let b0: u32 = 0u32
+        let b1: u32 = 1u32 + ((inner_slots[j.to_u64()] + slot_off) % n_out)
+        let edge = core.vec3_sub(out.positions[b1.to_u64()], out.positions[b0.to_u64()])
+        let v_right = safe_normalize_up(core.vec3(edge.x, 0.0, edge.z))
+        let v_rad = safe_normalize_up(core.vec3(v_right.z, 0.0, -v_right.x))
+        let reach = tuft_r * asset_rand_range(seed, salt + 1u32, 0.56, 0.84)
+        let peak_h = tuft_h * asset_rand_range(seed, salt + 2u32, 0.78, 1.12)
+        let arch_drop = asset_rand_range(seed, salt + 3u32, 1.24, 1.62)
+        let curl = asset_rand_range(seed, salt + 4u32, -0.028, 0.028)
+        let hw = asset_rand_range(seed, salt + 5u32, 0.009, 0.013)
+        let straw_t = asset_rand_range(seed, salt + 6u32, 0.08, 0.62)
+        let tone_var = asset_rand_range(seed, salt + 7u32, 0.90, 1.08)
+        emit_grass_blade(mut out, b0, b1, v_right, v_rad, reach, peak_h, arch_drop, curl, hw, false, straw_t, tone_var)
+    }
+    out
+}
+
+/// Fallen russet-amber pine-needle litter sprays `(72,48,30)->(118,82,48)` plus 1 sculpted resting
+/// pine cone (46-52 tris, 49-61 verts -> 1 cluster, `MAT_TERRAIN`, `sub = 0`, zero wind).
+pub fn gen_needle_cluster(seed: u32) -> RawMesh {
+    let n_sprays: u32 = 8u32 + (asset_mix_seed(seed, 1u32) % 4u32)
+    let out = raw_mesh_new(64u64, 168u64, true)
+    let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)
+
+    // 1. Resting sculpted 5-sided ovoid pine cone (17 verts, 30 tris).
+    let cone_yaw = asset_rand01(seed, 2u32) * std.f32.TAU
+    let cone_pitch = asset_rand_range(seed, 3u32, 0.14, 0.28)
+    let (cy_s, cy_c) = std.f32.sin_cos(cone_yaw)
+    let (cp_s, cp_c) = std.f32.sin_cos(cone_pitch)
+    let cone_fwd = core.vec3_normalize(core.vec3(cy_c * cp_c, cp_s, cy_s * cp_c))
+    let (c_right, c_up, c_fwd) = frame_from_forward(cone_fwd)
+
+    let cone_len = asset_rand_range(seed, 4u32, 0.072, 0.092)
+    let cone_r = asset_rand_range(seed, 5u32, 0.025, 0.032)
+    let cone_ox = asset_rand_range(seed, 6u32, -0.04, 0.04)
+    let cone_oz = asset_rand_range(seed, 7u32, -0.04, 0.04)
+    let cone_origin = core.vec3(cone_ox, cone_r * 0.94, cone_oz)
+
+    let cone_v_start = out.positions.len()
+    let cone_i_start = out.indices.len()
+    let base_idx = cone_v_start.to_u32()
+    push_vert(
+        mut out,
+        cone_origin,
+        core.vec3_scale(c_fwd, -1.0),
+        core.pack_tint_ao(72u8, 48u8, 30u8, 92u8),
+        mw,
+    )
+
+    let ring_u: [f32; 3] = [0.24, 0.54, 0.80]
+    let ring_r: [f32; 3] = [0.86, 1.00, 0.66]
+    let segs: u32 = 5u32
+    for r in 0u32..3u32 {
+        let u = ring_u[r.to_u64()]
+        let rr = cone_r * ring_r[r.to_u64()]
+        let ring_ctr = core.vec3_add(cone_origin, core.vec3_scale(c_fwd, cone_len * u))
+        let twist = (r.to_f32() * 0.5) * (std.f32.TAU / segs.to_f32())
+        for s in 0u32..segs {
+            let ang = twist + (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let radial = core.vec3_normalize(core.vec3_add(core.vec3_scale(c_right, cs), core.vec3_scale(c_up, sn)))
+            let scale_ridge = if ((s + r) % 2u32) == 0u32 { 1.12 } else { 0.90 }
+            let p = core.vec3_add(ring_ctr, core.vec3_scale(radial, rr * scale_ridge))
+            let shade = std.f32.clamp(0.32 + 0.42 * std.f32.max(0.0, radial.y) + (if scale_ridge > 1.0 { 0.24 } else { 0.0 }), 0.0, 1.0)
+            let ao = std.f32.clamp(0.30 + 0.62 * geom_smoothstep(-0.4, 0.75, radial.y), 0.26, 0.96)
+            push_vert(
+                mut out,
+                p,
+                radial,
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(72.0, 116.0, shade)),
+                    asset_f32_to_u8(std.f32.lerp(48.0, 80.0, shade)),
+                    asset_f32_to_u8(std.f32.lerp(30.0, 47.0, shade)),
+                    asset_frac_to_u8(ao),
+                ),
+                mw,
+            )
+        }
+    }
+
+    let tip_idx = out.positions.len().to_u32()
+    push_vert(
+        mut out,
+        core.vec3_add(cone_origin, core.vec3_scale(c_fwd, cone_len)),
+        c_fwd,
+        core.pack_tint_ao(112u8, 77u8, 45u8, 224u8),
+        mw,
+    )
+
+    let r0_base = base_idx + 1u32
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        push_tri(mut out, base_idx, r0_base + next, r0_base + s)
+    }
+    for r in 0u32..2u32 {
+        let ra = r0_base + r * segs
+        let rb = ra + segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, ra + s, ra + next, rb + s)
+            push_tri(mut out, ra + next, rb + next, rb + s)
+        }
+    }
+    let r2_base = r0_base + 2u32 * segs
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        push_tri(mut out, r2_base + s, r2_base + next, tip_idx)
+    }
+    recompute_smooth_normals(mut out, cone_v_start, out.positions.len(), cone_i_start, out.indices.len())
+
+    // Shift pine cone vertically so its lowest vertex touches y = 0.002.
+    let cone_min_y: f32 = std.f32.INFINITY
+    for v in cone_v_start..out.positions.len() {
+        if out.positions[v].y < cone_min_y { cone_min_y = out.positions[v].y }
+    }
+    let cone_shift = 0.002 - cone_min_y
+    for v in cone_v_start..out.positions.len() {
+        let p = out.positions[v]
+        out.positions[v] = core.vec3(p.x, p.y + cone_shift, p.z)
+    }
+
+    // 2. Crisscrossing fallen russet-amber pine-needle litter sprays (4 verts, 2 tris each).
+    for k in 0u32..n_sprays {
+        let salt = 200u32 + k * 37u32
+        let az = (k.to_f32() / n_sprays.to_f32()) * std.f32.TAU + asset_rand_range(seed, salt + 1u32, -0.55, 0.55)
+        let (sn, cs) = std.f32.sin_cos(az)
+        let fwd = core.vec3(cs, 0.0, sn)
+        let right = core.vec3(-sn, 0.0, cs)
+        let off_ang = asset_rand01(seed, salt + 2u32) * std.f32.TAU
+        let (osn, ocs) = std.f32.sin_cos(off_ang)
+        let off_r = asset_rand_range(seed, salt + 3u32, 0.02, 0.11)
+        let len = asset_rand_range(seed, salt + 4u32, 0.11, 0.20)
+        let hw = asset_rand_range(seed, salt + 5u32, 0.015, 0.025)
+        let y_end = asset_rand_range(seed, salt + 6u32, 0.004, 0.011)
+        let y_arch = y_end + asset_rand_range(seed, salt + 7u32, 0.008, 0.018)
+        let origin = core.vec3(ocs * off_r - fwd.x * len * 0.45, y_end, osn * off_r - fwd.z * len * 0.45)
+
+        let p0 = origin
+        let p1 = core.vec3_add(origin, core.vec3(fwd.x * len * 0.44 - right.x * hw, y_arch - y_end, fwd.z * len * 0.44 - right.z * hw))
+        let p2 = core.vec3_add(origin, core.vec3(fwd.x * len * 0.44 + right.x * hw, y_arch - y_end, fwd.z * len * 0.44 + right.z * hw))
+        let p3 = core.vec3_add(origin, core.vec3(fwd.x * len, asset_rand_range(seed, salt + 8u32, 0.0, 0.006), fwd.z * len))
+
+        let tone0 = asset_rand_range(seed, salt + 9u32, 0.0, 0.35)
+        let tone1 = asset_rand_range(seed, salt + 10u32, 0.55, 1.0)
+        let t_dark = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(72.0, 118.0, tone0)),
+            asset_f32_to_u8(std.f32.lerp(48.0, 82.0, tone0)),
+            asset_f32_to_u8(std.f32.lerp(30.0, 48.0, tone0)),
+            asset_frac_to_u8(0.46),
+        )
+        let t_lit = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(72.0, 118.0, tone1)),
+            asset_f32_to_u8(std.f32.lerp(48.0, 82.0, tone1)),
+            asset_f32_to_u8(std.f32.lerp(30.0, 48.0, tone1)),
+            asset_frac_to_u8(0.88),
+        )
+
+        let sv_start = out.positions.len()
+        let si_start = out.indices.len()
+        let v0 = sv_start.to_u32()
+        push_vert(mut out, p0, core.vec3(0.0, 1.0, 0.0), t_dark, mw)
+        push_vert(mut out, p1, core.vec3(0.0, 1.0, 0.0), t_lit, mw)
+        push_vert(mut out, p2, core.vec3(0.0, 1.0, 0.0), t_lit, mw)
+        push_vert(mut out, p3, core.vec3(0.0, 1.0, 0.0), t_dark, mw)
+        push_tri(mut out, v0, v0 + 2u32, v0 + 1u32)
+        push_tri(mut out, v0 + 1u32, v0 + 2u32, v0 + 3u32)
+        recompute_smooth_normals(mut out, sv_start, out.positions.len(), si_start, out.indices.len())
+    }
+    out
+}
+
+/// Tight woodland moss cushion mound topped with 3 layered three-lobed oxalis/clover rosettes
+/// (68-73 tris, 61-64 verts -> 1 cluster, `MAT_MOSS`, `sub = 0`, palette `(45,62,27)->(88,108,48)`,
+/// soft flutter on the clover leaflets).
+pub fn gen_clover_moss_tuft(seed: u32) -> RawMesh {
+    let segs: u32 = 10u32 + (asset_mix_seed(seed, 1u32) % 2u32)
+    let r_moss = asset_rand_range(seed, 2u32, 0.13, 0.17)
+    let h_moss = asset_rand_range(seed, 3u32, 0.042, 0.060)
+    let phase1 = asset_rand01(seed, 4u32) * std.f32.TAU
+    let phase2 = asset_rand01(seed, 5u32) * std.f32.TAU
+    let moss_seed = asset_mix_seed(seed, 6u32)
+
+    let out = raw_mesh_new(64u64, 224u64, true)
+    let mw_moss = core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8)
+
+    // 1. Multi-lobed 3-ring woodland moss pillow (31-34 verts, 50-55 tris).
+    let apex_y = h_moss * asset_rand_range(seed, 7u32, 0.96, 1.08)
+    push_vert(
+        mut out,
+        core.vec3(0.0, apex_y, 0.0),
+        core.vec3(0.0, 1.0, 0.0),
+        core.pack_tint_ao(72u8, 92u8, 39u8, 228u8),
+        mw_moss,
+    )
+
+    let ring_rad: [f32; 3] = [0.36, 0.72, 1.00]
+    let ring_h: [f32; 3] = [0.84, 0.44, 0.0]
+    for ring in 0u32..3u32 {
+        let rf = ring_rad[ring.to_u64()]
+        let hf = ring_h[ring.to_u64()]
+        for s in 0u32..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let lobe = 1.0 + 0.16 * std.f32.cos(ang * 3.0 + phase1) + 0.09 * std.f32.cos(ang * 5.0 + phase2)
+            let rad = r_moss * rf * lobe
+            let px = cs * rad
+            let pz = sn * rad
+            let hump = 0.84 + 0.30 * value_noise_3d(px * 14.0 + 2.1, ring.to_f32() * 1.7, pz * 14.0 - 1.3, moss_seed)
+            let py = if ring == 2u32 { -0.003 } else { h_moss * hf * hump }
+            let sun_t = std.f32.clamp(0.18 + 0.56 * hf + 0.24 * (hump - 0.84) * 3.0, 0.0, 0.82)
+            let ao = std.f32.clamp(0.28 + 0.62 * hf + 0.10 * (hump - 0.84) * 2.5, 0.24, 0.94)
+            push_vert(
+                mut out,
+                core.vec3(px, py, pz),
+                core.vec3(0.0, 1.0, 0.0),
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(45.0, 84.0, sun_t)),
+                    asset_f32_to_u8(std.f32.lerp(62.0, 102.0, sun_t)),
+                    asset_f32_to_u8(std.f32.lerp(27.0, 45.0, sun_t)),
+                    asset_frac_to_u8(ao),
+                ),
+                mw_moss,
+            )
+        }
+    }
+
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        push_tri(mut out, 0u32, 1u32 + next, 1u32 + s)
+    }
+    for ring in 0u32..2u32 {
+        let ra = 1u32 + ring * segs
+        let rb = ra + segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, ra + s, ra + next, rb + s)
+            push_tri(mut out, ra + next, rb + next, rb + s)
+        }
+    }
+    recompute_smooth_normals(mut out, 0u64, out.positions.len(), 0u64, out.indices.len())
+
+    // 2. Three layered 3-lobed heart-shaped oxalis/clover rosettes (3 * 10 = 30 verts, 18 tris).
+    let base_c_az = asset_rand01(seed, 50u32) * std.f32.TAU
+    let mw_hub = core.pack_material_wind(core.MAT_MOSS, 0u32, 16u8, 38u8)
+    let mw_lobe = core.pack_material_wind(core.MAT_MOSS, 0u32, 28u8, 92u8)
+
+    for c in 0u32..3u32 {
+        let salt = 100u32 + c * 43u32
+        let c_az = base_c_az + (c.to_f32() / 3.0) * std.f32.TAU + asset_rand_range(seed, salt + 1u32, -0.35, 0.35)
+        let (csn, ccs) = std.f32.sin_cos(c_az)
+        let dist = r_moss * asset_rand_range(seed, salt + 2u32, 0.24, 0.56)
+        let lift = h_moss * (0.85 - 0.28 * (dist / r_moss)) + asset_rand_range(seed, salt + 3u32, 0.016, 0.042)
+        let hub_pos = core.vec3(ccs * dist, lift, csn * dist)
+
+        let tilt_x = ccs * asset_rand_range(seed, salt + 4u32, 0.10, 0.28)
+        let tilt_z = csn * asset_rand_range(seed, salt + 5u32, 0.10, 0.28)
+        let l_up = core.vec3_normalize(core.vec3(tilt_x, 1.0, tilt_z))
+        let l_fwd = core.vec3_normalize(core.vec3_cross(core.vec3(-csn, 0.0, ccs), l_up))
+        let l_right = core.vec3_cross(l_up, l_fwd)
+
+        let leaf_r = asset_rand_range(seed, salt + 6u32, 0.036, 0.052)
+        let cup_h = leaf_r * asset_rand_range(seed, salt + 7u32, 0.14, 0.26)
+        let twist0 = asset_rand01(seed, salt + 8u32) * std.f32.TAU
+        let tone = asset_rand_range(seed, salt + 9u32, 0.68, 1.0)
+
+        let c_v_start = out.positions.len()
+        let c_i_start = out.indices.len()
+        let v_hub = c_v_start.to_u32()
+        push_vert(
+            mut out,
+            hub_pos,
+            l_up,
+            core.pack_tint_ao(
+                asset_f32_to_u8(std.f32.lerp(48.0, 62.0, tone)),
+                asset_f32_to_u8(std.f32.lerp(66.0, 82.0, tone)),
+                asset_f32_to_u8(std.f32.lerp(29.0, 36.0, tone)),
+                148u8,
+            ),
+            mw_hub,
+        )
+
+        let t_notch = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(58.0, 76.0, tone)),
+            asset_f32_to_u8(std.f32.lerp(78.0, 96.0, tone)),
+            asset_f32_to_u8(std.f32.lerp(34.0, 42.0, tone)),
+            214u8,
+        )
+        let t_lobe = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(70.0, 88.0, tone)),
+            asset_f32_to_u8(std.f32.lerp(90.0, 108.0, tone)),
+            asset_f32_to_u8(std.f32.lerp(39.0, 48.0, tone)),
+            246u8,
+        )
+
+        for lf in 0u32..3u32 {
+            let la = twist0 + (lf.to_f32() / 3.0) * std.f32.TAU + asset_rand_range(seed, salt + 12u32 + lf, -0.10, 0.10)
+            let d_ang: f32 = 0.44
+            let (sl, cl) = std.f32.sin_cos(la - d_ang)
+            let (sn, cn) = std.f32.sin_cos(la)
+            let (sr, cr) = std.f32.sin_cos(la + d_ang)
+
+            let dir_l = core.vec3_add(core.vec3_scale(l_right, cl), core.vec3_scale(l_fwd, sl))
+            let dir_n = core.vec3_add(core.vec3_scale(l_right, cn), core.vec3_scale(l_fwd, sn))
+            let dir_r = core.vec3_add(core.vec3_scale(l_right, cr), core.vec3_scale(l_fwd, sr))
+
+            let p_l = core.vec3_add(hub_pos, core.vec3_add(core.vec3_scale(dir_l, leaf_r * 1.04), core.vec3_scale(l_up, cup_h)))
+            let p_n = core.vec3_add(hub_pos, core.vec3_add(core.vec3_scale(dir_n, leaf_r * 0.72), core.vec3_scale(l_up, cup_h * 0.45)))
+            let p_r = core.vec3_add(hub_pos, core.vec3_add(core.vec3_scale(dir_r, leaf_r * 1.04), core.vec3_scale(l_up, cup_h)))
+
+            let vl = out.positions.len().to_u32()
+            push_vert(mut out, p_l, l_up, t_lobe, mw_lobe)
+            push_vert(mut out, p_n, l_up, t_notch, mw_lobe)
+            push_vert(mut out, p_r, l_up, t_lobe, mw_lobe)
+            // Counter-clockwise around +l_up (`l_right x l_fwd == -l_up`, so `dir_r x dir_n == +l_up`).
+            push_tri(mut out, v_hub, vl + 2u32, vl + 1u32)
+            push_tri(mut out, v_hub, vl + 1u32, vl)
+        }
+        recompute_smooth_normals(mut out, c_v_start, out.positions.len(), c_i_start, out.indices.len())
+    }
+    out
+}
+
+/// Emits a closed 3-sided crooked deadwood twig spindle (`base_apex` + `n_rings` + `tip_apex`)
+/// with outward CCW winding and smooth normals.
+priv fn emit_snapped_twig(
+    mut out: RawMesh,
+    p_base_apex: core.Vec3,
+    ring_centers: [core.Vec3],
+    ring_radii: [f32],
+    p_tip_apex: core.Vec3,
+) {
+    let n_rings = ring_centers.len().to_u32()
+    let v_start = out.positions.len()
+    let i_start = out.indices.len()
+    let mw = core.pack_material_wind(core.MAT_BARK, 0u32, 0u8, 0u8)
+
+    let base_idx = v_start.to_u32()
+    let f_first = safe_normalize_up(core.vec3_sub(ring_centers[0u64], p_base_apex))
+    push_vert(mut out, p_base_apex, core.vec3_scale(f_first, -1.0), 0u32, mw)
+
+    for r in 0u32..n_rings {
+        let cur = ring_centers[r.to_u64()]
+        let prev = if r == 0u32 { p_base_apex } else { ring_centers[(r - 1u32).to_u64()] }
+        let next = if r + 1u32 < n_rings { ring_centers[(r + 1u32).to_u64()] } else { p_tip_apex }
+        let (rx, ux, _) = frame_from_forward(core.vec3_sub(next, prev))
+        emit_tri_ring(mut out, cur, rx, ux, ring_radii[r.to_u64()], 0u32, mw)
+    }
+
+    let tip_idx = out.positions.len().to_u32()
+    let f_last = safe_normalize_up(core.vec3_sub(p_tip_apex, ring_centers[(n_rings - 1u32).to_u64()]))
+    push_vert(mut out, p_tip_apex, f_last, 0u32, mw)
+
+    let r0 = base_idx + 1u32
+    for s in 0u32..3u32 {
+        let next = (s + 1u32) % 3u32
+        push_tri(mut out, base_idx, r0 + next, r0 + s)
+    }
+    for r in 0u32..(n_rings - 1u32) {
+        let ra = r0 + r * 3u32
+        let rb = ra + 3u32
+        for s in 0u32..3u32 {
+            let next = (s + 1u32) % 3u32
+            push_tri(mut out, ra + s, ra + next, rb + s)
+            push_tri(mut out, ra + next, rb + next, rb + s)
+        }
+    }
+    let r_last = r0 + (n_rings - 1u32) * 3u32
+    for s in 0u32..3u32 {
+        let next = (s + 1u32) % 3u32
+        push_tri(mut out, r_last + s, r_last + next, tip_idx)
+    }
+    recompute_smooth_normals(mut out, v_start, out.positions.len(), i_start, out.indices.len())
+}
+
+/// 3-4 crooked, forked fallen deadwood twigs with pale grey-green lichen flecks
+/// `(74,64,52)->(112,108,92)`, grounded at `y = 0` (84-90 tris, 54-59 verts -> 1 cluster,
+/// `MAT_BARK`, `sub = 0`, zero wind).
+pub fn gen_twig_cluster(seed: u32) -> RawMesh {
+    let variant = asset_mix_seed(seed, 1u32) % 2u32
+    let twig_count: u32 = if variant == 0u32 { 3u32 } else { 4u32 }
+    let out = raw_mesh_new(64u64, 280u64, false)
+    let base_az = asset_rand01(seed, 2u32) * std.f32.TAU
+    let lichen_seed = asset_mix_seed(seed, 9u32)
+
+    for t in 0u32..twig_count {
+        let salt = 100u32 + t * 53u32
+        let az = base_az + (t.to_f32() / twig_count.to_f32()) * std.f32.TAU +
+            asset_rand_range(seed, salt + 1u32, -0.45, 0.45)
+        let (sn, cs) = std.f32.sin_cos(az)
+        let fwd = core.vec3(cs, 0.0, sn)
+        let right = core.vec3(-sn, 0.0, cs)
+
+        let len = asset_rand_range(seed, salt + 2u32, 0.20, 0.34)
+        let rad = asset_rand_range(seed, salt + 3u32, 0.0085, 0.0135)
+        let ox = asset_rand_range(seed, salt + 4u32, -0.09, 0.09)
+        let oz = asset_rand_range(seed, salt + 5u32, -0.09, 0.09)
+        let kink1 = asset_rand_range(seed, salt + 6u32, -0.032, 0.032)
+        let kink2 = asset_rand_range(seed, salt + 7u32, -0.038, 0.038)
+        let arch_y = asset_rand_range(seed, salt + 8u32, 0.006, 0.024)
+        let tilt_y = asset_rand_range(seed, salt + 9u32, -0.006, 0.016)
+        let origin = core.vec3(ox - fwd.x * len * 0.48, rad + 0.003 * t.to_f32(), oz - fwd.z * len * 0.48)
+
+        let p_base = origin
+        let p_r0 = core.vec3_add(origin, core.vec3(fwd.x * len * 0.14, 0.002, fwd.z * len * 0.14))
+        let p_r1 = core.vec3_add(origin, core.vec3(
+            fwd.x * len * 0.50 + right.x * kink1,
+            arch_y,
+            fwd.z * len * 0.50 + right.z * kink1,
+        ))
+        let p_r2 = core.vec3_add(origin, core.vec3(
+            fwd.x * len * 0.84 + right.x * kink2,
+            arch_y * 0.5 + tilt_y,
+            fwd.z * len * 0.84 + right.z * kink2,
+        ))
+        let p_tip = core.vec3_add(origin, core.vec3(
+            fwd.x * len + right.x * (kink2 * 1.15),
+            tilt_y + 0.004,
+            fwd.z * len + right.z * (kink2 * 1.15),
+        ))
+
+        emit_snapped_twig(mut out, p_base, [p_r0, p_r1, p_r2], [rad, rad * 0.84, rad * 0.62], p_tip)
+
+        // Add forked deadwood side-prongs: 2-ring forks on first 2 twigs in variant 0, 1-ring spurs otherwise.
+        let has_fork = variant == 0u32 || t < 3u32
+        if has_fork {
+            let side: f32 = if (t % 2u32) == 0u32 { 1.0 } else { -1.0 }
+            let f_yaw = side * asset_rand_range(seed, salt + 12u32, 0.52, 0.92)
+            let f_dir = spray_dir_from_branch(fwd, f_yaw, asset_rand_range(seed, salt + 13u32, 0.04, 0.22))
+            let f_len = len * asset_rand_range(seed, salt + 14u32, 0.34, 0.50)
+            let f_rad = rad * 0.66
+            let f_start = core.vec3_sub(p_r1, core.vec3_scale(f_dir, f_rad * 0.6))
+            let two_ring_fork = variant == 0u32 && t < 2u32
+            if two_ring_fork {
+                let f_r0 = core.vec3_add(p_r1, core.vec3_scale(f_dir, f_len * 0.22))
+                let f_r1 = core.vec3_add(p_r1, core.vec3_add(
+                    core.vec3_scale(f_dir, f_len * 0.72),
+                    core.vec3(right.x * side * 0.012, 0.008, right.z * side * 0.012),
+                ))
+                let f_tip = core.vec3_add(p_r1, core.vec3_add(
+                    core.vec3_scale(f_dir, f_len),
+                    core.vec3(right.x * side * 0.016, 0.012, right.z * side * 0.016),
+                ))
+                emit_snapped_twig(mut out, f_start, [f_r0, f_r1], [f_rad, f_rad * 0.64], f_tip)
+            } else {
+                let f_r0 = core.vec3_add(p_r1, core.vec3_scale(f_dir, f_len * 0.42))
+                let f_tip = core.vec3_add(p_r1, core.vec3_scale(f_dir, f_len))
+                emit_snapped_twig(mut out, f_start, [f_r0], [f_rad], f_tip)
+            }
+        }
+    }
+
+    // Ground the entire twig cluster cleanly at y = 0.0 and paint weathered bark + lichen flecks.
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    for v in 0u64..out.positions.len() {
+        let py = out.positions[v].y
+        if py < min_y { min_y = py }
+        if py > max_y { max_y = py }
+    }
+    let span_y = std.f32.max(max_y - min_y, 0.02)
+    for v in 0u64..out.positions.len() {
+        let p0 = out.positions[v]
+        let p = core.vec3(p0.x, p0.y - min_y, p0.z)
+        out.positions[v] = p
+        let n = out.normals[v]
+        let h_t = std.f32.clamp(p.y / span_y, 0.0, 1.0)
+        let wood_n = value_noise_3d(p.x * 22.0 + 1.3, p.y * 22.0, p.z * 22.0 - 2.7, lichen_seed)
+        let lichen_n = value_noise_3d(p.x * 34.0 - 4.1, p.y * 34.0 + 2.2, p.z * 34.0 + 3.5, lichen_seed ^ 0x5A5Au32)
+        let lichen_t = if n.y > 0.14 { geom_smoothstep(0.52, 0.72, lichen_n) } else { 0.0 }
+
+        let wr = std.f32.lerp(74.0, 96.0, wood_n)
+        let wg = std.f32.lerp(64.0, 84.0, wood_n)
+        let wb = std.f32.lerp(52.0, 70.0, wood_n)
+        let cr = std.f32.lerp(wr, 112.0, lichen_t)
+        let cg = std.f32.lerp(wg, 108.0, lichen_t)
+        let cb = std.f32.lerp(wb, 92.0, lichen_t)
+        let ao = std.f32.clamp(0.28 + 0.44 * geom_smoothstep(-0.35, 0.65, n.y) + 0.24 * h_t, 0.24, 0.96)
+        out.tint_ao[v] = core.pack_tint_ao(asset_f32_to_u8(cr), asset_f32_to_u8(cg), asset_f32_to_u8(cb), asset_frac_to_u8(ao))
+    }
+    out
+}
+
+/// Sculpts a unit-direction polyhedron into an angular cleaved wet slate-granite pebble embedded
+/// into the soil (`MAT_ROCK`, `sub = 0`, zero wind) with smooth outward normals and crevice base AO.
+priv fn emit_sculpted_pebble(
+    mut out: RawMesh,
+    seed: u32,
+    salt: u32,
+    unit_dirs: [core.Vec3],
+    local_indices: [u32],
+    center_xz: core.Vec3,
+    radius: f32,
+) {
+    let sx = radius * asset_rand_range(seed, salt + 1u32, 0.92, 1.32)
+    let sy = radius * asset_rand_range(seed, salt + 2u32, 0.48, 0.74)
+    let sz = radius * asset_rand_range(seed, salt + 3u32, 0.86, 1.24)
+    let yaw = asset_rand01(seed, salt + 4u32) * std.f32.TAU
+    let (sy_s, sy_c) = std.f32.sin_cos(yaw)
+    let noise_seed = asset_mix_seed(seed, salt + 5u32)
+    let tone_bias = asset_rand_range(seed, salt + 6u32, -0.10, 0.12)
+
+    // 3 star-shaped planar cleavage cuts for crisp angular slate-granite facets.
+    let cut_n: Vec<core.Vec3> = Vec.with_capacity(3)
+    let cut_d: Vec<f32> = Vec.with_capacity(3)
+    let cut_az0 = asset_rand01(seed, salt + 7u32) * std.f32.TAU
+    for c in 0u32..3u32 {
+        let ang = cut_az0 + (c.to_f32() / 3.0) * std.f32.TAU + asset_rand_range(seed, salt + 10u32 + c, -0.35, 0.35)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let elev = asset_rand_range(seed, salt + 14u32 + c, 0.10, 0.74)
+        let horiz = std.f32.sqrt(std.f32.max(0.08, 1.0 - elev * elev))
+        let pn = core.vec3_normalize(core.vec3(cs * horiz, elev, sn * horiz))
+        let eff_r = std.f32.sqrt((pn.x * sx) * (pn.x * sx) + (pn.y * sy) * (pn.y * sy) + (pn.z * sz) * (pn.z * sz))
+        cut_n.push(pn)
+        cut_d.push(eff_r * asset_rand_range(seed, salt + 18u32 + c, 0.64, 0.82))
+    }
+
+    let v_start = out.positions.len()
+    let i_start = out.indices.len()
+    let base_u32 = v_start.to_u32()
+    let mw = core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8)
+
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    for i in 0u64..unit_dirs.len() {
+        let d = unit_dirs[i]
+        let n_val = value_noise_3d(d.x * 2.8 + 3.1, d.y * 2.8 - 1.4, d.z * 2.8 + 2.2, noise_seed)
+        let disp = 0.86 + (n_val - 0.5) * 0.28
+        let p = core.vec3(d.x * sx * disp, d.y * sy * disp, d.z * sz * disp)
+        for c in 0u64..3u64 {
+            let (p_next, _) = apply_cleavage_cut(p, cut_n[c], cut_d[c])
+            p = p_next
+        }
+        let (p_flat, _) = apply_cleavage_cut(p, core.vec3(0.0, -1.0, 0.0), 0.42 * sy)
+        let rx = p_flat.x * sy_c - p_flat.z * sy_s
+        let rz = p_flat.x * sy_s + p_flat.z * sy_c
+        let pw = core.vec3(center_xz.x + rx, p_flat.y, center_xz.z + rz)
+        if pw.y < min_y { min_y = pw.y }
+        if pw.y > max_y { max_y = pw.y }
+        push_vert(mut out, pw, d, 0u32, mw)
+    }
+
+    for k in 0u64..local_indices.len() {
+        out.indices.push(base_u32 + local_indices[k])
+    }
+    let v_end = out.positions.len()
+    recompute_smooth_normals(mut out, v_start, v_end, i_start, out.indices.len())
+
+    // Embed bottom ~26% of the pebble into the soil and bake wet slate-granite + crevice base AO.
+    let span_y = std.f32.max(max_y - min_y, 0.015)
+    let y_shift = -min_y - span_y * 0.26
+    for v in v_start..v_end {
+        let p0 = out.positions[v]
+        let p = core.vec3(p0.x, p0.y + y_shift, p0.z)
+        out.positions[v] = p
+        let n = out.normals[v]
+        let h_t = std.f32.clamp((p0.y - min_y) / span_y, 0.0, 1.0)
+        let r_n = value_noise_3d(p.x * 16.0 - 2.3, p.y * 16.0 + 1.1, p.z * 16.0 + 4.2, noise_seed ^ 0x3C6Eu32)
+        let shade = std.f32.clamp(0.18 + 0.48 * r_n + 0.34 * std.f32.max(0.0, n.y) + tone_bias, 0.0, 1.0)
+        let cr = std.f32.lerp(66.0, 118.0, shade)
+        let cg = std.f32.lerp(70.0, 121.0, shade)
+        let cb = std.f32.lerp(74.0, 118.0, shade)
+        let ao = std.f32.clamp(0.18 + 0.78 * geom_smoothstep(0.12, 0.78, h_t) * (0.72 + 0.28 * std.f32.max(0.0, n.y)), 0.16, 0.98)
+        out.tint_ao[v] = core.pack_tint_ao(asset_f32_to_u8(cr), asset_f32_to_u8(cg), asset_f32_to_u8(cb), asset_frac_to_u8(ao))
+    }
+}
+
+/// Builds a 16-vertex, 28-triangle unit polyhedron (top + 2 staggered 7-rings + bottom) for pebbles.
+priv fn pebble_unit_16v() -> (Vec<core.Vec3>, Vec<u32>) {
+    let dirs: Vec<core.Vec3> = Vec.with_capacity(16)
+    let idx: Vec<u32> = Vec.with_capacity(84)
+    dirs.push(core.vec3(0.0, 1.0, 0.0))
+    let segs: u32 = 7u32
+    for s in 0u32..segs {
+        let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+        let (sn, cs) = std.f32.sin_cos(ang)
+        dirs.push(core.vec3_normalize(core.vec3(cs * 0.86, 0.50, sn * 0.86)))
+    }
+    for s in 0u32..segs {
+        let ang = ((s.to_f32() + 0.5) / segs.to_f32()) * std.f32.TAU
+        let (sn, cs) = std.f32.sin_cos(ang)
+        dirs.push(core.vec3_normalize(core.vec3(cs * 0.88, -0.46, sn * 0.88)))
+    }
+    dirs.push(core.vec3(0.0, -1.0, 0.0))
+
+    let r0: u32 = 1u32
+    let r1: u32 = 1u32 + segs
+    let bot: u32 = 1u32 + 2u32 * segs
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        idx.push(0u32); idx.push(r0 + next); idx.push(r0 + s)
+        idx.push(r0 + s); idx.push(r0 + next); idx.push(r1 + s)
+        idx.push(r0 + next); idx.push(r1 + next); idx.push(r1 + s)
+        idx.push(r1 + s); idx.push(r1 + next); idx.push(bot)
+    }
+    (dirs, idx)
+}
+
+/// Builds a 12-vertex, 20-triangle unit icosahedron for crisp angular pebbles.
+priv fn pebble_unit_12v() -> (Vec<core.Vec3>, Vec<u32>) {
+    let phi: f32 = 1.61803398875
+    let dirs: Vec<core.Vec3> = [
+        core.vec3_normalize(core.vec3(-1.0, phi, 0.0)),
+        core.vec3_normalize(core.vec3(1.0, phi, 0.0)),
+        core.vec3_normalize(core.vec3(-1.0, -phi, 0.0)),
+        core.vec3_normalize(core.vec3(1.0, -phi, 0.0)),
+        core.vec3_normalize(core.vec3(0.0, -1.0, phi)),
+        core.vec3_normalize(core.vec3(0.0, 1.0, phi)),
+        core.vec3_normalize(core.vec3(0.0, -1.0, -phi)),
+        core.vec3_normalize(core.vec3(0.0, 1.0, -phi)),
+        core.vec3_normalize(core.vec3(phi, 0.0, -1.0)),
+        core.vec3_normalize(core.vec3(phi, 0.0, 1.0)),
+        core.vec3_normalize(core.vec3(-phi, 0.0, -1.0)),
+        core.vec3_normalize(core.vec3(-phi, 0.0, 1.0)),
+    ]
+    let idx: Vec<u32> = [
+        0u32, 11u32, 5u32,  0u32, 5u32, 1u32,   0u32, 1u32, 7u32,   0u32, 7u32, 10u32,  0u32, 10u32, 11u32,
+        1u32, 5u32, 9u32,   5u32, 11u32, 4u32,  11u32, 10u32, 2u32, 10u32, 7u32, 6u32,   7u32, 1u32, 8u32,
+        3u32, 9u32, 4u32,   3u32, 4u32, 2u32,   3u32, 2u32, 6u32,   3u32, 6u32, 8u32,    3u32, 8u32, 9u32,
+        4u32, 9u32, 5u32,   2u32, 4u32, 11u32,  6u32, 2u32, 10u32,  8u32, 6u32, 7u32,    9u32, 8u32, 1u32,
+    ]
+    (dirs, idx)
+}
+
+/// 4-5 embedded angular wet slate-granite pebbles of varied sizes `(66,70,74)->(118,121,118)`
+/// with dark crevice base AO (108-112 tris, 64 verts -> 1 cluster, `MAT_ROCK`, `sub = 0`, zero wind).
+pub fn gen_pebble_cluster(seed: u32) -> RawMesh {
+    let variant = asset_mix_seed(seed, 1u32) % 2u32
+    let out = raw_mesh_new(64u64, 340u64, false)
+    let (dirs16, idx16) = pebble_unit_16v()
+    let base_az = asset_rand01(seed, 2u32) * std.f32.TAU
+
+    if variant == 0u32 {
+        // 4 varied angular pebbles (4 * 16v = 64 verts, 4 * 28t = 112 tris).
+        let radii: [f32; 4] = [
+            asset_rand_range(seed, 10u32, 0.082, 0.106),
+            asset_rand_range(seed, 11u32, 0.056, 0.074),
+            asset_rand_range(seed, 12u32, 0.044, 0.058),
+            asset_rand_range(seed, 13u32, 0.032, 0.046),
+        ]
+        let dists: [f32; 4] = [0.025, 0.115, 0.125, 0.105]
+        for p in 0u32..4u32 {
+            let ang = base_az + (p.to_f32() / 4.0) * std.f32.TAU + asset_rand_range(seed, 20u32 + p, -0.32, 0.32)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let d = dists[p.to_u64()] * asset_rand_range(seed, 30u32 + p, 0.85, 1.15)
+            emit_sculpted_pebble(
+                mut out, seed, 100u32 + p * 47u32, dirs16, idx16,
+                core.vec3(cs * d, 0.0, sn * d), radii[p.to_u64()],
+            )
+        }
+    } else {
+        // 5 varied angular pebbles: 1 large 16v hero cobble + 4 icosahedron pebbles (64 verts, 108 tris).
+        let (dirs12, idx12) = pebble_unit_12v()
+        let r0 = asset_rand_range(seed, 10u32, 0.084, 0.108)
+        let ox0 = asset_rand_range(seed, 14u32, -0.025, 0.025)
+        let oz0 = asset_rand_range(seed, 15u32, -0.025, 0.025)
+        emit_sculpted_pebble(mut out, seed, 100u32, dirs16, idx16, core.vec3(ox0, 0.0, oz0), r0)
+
+        let radii: [f32; 4] = [
+            asset_rand_range(seed, 11u32, 0.058, 0.074),
+            asset_rand_range(seed, 12u32, 0.046, 0.060),
+            asset_rand_range(seed, 13u32, 0.036, 0.048),
+            asset_rand_range(seed, 16u32, 0.028, 0.040),
+        ]
+        for p in 0u32..4u32 {
+            let ang = base_az + (p.to_f32() / 4.0) * std.f32.TAU + asset_rand_range(seed, 20u32 + p, -0.34, 0.34)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let d = (r0 + radii[p.to_u64()] + 0.022) * asset_rand_range(seed, 30u32 + p, 0.85, 1.18)
+            emit_sculpted_pebble(
+                mut out, seed, 150u32 + p * 47u32, dirs12, idx12,
+                core.vec3(cs * d, 0.0, sn * d), radii[p.to_u64()],
+            )
+        }
+    }
+    out
+}
+
+// ============================================================================
+// M8 Hero Botanical Conifer (~26,000-35,000 tris)
+// ============================================================================
+
+/// High-resolution gnarled old-growth conifer trunk (18 radial segs x 16 height rings + apex = 558 tris)
+/// with 5-7 lobed buttress root flares, dual-frequency bark furrows, and organic lean/sway.
+priv fn emit_hero_conifer_trunk(
+    mut out: RawMesh,
+    seed: u32,
+    total_h: f32,
+    base_r: f32,
+    top_r: f32,
+    buttress_strength: f32,
+    lean_x: f32,
+    lean_z: f32,
+    sway_x: f32,
+    sway_z: f32,
+    bark_dark: core.Vec3,
+    bark_light: core.Vec3,
+) {
+    let segs: u32 = 18u32
+    let rings: u32 = 16u32
+    let buttress_lobes: f32 = 5.0 + std.f32.floor(asset_rand01(seed, 5u32) * 3.0)
+    let buttress_phase = asset_rand01(seed, 6u32) * std.f32.TAU
+    let furrow_phase = asset_rand01(seed, 9u32) * std.f32.TAU
+    let bark_seed = asset_mix_seed(seed, 19u32)
+    let v_start = out.positions.len()
+    let i_start = out.indices.len()
+
+    for ring in 0u32..rings {
+        let rf = ring.to_f32() / (rings - 1u32).to_f32()
+        let h_frac = rf * rf * 0.22 + rf * 0.76
+        let center = trunk_centerline(h_frac, total_h, lean_x, lean_z, sway_x, sway_z)
+        let taper = std.f32.lerp(base_r, top_r, std.f32.sqrt(h_frac))
+        let root_env = 1.0 - geom_smoothstep(0.0, 0.22, h_frac)
+        let root_flare = root_env * root_env * buttress_strength
+        let bend_u8 = asset_frac_to_u8(h_frac * h_frac)
+        let base_ao = 0.28 + 0.58 * geom_smoothstep(0.0, 0.30, h_frac)
+
+        for s in 0u32..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let flute = 0.5 + 0.5 * std.f32.cos(ang * buttress_lobes + buttress_phase)
+            let furrow_coarse = 0.068 * std.f32.cos(ang * 9.0 + h_frac * 4.2 + furrow_phase)
+            let furrow_fine = 0.036 * std.f32.cos(ang * 18.0 - h_frac * 6.5 + furrow_phase * 1.7)
+            let gnarl = (value_noise_3d(cs * 2.8 + 1.4, h_frac * 9.0, sn * 2.8 - 2.1, bark_seed) - 0.5) * 0.11
+            let rad = taper * (1.0 + root_flare * (0.36 + 1.18 * flute) + furrow_coarse + furrow_fine + gnarl)
+            let y_pos = if ring == 0u32 { -0.18 } else { center.y }
+            let crevice_ao = std.f32.clamp(
+                base_ao * (0.68 + 0.32 * flute) * (0.86 + (furrow_coarse + furrow_fine) * 1.8),
+                0.20, 0.90,
+            )
+            let ridge_t = std.f32.clamp(
+                0.14 + 0.38 * flute + (furrow_coarse + furrow_fine) * 3.4 + 0.26 * (gnarl + 0.055) * 9.0 + 0.14 * h_frac,
+                0.0, 1.0,
+            )
+            push_vert(
+                mut out,
+                core.vec3(center.x + cs * rad, y_pos, center.z + sn * rad),
+                core.vec3(cs, 0.0, sn),
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, ridge_t)),
+                    asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, ridge_t)),
+                    asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, ridge_t)),
+                    asset_frac_to_u8(crevice_ao),
+                ),
+                core.pack_material_wind(core.MAT_BARK, 0u32, bend_u8, 0u8),
+            )
+        }
+    }
+
+    let apex_idx = out.positions.len().to_u32()
+    push_vert(
+        mut out,
+        trunk_centerline(1.0, total_h, lean_x, lean_z, sway_x, sway_z),
+        core.vec3(0.0, 1.0, 0.0),
+        core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, 0.72)),
+            asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, 0.72)),
+            asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, 0.72)),
+            asset_frac_to_u8(0.88),
+        ),
+        core.pack_material_wind(core.MAT_BARK, 0u32, 255u8, 0u8),
+    )
+
+    let base_u32 = v_start.to_u32()
+    for ring in 0u32..(rings - 1u32) {
+        let r0 = base_u32 + ring * segs
+        let r1 = base_u32 + (ring + 1u32) * segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, r0 + s, r1 + s, r0 + next)
+            push_tri(mut out, r0 + next, r1 + s, r1 + next)
+        }
+    }
+    let top_ring = base_u32 + (rings - 1u32) * segs
+    for s in 0u32..segs {
+        push_tri(mut out, top_ring + s, apex_idx, top_ring + (s + 1u32) % segs)
+    }
+    recompute_smooth_normals(mut out, v_start, out.positions.len(), i_start, out.indices.len())
+}
+
+/// Evaluates a point along a 3-segment piecewise-linear catenary bough `p0 -> p1 -> p2 -> p3`.
+@inline(always)
+priv fn bough_spline_point(p0: core.Vec3, p1: core.Vec3, p2: core.Vec3, p3: core.Vec3, u: f32) -> core.Vec3 {
+    let cu = std.f32.clamp(u, 0.0, 1.0)
+    if cu < 0.36 {
+        let t = cu / 0.36
+        core.vec3_add(p0, core.vec3_scale(core.vec3_sub(p1, p0), t))
+    } else if cu < 0.72 {
+        let t = (cu - 0.36) / 0.36
+        core.vec3_add(p1, core.vec3_scale(core.vec3_sub(p2, p1), t))
+    } else {
+        let t = (cu - 0.72) / 0.28
+        core.vec3_add(p2, core.vec3_scale(core.vec3_sub(p3, p2), t))
+    }
+}
+
+/// Clamps hero Douglas Fir needle color to calibrated desaturated PNW palette `(30,48,33)->(68,88,54)`.
+@inline(always)
+priv fn hero_fir_tint(r: f32, g: f32, b: f32) -> core.Vec3 {
+    core.vec3(
+        std.f32.clamp(r, 34.0, 60.0),
+        std.f32.clamp(g, 54.0, 79.0),
+        std.f32.clamp(b, 37.0, 52.0),
+    )
+}
+
+/// M8 Hero Botanical Pacific Northwest Douglas Fir (~24,000-36,000 tris): gnarled buttress-flared
+/// trunk, 5-7 bare lower deadwood snags, 26-32 asymmetric wind-sculpted catenary branch whorls
+/// with upturned outer tips and crown windows, secondary lateral sub-branches at +-35..55 deg,
+/// and dense folded V-section needle-spray ribbons (`MAT_FOLIAGE`, `sub = 0`) transitioning from
+/// dark shaded inner crown `(30,48,33)` (AO 60..140) to sunlit olive-emerald tips `(68,88,54)` (AO 210..255).
+pub fn gen_hero_douglas_fir(seed: u32) -> RawMesh {
+    let total_h = asset_rand_range(seed, 1u32, 15.0, 19.2)
+    let base_r = asset_rand_range(seed, 2u32, 0.41, 0.51)
+    let top_r: f32 = 0.042
+    let lean_x = asset_rand_range(seed, 3u32, -0.40, 0.40)
+    let lean_z = asset_rand_range(seed, 4u32, -0.40, 0.40)
+    let sway_x = asset_rand_range(seed, 7u32, -0.22, 0.22)
+    let sway_z = asset_rand_range(seed, 8u32, -0.22, 0.22)
+    let bark_dark = core.vec3(36.0, 28.0, 23.0)
+    let bark_light = core.vec3(84.0, 64.0, 48.0)
+
+    let out = raw_mesh_new(34000u64, 108000u64, true)
+    emit_hero_conifer_trunk(
+        mut out, seed, total_h, base_r, top_r, 0.85,
+        lean_x, lean_z, sway_x, sway_z, bark_dark, bark_light,
+    )
+
+    let whorl_count: u32 = 26u32 + (asset_mix_seed(seed, 11u32) % 7u32)
+    let max_bough = asset_rand_range(seed, 12u32, 3.15, 3.85) * (total_h / 16.8)
+
+    // 5-7 bare lower deadwood snags on the lower 12-24% of the trunk, each with a broken side spur.
+    let snag_count: u32 = 5u32 + (asset_mix_seed(seed, 51u32) % 3u32)
+    let snag_az0 = asset_rand01(seed, 52u32) * std.f32.TAU
+    for k in 0u32..snag_count {
+        let s_salt = 650u32 + k * 37u32
+        let slot_t = (k.to_f32() + asset_rand_range(seed, s_salt, 0.14, 0.86)) / snag_count.to_f32()
+        let sh_frac = std.f32.lerp(0.12, 0.24, slot_t)
+        let s_pt = trunk_centerline(sh_frac, total_h, lean_x, lean_z, sway_x, sway_z)
+        let s_trunk_r = std.f32.lerp(base_r, top_r, std.f32.sqrt(sh_frac))
+        let s_az = snag_az0 + k.to_f32() * 2.3999632 + asset_rand_range(seed, s_salt + 1u32, -0.42, 0.42)
+        let (s_sn, s_cs) = std.f32.sin_cos(s_az)
+        let s_dir0 = core.vec3(s_cs, 0.0, s_sn)
+        let s_len = max_bough * asset_rand_range(seed, s_salt + 2u32, 0.20, 0.34)
+        let s_slope = asset_rand_range(seed, s_salt + 3u32, -0.36, 0.04)
+        let s_dir1 = spray_dir_from_branch(s_dir0, asset_rand_range(seed, s_salt + 4u32, -0.28, 0.28), s_slope + asset_rand_range(seed, s_salt + 5u32, -0.18, 0.12))
+        let s_base = core.vec3_add(s_pt, core.vec3_scale(s_dir0, s_trunk_r * 0.64))
+        let s_mid = core.vec3_add(s_base, core.vec3(s_dir0.x * s_len * 0.52, s_len * s_slope * 0.52, s_dir0.z * s_len * 0.52))
+        let s_tip = core.vec3_add(s_mid, core.vec3_scale(s_dir1, s_len * 0.48))
+        let s_rad = std.f32.max(0.018, s_trunk_r * asset_rand_range(seed, s_salt + 6u32, 0.10, 0.16))
+        let s_tone = asset_rand_range(seed, s_salt + 7u32, 0.20, 0.66)
+        let s_bend = asset_frac_to_u8(sh_frac * sh_frac)
+        let br = asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, s_tone))
+        let bg = asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, s_tone))
+        let bb = asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, s_tone))
+        emit_woody_limb(mut out, s_base, s_mid, s_tip, s_rad, s_rad * 0.52, true, br, bg, bb, 68u8, 162u8, s_bend, s_bend)
+
+        let sp_side: f32 = if (k % 2u32) == 0u32 { 1.0 } else { -1.0 }
+        let sp_dir = spray_dir_from_branch(s_dir0, sp_side * asset_rand_range(seed, s_salt + 8u32, 0.55, 0.95), asset_rand_range(seed, s_salt + 9u32, -0.22, 0.18))
+        let sp_tip = core.vec3_add(s_mid, core.vec3_scale(sp_dir, s_len * asset_rand_range(seed, s_salt + 10u32, 0.24, 0.42)))
+        emit_woody_limb(mut out, s_mid, sp_tip, sp_tip, s_rad * 0.48, s_rad * 0.24, false, br, bg, bb, 92u8, 178u8, s_bend, s_bend)
+    }
+
+    // Prevailing wind axis for realistic windward crown gaps and leeward fullness.
+    let wind_az = asset_rand01(seed, 18u32) * std.f32.TAU
+    let (wind_sn, wind_cs) = std.f32.sin_cos(wind_az)
+    let h_start: f32 = 0.22
+    let h_span: f32 = 0.745
+
+    for w in 0u32..whorl_count {
+        let wf = w.to_f32() / (whorl_count - 1u32).to_f32()
+        let h_jitter = (asset_rand01(seed, 1000u32 + w * 17u32) - 0.5) * 0.018
+        let h_frac = std.f32.clamp(h_start + wf * h_span + h_jitter, h_start - 0.004, h_start + h_span)
+        let crown_t = std.f32.clamp((h_frac - h_start) / h_span, 0.0, 1.0)
+        let envelope = (1.0 - crown_t * 0.84) * (0.94 + 0.24 * std.f32.sin(crown_t * std.f32.PI))
+
+        let w_var = asset_mix_seed(seed, 1200u32 + w) % 2u32
+        let branches_in_whorl: u32 = if crown_t < 0.30 {
+            6u32 + w_var
+        } else if crown_t < 0.68 {
+            5u32 + w_var
+        } else {
+            4u32 + w_var
+        }
+        let whorl_twist = w.to_f32() * 2.3999632 + asset_rand_range(seed, 1300u32 + w, -0.28, 0.28)
+        let skipped_in_whorl: u32 = 0u32
+
+        for b in 0u32..branches_in_whorl {
+            let salt = 4000u32 + w * 197u32 + b * 41u32
+            let az = whorl_twist + (b.to_f32() / branches_in_whorl.to_f32()) * std.f32.TAU +
+                asset_rand_range(seed, salt + 1u32, -0.30, 0.30)
+            let (sn, cs) = std.f32.sin_cos(az)
+            let rad_dir = core.vec3(cs, 0.0, sn)
+            let wind_dot = cs * wind_cs + sn * wind_sn
+
+            // Intentional windward crown windows (at most 1-2 skips per mid-crown whorl).
+            if skipped_in_whorl < 2u32 && crown_t > 0.10 && crown_t < 0.88 {
+                let skip_prob = 0.09 + std.f32.max(0.0, -wind_dot) * 0.11
+                if asset_rand01(seed, salt + 2u32) < skip_prob {
+                    skipped_in_whorl += 1u32
+                    continue
+                }
+            }
+
+            let b_h_frac = std.f32.clamp(
+                h_frac + asset_rand_range(seed, salt + 3u32, -0.014, 0.014),
+                h_start - 0.008, 0.968,
+            )
+            let trunk_pt = trunk_centerline(b_h_frac, total_h, lean_x, lean_z, sway_x, sway_z)
+            let trunk_rad = std.f32.lerp(base_r, top_r, std.f32.sqrt(b_h_frac))
+            let bend_base_f = b_h_frac * b_h_frac
+            let bend_base = asset_frac_to_u8(bend_base_f)
+            let bend_mid = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.08, 0.0, 1.0))
+            let bend_tip = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.16, 0.0, 1.0))
+
+            let wind_len_mod = 1.0 + wind_dot * 0.12
+            let short_mod = if asset_rand01(seed, salt + 4u32) < 0.18 {
+                asset_rand_range(seed, salt + 5u32, 0.66, 0.84)
+            } else {
+                1.0
+            }
+            let b_len = std.f32.max(
+                0.42,
+                max_bough * envelope * asset_rand_range(seed, salt + 6u32, 0.82, 1.18) * wind_len_mod * short_mod,
+            )
+
+            // Catenary gravity droop across inner/mid bough transitioning to upturned sunlit outer tip.
+            let slope_y = std.f32.lerp(-0.28, 0.24, crown_t) + asset_rand_range(seed, salt + 7u32, -0.10, 0.10)
+            let cat_droop = b_len * std.f32.lerp(0.22, 0.06, crown_t)
+            let tip_upsweep = b_len * asset_rand_range(seed, salt + 8u32, 0.08, 0.18)
+            let side_drift = asset_rand_range(seed, salt + 9u32, -0.10, 0.10) * b_len
+            let lat_vec = core.vec3(-sn, 0.0, cs)
+
+            let b_p0 = core.vec3_add(trunk_pt, core.vec3_scale(rad_dir, trunk_rad * 0.62))
+            let b_p1 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len * 0.36 + lat_vec.x * side_drift * 0.35,
+                b_len * slope_y * 0.36 - cat_droop * 0.72,
+                rad_dir.z * b_len * 0.36 + lat_vec.z * side_drift * 0.35,
+            ))
+            let b_p2 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len * 0.72 + lat_vec.x * side_drift * 0.80,
+                b_len * slope_y * 0.72 - cat_droop * 0.88 + tip_upsweep * 0.22,
+                rad_dir.z * b_len * 0.72 + lat_vec.z * side_drift * 0.80,
+            ))
+            let b_p3 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len + lat_vec.x * side_drift,
+                b_len * slope_y * 0.92 - cat_droop * 0.32 + tip_upsweep,
+                rad_dir.z * b_len + lat_vec.z * side_drift,
+            ))
+
+            let limb_r = std.f32.max(0.015, b_len * 0.033)
+            let bark_t = asset_rand_range(seed, salt + 10u32, 0.22, 0.76)
+            let br = asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, bark_t))
+            let bg = asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, bark_t))
+            let bb = asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, bark_t))
+            let ao_b0 = asset_frac_to_u8(std.f32.clamp(0.24 + 0.24 * b_h_frac, 0.22, 0.76))
+            let ao_b2 = asset_frac_to_u8(std.f32.clamp(0.48 + 0.28 * b_h_frac, 0.40, 0.88))
+            let ao_b3 = asset_frac_to_u8(std.f32.clamp(0.64 + 0.26 * b_h_frac, 0.56, 0.95))
+
+            emit_tapered_bough_3seg(
+                mut out, b_p0, b_p1, b_p2, b_p3,
+                limb_r, limb_r * 0.62, limb_r * 0.32,
+                br, bg, bb, ao_b0, ao_b2, ao_b3, bend_base, bend_mid, bend_tip,
+            )
+
+            let vert_sun = 0.86 + 0.22 * b_h_frac
+            let fol_var = asset_rand_range(seed, salt + 11u32, -2.0, 2.0)
+            let ao_deep = std.f32.clamp(0.24 + 0.20 * b_h_frac, 0.24, 0.54)
+            let ao_mid = std.f32.clamp(0.52 + 0.24 * b_h_frac, 0.48, 0.82)
+            let ao_outer = std.f32.clamp(0.84 + 0.16 * b_h_frac, 0.82, 1.0)
+
+            // Secondary lateral sub-branches branching off the primary bough at +-35..55 deg.
+            let sub_pairs: u32 = if crown_t < 0.36 { 4u32 } else if crown_t < 0.72 { 3u32 } else { 2u32 }
+            for sp in 0u32..sub_pairs {
+                let sp_f = if sub_pairs == 1u32 { 0.5 } else { sp.to_f32() / (sub_pairs - 1u32).to_f32() }
+                let u_pair = std.f32.lerp(0.22, 0.82, sp_f)
+                let sub_env = std.f32.lerp(0.56, 0.28, sp_f)
+                for side_i in 0u32..2u32 {
+                    let side: f32 = if side_i == 0u32 { -1.0 } else { 1.0 }
+                    let s_salt = salt + 60u32 + sp * 29u32 + side_i * 13u32
+                    let u_sub = std.f32.clamp(u_pair + side * 0.025 + asset_rand_range(seed, s_salt, -0.02, 0.02), 0.16, 0.88)
+                    let sub_origin = bough_spline_point(b_p0, b_p1, b_p2, b_p3, u_sub)
+                    let sub_yaw = side * asset_rand_range(seed, s_salt + 1u32, 0.61, 0.96)
+                    let sub_pitch = slope_y * 0.65 - 0.14 * (1.0 - u_sub) + 0.10 * u_sub + asset_rand_range(seed, s_salt + 2u32, -0.08, 0.08)
+                    let sub_dir = spray_dir_from_branch(rad_dir, sub_yaw, sub_pitch)
+                    let sub_len = std.f32.max(0.22, b_len * sub_env * asset_rand_range(seed, s_salt + 3u32, 0.82, 1.16))
+                    let sub_tip = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len))
+                    let sub_bend = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.06 + 0.14 * u_sub, 0.0, 1.0))
+
+                    if crown_t < 0.72 {
+                        let sub_r = std.f32.max(0.009, limb_r * std.f32.lerp(0.46, 0.24, u_sub))
+                        emit_woody_limb(mut out, sub_origin, sub_tip, sub_tip, sub_r, sub_r * 0.45, false, br, bg, bb, ao_b0, ao_b3, bend_mid, sub_bend)
+                    }
+
+                    // 3 dense folded V-section needle-spray ribbons clothing each secondary sub-branch.
+                    let radial_sun = std.f32.clamp(u_sub * 0.78 + 0.22 * b_h_frac, 0.0, 1.0)
+                    let c_in = hero_fir_tint(
+                        (std.f32.lerp(35.0, 49.0, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(55.0, 68.0, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(38.0, 45.0, radial_sun) + fol_var * 0.5) * vert_sun,
+                    )
+                    let c_out = hero_fir_tint(
+                        (std.f32.lerp(47.0, 60.0, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(66.0, 78.0, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(44.0, 51.0, radial_sun) + fol_var * 0.5) * vert_sun,
+                    )
+                    let sub_ao0 = std.f32.lerp(ao_deep, ao_mid, u_sub)
+                    let sub_ao1 = std.f32.lerp(ao_mid, ao_outer, std.f32.clamp(u_sub + 0.25, 0.0, 1.0))
+                    let sub_horiz = safe_normalize_up(core.vec3(sub_dir.x, 0.0, sub_dir.z))
+                    let sub_mid_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.36))
+                    let sub_out_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.64))
+
+                    let lat_len = std.f32.max(0.18, sub_len * asset_rand_range(seed, s_salt + 4u32, 0.54, 0.72))
+                    let lat_hw = std.f32.max(0.055, lat_len * asset_rand_range(seed, s_salt + 5u32, 0.34, 0.44))
+                    let roll_s = asset_rand_range(seed, s_salt + 6u32, 0.24, 0.48)
+                    let fl0 = std.f32.clamp(0.14 + 0.32 * u_sub, 0.12, 0.58)
+                    let fl1 = std.f32.clamp(0.56 + 0.42 * u_sub, 0.52, 0.98)
+
+                    emit_folded_spray(
+                        mut out, sub_mid_p,
+                        spray_dir_from_branch(sub_horiz, -asset_rand_range(seed, s_salt + 7u32, 0.50, 0.78), sub_pitch - 0.08),
+                        -roll_s, lat_len, lat_hw, lat_len * 0.16, lat_len * 0.10, lat_hw * 0.44,
+                        c_in.x, c_in.y, c_in.z, 0u32, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
+                    )
+                    emit_folded_spray(
+                        mut out, sub_mid_p,
+                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 8u32, 0.50, 0.78), sub_pitch - 0.06),
+                        roll_s, lat_len * asset_rand_range(seed, s_salt + 9u32, 0.90, 1.10), lat_hw,
+                        lat_len * 0.16, lat_len * 0.12, lat_hw * 0.44,
+                        c_in.x, c_in.y, c_in.z, 0u32, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
+                    )
+
+                    let tip_len = std.f32.max(0.20, sub_len * asset_rand_range(seed, s_salt + 10u32, 0.62, 0.80))
+                    let tip_hw = std.f32.max(0.058, tip_len * asset_rand_range(seed, s_salt + 11u32, 0.32, 0.42))
+                    emit_folded_spray(
+                        mut out, sub_out_p,
+                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 12u32, -0.16, 0.16), sub_pitch + 0.14),
+                        asset_rand_range(seed, s_salt + 13u32, -0.22, 0.22), tip_len, tip_hw,
+                        tip_len * 0.12, tip_len * 0.22, tip_hw * 0.46,
+                        c_out.x, c_out.y, c_out.z, 0u32, sub_ao1 * 0.92, ao_outer, sub_bend, fl0 + 0.16, 1.0,
+                    )
+                }
+            }
+
+            // 3 spine sprays clothing the primary bough (deep inner shade -> mid tuft -> sunlit leader).
+            let c_spine_in = hero_fir_tint((34.0 + fol_var) * vert_sun, (54.0 + fol_var) * vert_sun, (37.0 + fol_var * 0.4) * vert_sun)
+            let c_spine_mid = hero_fir_tint((48.0 + fol_var) * vert_sun, (68.0 + fol_var) * vert_sun, (44.0 + fol_var * 0.4) * vert_sun)
+            let c_spine_tip = hero_fir_tint((59.0 + fol_var) * vert_sun, (78.0 + fol_var) * vert_sun, (51.0 + fol_var * 0.4) * vert_sun)
+
+            let sp_in_len = std.f32.max(0.24, b_len * 0.34)
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.18),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 20u32, -0.20, 0.20), slope_y * 0.6 - 0.16),
+                asset_rand_range(seed, salt + 21u32, -0.26, 0.26), sp_in_len, sp_in_len * 0.38,
+                sp_in_len * 0.18, sp_in_len * 0.06, sp_in_len * 0.16,
+                c_spine_in.x, c_spine_in.y, c_spine_in.z, 0u32, ao_deep, ao_mid * 0.85, bend_base, 0.12, 0.50,
+            )
+            let sp_mid_len = std.f32.max(0.26, b_len * 0.38)
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.50),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 22u32, -0.18, 0.18), slope_y * 0.5 + 0.04),
+                asset_rand_range(seed, salt + 23u32, -0.24, 0.24), sp_mid_len, sp_mid_len * 0.36,
+                sp_mid_len * 0.15, sp_mid_len * 0.16, sp_mid_len * 0.16,
+                c_spine_mid.x, c_spine_mid.y, c_spine_mid.z, 0u32, ao_mid * 0.88, ao_outer * 0.94, bend_mid, 0.26, 0.78,
+            )
+            let sp_tip_len = std.f32.max(0.26, b_len * 0.42)
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.82),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 24u32, -0.14, 0.14), slope_y * 0.4 + 0.20),
+                asset_rand_range(seed, salt + 25u32, -0.20, 0.20), sp_tip_len, sp_tip_len * 0.34,
+                sp_tip_len * 0.12, sp_tip_len * 0.24, sp_tip_len * 0.15,
+                c_spine_tip.x, c_spine_tip.y, c_spine_tip.z, 0u32, ao_mid, ao_outer, bend_tip, 0.44, 1.0,
+            )
+        }
+    }
+
+    // 4-tier feathery sunlit crown apex leader.
+    let apex_h: [f32; 4] = [0.944, 0.966, 0.984, 0.996]
+    let apex_n: [u32; 4] = [7u32, 6u32, 5u32, 4u32]
+    let apex_tilt: [f32; 4] = [0.74, 0.54, 0.36, 0.20]
+    let apex_len: [f32; 4] = [0.98, 0.82, 0.66, 0.50]
+    for t_idx in 0u64..4u64 {
+        let origin = trunk_centerline(apex_h[t_idx], total_h, lean_x, lean_z, sway_x, sway_z)
+        let n_sprays = apex_n[t_idx]
+        let tilt = apex_tilt[t_idx]
+        let base_l = apex_len[t_idx] * (total_h / 16.8)
+        for c in 0u32..n_sprays {
+            let salt = 9500u32 + t_idx.to_u32() * 64u32 + c * 9u32
+            let ang = (c.to_f32() / n_sprays.to_f32()) * std.f32.TAU + t_idx.to_f32() * 0.86 +
+                asset_rand_range(seed, salt, -0.22, 0.22)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let fl = base_l * asset_rand_range(seed, salt + 1u32, 0.86, 1.16)
+            let apex_t = asset_rand_range(seed, salt + 2u32, 0.55, 1.0)
+            let col = hero_fir_tint(
+                std.f32.lerp(48.0, 60.0, apex_t),
+                std.f32.lerp(68.0, 79.0, apex_t),
+                std.f32.lerp(44.0, 52.0, apex_t),
+            )
+            emit_folded_spray(
+                mut out, origin, core.vec3_normalize(core.vec3(cs * tilt, 1.0, sn * tilt)),
+                asset_rand_range(seed, salt + 3u32, -0.22, 0.22),
+                fl, fl * 0.40, fl * 0.08, fl * 0.16, fl * 0.18,
+                col.x, col.y, col.z, 0u32, 0.62 + 0.10 * t_idx.to_f32(), 1.0, 255u8, 0.52, 1.0,
+            )
+        }
     }
     out
 }

@@ -68,6 +68,37 @@ int main(void) {
     assert(offsetof(VeinShadeUniforms, cascade_splits) == 352u);
     assert(offsetof(VeinShadeUniforms, cascade_texel_depth_scale) == 368u);
 
+    assert(sizeof(VeinScatterUniforms) == 128u);
+    assert(offsetof(VeinScatterUniforms, frustum_planes) == 0u);
+    assert(offsetof(VeinScatterUniforms, camera_and_cell) == 96u);
+    assert(offsetof(VeinScatterUniforms, instance_base) == 112u);
+    assert(offsetof(VeinScatterUniforms, work_base) == 116u);
+    assert(offsetof(VeinScatterUniforms, capacity) == 120u);
+    assert(offsetof(VeinScatterUniforms, seed) == 124u);
+
+    assert(sizeof(VeinTerrainMetaUniforms) == 16u);
+    assert(offsetof(VeinTerrainMetaUniforms, origin_xz_inv_step_res) == 0u);
+
+    assert(sizeof(VeinGroundcoverSpecies) == 16u);
+    assert(offsetof(VeinGroundcoverSpecies, asset_id) == 0u);
+    assert(offsetof(VeinGroundcoverSpecies, first_cluster) == 4u);
+    assert(offsetof(VeinGroundcoverSpecies, cluster_count) == 8u);
+    assert(offsetof(VeinGroundcoverSpecies, material_id) == 12u);
+
+    assert(sizeof(VeinTaaUniforms) == 176u);
+    assert(offsetof(VeinTaaUniforms, inv_vp) == 0u);
+    assert(offsetof(VeinTaaUniforms, prev_vp) == 64u);
+    assert(offsetof(VeinTaaUniforms, jitter_uv) == 128u);
+    assert(offsetof(VeinTaaUniforms, prev_wind) == 144u);
+    assert(offsetof(VeinTaaUniforms, prev_time_sec) == 160u);
+    assert(offsetof(VeinTaaUniforms, width) == 164u);
+    assert(offsetof(VeinTaaUniforms, height) == 168u);
+    assert(offsetof(VeinTaaUniforms, reset) == 172u);
+
+    assert(sizeof(VeinShaderBundleDesc) == 144u);
+    assert(offsetof(VeinShaderBundleDesc, scatter_groundcover) == 112u);
+    assert(offsetof(VeinShaderBundleDesc, taa_resolve) == 128u);
+
     assert(sizeof(VeinCamera) == 336u);
     assert(offsetof(VeinCamera, time_sec) == 292u);
     assert(offsetof(VeinCamera, wind_dir) == 304u);
@@ -171,6 +202,159 @@ int main(void) {
         assert(fb_normal[i][0] == 128u && fb_normal[i][1] == 128u && fb_normal[i][3] == 128u);
     }
 
+    // Halton(2, 3) 8-frame sub-pixel jitter + column-major projection application + recovery tests.
+    {
+        const uint32_t W = 1280u, H = 720u;
+        float jx_arr[8], jy_arr[8];
+        for (uint32_t f = 0u; f < 8u; ++f) {
+            vein_halton_jitter_8(f, W, H, &jx_arr[f], &jy_arr[f]);
+            assert(fabsf(jx_arr[f]) <= 0.5f / (float)W + 1e-7f);
+            assert(fabsf(jy_arr[f]) <= 0.5f / (float)H + 1e-7f);
+            for (uint32_t prev = 0u; prev < f; ++prev) {
+                assert(fabsf(jx_arr[f] - jx_arr[prev]) > 1e-7f || fabsf(jy_arr[f] - jy_arr[prev]) > 1e-7f);
+            }
+        }
+        // Period-8 wraparound check.
+        float jx8 = 0.0f, jy8 = 0.0f;
+        vein_halton_jitter_8(8u, W, H, &jx8, &jy8);
+        assert(fabsf(jx8 - jx_arr[0]) < 1e-9f && fabsf(jy8 - jy_arr[0]) < 1e-9f);
+
+        // Verify column-major proj[2][0] (index 8) and proj[2][1] (index 9) jitter & extraction.
+        float base_proj[16] = {
+            0.97427858f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.73205081f, 0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, -1.0f,
+            0.0f, 0.0f, 0.1f, 0.0f,
+        };
+        float jit_proj[16];
+        vein_apply_taa_jitter_col_major(base_proj, jx_arr[2], jy_arr[2], jit_proj);
+        assert(fabsf(jit_proj[8] - (base_proj[8] - 2.0f * jx_arr[2])) < 1e-7f);
+        assert(fabsf(jit_proj[9] - (base_proj[9] + 2.0f * jy_arr[2])) < 1e-7f);
+
+        // Identity view => view_proj == jit_proj; extract must recover exact (jx, jy).
+        float eye[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        float rec_jx = 0.0f, rec_jy = 0.0f;
+        vein_extract_taa_jitter_col_major(eye, jit_proj, W, H, &rec_jx, &rec_jy);
+        assert(fabsf(rec_jx - jx_arr[2]) < 1e-7f && fabsf(rec_jy - jy_arr[2]) < 1e-7f);
+
+        // Verify vein_apply_taa_jitter_to_vp_col_major exact UV shift parity against proj jitter.
+        // Build a non-trivial translated + yawed column-major view matrix and VP = base_proj * view.
+        const float cy = cosf(0.42f), sy = sinf(0.42f);
+        float test_view[16] = {
+            cy,   0.0f, -sy,  0.0f,
+            0.0f, 1.0f,  0.0f, 0.0f,
+            sy,   0.0f,  cy,  0.0f,
+            -3.5f, -1.2f, -8.0f, 1.0f,
+        };
+        float base_vp[16] = {0};
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    s += base_proj[k * 4 + r] * test_view[c * 4 + k];
+                }
+                base_vp[c * 4 + r] = s;
+            }
+        }
+        float jit_vp[16] = {0};
+        vein_apply_taa_jitter_to_vp_col_major(base_vp, jx_arr[2], jy_arr[2], jit_vp);
+
+        // Project a world point with base_vp vs jit_vp: UV must shift by exact (+jx, +jy) with identical depth.
+        const float world_pt[4] = { 2.3f, 1.7f, -4.5f, 1.0f };
+        float clip_base[4], clip_jit[4];
+        mul_mat4_vec4(base_vp, world_pt, clip_base);
+        mul_mat4_vec4(jit_vp, world_pt, clip_jit);
+        assert(clip_base[3] > 1.0f && fabsf(clip_jit[3] - clip_base[3]) < 1e-6f);
+        assert(fabsf(clip_jit[2] - clip_base[2]) < 1e-6f);
+        const float uv_base_x = (clip_base[0] / clip_base[3]) * 0.5f + 0.5f;
+        const float uv_base_y = 0.5f - (clip_base[1] / clip_base[3]) * 0.5f;
+        const float uv_jit_x = (clip_jit[0] / clip_jit[3]) * 0.5f + 0.5f;
+        const float uv_jit_y = 0.5f - (clip_jit[1] / clip_jit[3]) * 0.5f;
+        assert(fabsf((uv_jit_x - uv_base_x) - jx_arr[2]) < 1e-6f);
+        assert(fabsf((uv_jit_y - uv_base_y) - jy_arr[2]) < 1e-6f);
+
+        // Extract jitter from jit_vp must recover exact (jx_arr[2], jy_arr[2]) under rotated view.
+        float rec_vp_jx = 0.0f, rec_vp_jy = 0.0f;
+        vein_extract_taa_jitter_col_major(test_view, jit_vp, W, H, &rec_vp_jx, &rec_vp_jy);
+        assert(fabsf(rec_vp_jx - jx_arr[2]) < 1e-6f && fabsf(rec_vp_jy - jy_arr[2]) < 1e-6f);
+
+        // Verify VeinTaaHistoryState frame_index progression & reset semantics.
+        VeinTaaHistoryState hist_st;
+        memset(&hist_st, 0, sizeof(hist_st));
+        const float dummy_scene_a = 1.0f;
+        const float dummy_scene_b = 2.0f;
+        VeinTaaUniforms taa_u;
+        float j0[2] = { jx_arr[0], jy_arr[0] };
+        float j1[2] = { jx_arr[1], jy_arr[1] };
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &default_cam, jit_vp, j0, &dummy_scene_a, W, H, 0u);
+        assert(taa_u.reset == 1u);
+        vein_taa_history_commit(&hist_st, jit_vp, &default_cam, &dummy_scene_a, j0, 0u, 1u);
+        assert(hist_st.valid == 1u && hist_st.frame_index == 1u);
+        vein_fill_taa_uniforms(&taa_u, &hist_st, &default_cam, base_vp, j1, &dummy_scene_a, W, H, 0u);
+        assert(taa_u.reset == 0u);
+        assert(memcmp(taa_u.prev_vp, jit_vp, sizeof(jit_vp)) == 0);
+        assert(fabsf(taa_u.jitter_uv[0] - j1[0]) < 1e-7f && fabsf(taa_u.jitter_uv[2] - j0[0]) < 1e-7f);
+        vein_taa_history_commit(&hist_st, base_vp, &default_cam, &dummy_scene_a, j1, 0u, 1u);
+        assert(hist_st.frame_index == 2u);
+        // Switching scene resets frame_index to 1 on commit.
+        vein_taa_history_commit(&hist_st, base_vp, &default_cam, &dummy_scene_b, j0, 0u, 1u);
+        assert(hist_st.frame_index == 1u && hist_st.last_scene == &dummy_scene_b);
+
+        // Verify 4x4 matrix inversion on infinite Reverse-Z projection matrix.
+        float inv_proj[16];
+        assert(vein_invert_mat4_col_major(jit_proj, inv_proj) == 0);
+        const float far_ndc[4] = { 0.25f, -0.5f, 0.0f, 1.0f };
+        float world_ray[4], re_clip[4];
+        mul_mat4_vec4(inv_proj, far_ndc, world_ray);
+        mul_mat4_vec4(jit_proj, world_ray, re_clip);
+        assert(fabsf(world_ray[3]) < 1e-6f);
+        assert(fabsf(re_clip[0] / re_clip[3] - far_ndc[0]) < 1e-5f);
+        assert(fabsf(re_clip[1] / re_clip[3] - far_ndc[1]) < 1e-5f);
+    }
+
+    // C23 IEEE-754 binary16 -> AgX + sRGB fallback conversion tests (HDR + debug passthrough).
+    {
+        // Round-trip FP16 sanity checks.
+        assert(fabsf(vein_f16_to_f32(vein_f32_to_f16(0.0f))) < 1e-7f);
+        assert(fabsf(vein_f16_to_f32(vein_f32_to_f16(1.0f)) - 1.0f) < 1e-4f);
+        assert(fabsf(vein_f16_to_f32(vein_f32_to_f16(0.5f)) - 0.5f) < 1e-4f);
+        assert(fabsf(vein_f16_to_f32(vein_f32_to_f16(4.0f)) - 4.0f) < 1e-3f);
+        assert(fabsf(vein_f16_to_f32(vein_f32_to_f16(-0.25f)) + 0.25f) < 1e-4f);
+
+        uint16_t hdr_px[4 * 4] = {
+            // Pixel 0: linear HDR black (a=1.0) -> near 0 sRGB8
+            vein_f32_to_f16(0.0f), vein_f32_to_f16(0.0f), vein_f32_to_f16(0.0f), vein_f32_to_f16(1.0f),
+            // Pixel 1: linear HDR mid-grey 0.18 (a=1.0) -> mid-range AgX sRGB8
+            vein_f32_to_f16(0.18f), vein_f32_to_f16(0.18f), vein_f32_to_f16(0.18f), vein_f32_to_f16(1.0f),
+            // Pixel 2: linear HDR bright highlight 6.0 (a=1.0) -> monotonic highlight below 255
+            vein_f32_to_f16(6.0f), vein_f32_to_f16(6.0f), vein_f32_to_f16(6.0f), vein_f32_to_f16(1.0f),
+            // Pixel 3: debug passthrough (a=0.0) -> exact raw [0.2, 0.5, 0.8] -> [51, 128, 204, 255]
+            vein_f32_to_f16(0.2f), vein_f32_to_f16(0.5f), vein_f32_to_f16(0.8f), vein_f32_to_f16(0.0f),
+        };
+        uint8_t out_px[4 * 4];
+        memset(out_px, 0, sizeof(out_px));
+        vein_convert_hdr16f_to_agx_rgba8(hdr_px, 4u, out_px);
+
+        // HDR black stays dark, alpha 255
+        assert(out_px[0] <= 2u && out_px[1] <= 2u && out_px[2] <= 2u && out_px[3] == 255u);
+        // HDR mid-grey is neutral and strictly brighter than black
+        assert(out_px[4] > 80u && out_px[4] < 180u);
+        assert(abs((int)out_px[4] - (int)out_px[5]) <= 2 && abs((int)out_px[5] - (int)out_px[6]) <= 2);
+        assert(out_px[7] == 255u);
+        // HDR bright highlight is strictly brighter than mid-grey and rolls off smoothly
+        assert(out_px[8] > out_px[4] && out_px[8] >= 220u && out_px[11] == 255u);
+        // Debug passthrough bypasses AgX and sRGB encoding (within FP16 rounding of 1 LSB)
+        assert(abs((int)out_px[12] - 51) <= 1);
+        assert(abs((int)out_px[13] - 128) <= 1);
+        assert(abs((int)out_px[14] - 204) <= 1);
+        assert(out_px[15] == 255u);
+    }
+
     // Scene upload index/offset validation tests.
     VeinInstanceGpu val_inst[1];
     VeinClusterHeader val_cl[1];
@@ -237,6 +421,34 @@ int main(void) {
     assert(item_count == 6u && items == owned && items[5].instance_index == 1u && items[5].cluster_index == 2u);
     free(owned);
 
+    // Groundcover desc validation & null-guard checks.
+    const float dummy_terrain[4 * 4] = {0};
+    const VeinGroundcoverSpecies dummy_species[1] = { { 10u, 0u, 1u, 2u } };
+    VeinGroundcoverDesc gc_desc = {
+        .terrain_height_normals_rgba32f = dummy_terrain,
+        .terrain_res = 2u,
+        .origin_x = -16.0f,
+        .origin_z = -16.0f,
+        .inv_step = 0.5f,
+        .species = dummy_species,
+        .species_count = 1u,
+        .instance_base = 4u,
+        .work_base = 8u,
+        .capacity = 64u,
+        .seed = 42u,
+    };
+    assert(vein_validate_groundcover_desc(&gc_desc, 1u) == 0);
+    assert(vein_validate_groundcover_desc(NULL, 1u) != 0);
+    gc_desc.terrain_res = 1u;
+    assert(vein_validate_groundcover_desc(&gc_desc, 1u) != 0);
+    gc_desc.terrain_res = 2u;
+    gc_desc.work_base = 65u;
+    assert(vein_validate_groundcover_desc(&gc_desc, 1u) != 0);
+    gc_desc.work_base = 8u;
+    assert(vein_validate_groundcover_desc(&gc_desc, 0u) != 0);
+    assert(vein_gpu_configure_groundcover(NULL, NULL, NULL) != 0);
+    assert(vein_gpu_configure_groundcover(NULL, NULL, &gc_desc) != 0);
+
     // Null-guard API safety (no physical GPU required).
     VeinDeviceCaps caps;
     memset(&caps, 0, sizeof(caps));
@@ -282,11 +494,13 @@ int main(void) {
     }
 #endif
 
-    printf("Vein C23 GPU ABI, CSM & null-guard harness passed "
+    printf("Vein C23 GPU ABI, CSM, TAA/Halton, FP16->AgX & null-guard harness passed "
            "(CullUniforms=%zuB ViewUniforms=%zuB HiZUniforms=%zuB SynthPbrUniforms=%zuB "
-           "ShadeUniforms=%zuB Camera=%zuB Timings=%zuB)\n",
+           "ShadeUniforms=%zuB ScatterUniforms=%zuB TaaUniforms=%zuB ShaderBundleDesc=%zuB "
+           "Camera=%zuB Timings=%zuB)\n",
            sizeof(VeinCullUniforms), sizeof(VeinViewUniforms), sizeof(VeinHiZUniforms),
            sizeof(VeinSynthPbrUniforms), sizeof(VeinShadeUniforms),
+           sizeof(VeinScatterUniforms), sizeof(VeinTaaUniforms), sizeof(VeinShaderBundleDesc),
            sizeof(VeinCamera), sizeof(VeinFrameTimings));
     return 0;
 }

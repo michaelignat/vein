@@ -452,3 +452,177 @@ test "gen_fallen_log bracket fungi and mossy cushions stay valid across seeds" {
         assert fv >= 40u64 && lmv >= 12u64
     }
 }
+
+priv fn assert_single_cluster_groundcover(mesh: RawMesh, min_tris: u64, max_tris: u64, expected_mat: u32) {
+    assert_valid_raw_asset(mesh, true)
+    let nv = mesh.positions.len()
+    let nt = mesh.indices.len() / 3u64
+    assert nv <= core.MESHLET_MAX_VERTS.to_u64()
+    assert nt <= core.MESHLET_MAX_TRIS.to_u64()
+    assert nt >= min_tris && nt <= max_tris
+
+    for i in 0..nv {
+        let (mat, sub, _, _) = core.unpack_material_wind(mesh.material_wind[i])
+        assert mat == expected_mat
+        assert sub == 0u32
+    }
+
+    let cooked = meshlet_build(mesh, 0.01, 0.25, 0)
+    assert cooked.clusters.len() == 1u64
+    let (vc, tc) = core.unpack_cluster_counts(cooked.clusters[0u64].counts)
+    assert vc == nv.to_u32() && tc == nt.to_u32()
+}
+
+test "M8 groundcover micro-meshes fit in a single 64v/124t meshlet cluster with calibrated PNW palettes" {
+    for s in 0u32..8u32 {
+        let seed = 100u32 + s * 19u32
+
+        // 1. Grass tuft: 48-68 tris, MAT_FERN, strong tip wind, dark root AO.
+        let grass = gen_grass_tuft(seed)
+        assert grass.two_sided
+        assert_single_cluster_groundcover(grass, 48u64, 68u64, core.MAT_FERN)
+        let g_min_ao: u8 = 255u8
+        let g_max_bend: u8 = 0u8
+        let g_max_flut: u8 = 0u8
+        for i in 0..grass.positions.len() {
+            let (r, g, b, ao) = core.unpack_tint_ao(grass.tint_ao[i])
+            assert r >= 34u8 && r <= 118u8 && g >= 48u8 && g <= 116u8 && b >= 22u8 && b <= 66u8
+            let (_, _, bend, flut) = core.unpack_material_wind(grass.material_wind[i])
+            if ao < g_min_ao { g_min_ao = ao }
+            if bend > g_max_bend { g_max_bend = bend }
+            if flut > g_max_flut { g_max_flut = flut }
+        }
+        assert g_min_ao < 80u8 && g_max_bend > 220u8 && g_max_flut > 240u8
+
+        // 2. Fallen pine-needle litter + cone: 40-56 tris, MAT_TERRAIN, zero wind.
+        let needles = gen_needle_cluster(seed)
+        assert needles.two_sided
+        assert_single_cluster_groundcover(needles, 40u64, 56u64, core.MAT_TERRAIN)
+        for i in 0..needles.positions.len() {
+            let (r, g, b, _) = core.unpack_tint_ao(needles.tint_ao[i])
+            assert r >= 72u8 && r <= 118u8 && g >= 48u8 && g <= 82u8 && b >= 30u8 && b <= 48u8
+            let (_, _, bend, flut) = core.unpack_material_wind(needles.material_wind[i])
+            assert bend == 0u8 && flut == 0u8
+        }
+
+        // 3. Woodland moss cushion + oxalis clover: 64-80 tris, MAT_MOSS, soft clover flutter.
+        let clover = gen_clover_moss_tuft(seed)
+        assert clover.two_sided
+        assert_single_cluster_groundcover(clover, 64u64, 80u64, core.MAT_MOSS)
+        let c_max_flut: u8 = 0u8
+        for i in 0..clover.positions.len() {
+            let (r, g, b, _) = core.unpack_tint_ao(clover.tint_ao[i])
+            assert r >= 45u8 && r <= 88u8 && g >= 62u8 && g <= 108u8 && b >= 27u8 && b <= 48u8
+            let (_, _, _, flut) = core.unpack_material_wind(clover.material_wind[i])
+            if flut > c_max_flut { c_max_flut = flut }
+        }
+        assert c_max_flut >= 60u8 && c_max_flut <= 140u8
+
+        // 4. Crooked forked deadwood twigs: 72-96 tris, MAT_BARK, grounded at y = 0, zero wind.
+        let twigs = gen_twig_cluster(seed)
+        assert !twigs.two_sided
+        assert_single_cluster_groundcover(twigs, 72u64, 96u64, core.MAT_BARK)
+        let (twig_box, _) = core.bounds_from_points(twigs.positions)
+        assert std.f32.abs(twig_box.min.y) < 1.0e-4
+        for i in 0..twigs.positions.len() {
+            let (r, g, b, _) = core.unpack_tint_ao(twigs.tint_ao[i])
+            assert r >= 74u8 && r <= 112u8 && g >= 64u8 && g <= 108u8 && b >= 52u8 && b <= 92u8
+            let (_, _, bend, flut) = core.unpack_material_wind(twigs.material_wind[i])
+            assert bend == 0u8 && flut == 0u8
+        }
+
+        // 5. Embedded wet slate-granite pebbles: 96-124 tris, MAT_ROCK, crevice base AO, zero wind.
+        let pebbles = gen_pebble_cluster(seed)
+        assert !pebbles.two_sided
+        assert_single_cluster_groundcover(pebbles, 96u64, 124u64, core.MAT_ROCK)
+        let p_min_ao: u8 = 255u8
+        let p_max_ao: u8 = 0u8
+        for i in 0..pebbles.positions.len() {
+            let (r, g, b, ao) = core.unpack_tint_ao(pebbles.tint_ao[i])
+            assert r >= 66u8 && r <= 118u8 && g >= 70u8 && g <= 121u8 && b >= 74u8 && b <= 118u8
+            let (_, _, bend, flut) = core.unpack_material_wind(pebbles.material_wind[i])
+            assert bend == 0u8 && flut == 0u8
+            if ao < p_min_ao { p_min_ao = ao }
+            if ao > p_max_ao { p_max_ao = ao }
+        }
+        assert p_min_ao < 80u8 && p_max_ao > 190u8
+    }
+}
+
+test "gen_hero_douglas_fir produces 20k-42k tri botanical conifer with valid meshlets, CLOD, and voxels" {
+    let hero = gen_hero_douglas_fir(42)
+    let hero_dup = gen_hero_douglas_fir(42)
+    assert hero.positions.len() == hero_dup.positions.len()
+    assert hero.indices.len() == hero_dup.indices.len()
+
+    assert_valid_raw_asset(hero, true)
+    let tri_count = hero.indices.len() / 3u64
+    assert tri_count >= 20000u64 && tri_count <= 42000u64
+
+    let (box_all, _) = core.bounds_from_points(hero.positions)
+    assert box_all.max.y >= 14.5 && box_all.max.y <= 20.5
+
+    let bark_verts: u64 = 0u64
+    let fol_verts: u64 = 0u64
+    let min_fol_ao: u8 = 255u8
+    let max_fol_ao: u8 = 0u8
+    let max_bend: u8 = 0u8
+    let max_flutter: u8 = 0u8
+    for i in 0..hero.positions.len() {
+        let (r, g, b, ao) = core.unpack_tint_ao(hero.tint_ao[i])
+        let (mat, sub, bend, flutter) = core.unpack_material_wind(hero.material_wind[i])
+        if mat == core.MAT_BARK {
+            bark_verts += 1u64
+            assert sub == 0u32 && flutter == 0u8
+            assert r >= 34u8 && r <= 86u8 && g >= 26u8 && g <= 66u8 && b >= 21u8 && b <= 50u8
+        } else if mat == core.MAT_FOLIAGE {
+            fol_verts += 1u64
+            assert sub == 0u32
+            assert r >= 28u8 && r <= 70u8 && g >= 46u8 && g <= 90u8 && b >= 31u8 && b <= 56u8
+            if ao < min_fol_ao { min_fol_ao = ao }
+            if ao > max_fol_ao { max_fol_ao = ao }
+        }
+        if bend > max_bend { max_bend = bend }
+        if flutter > max_flutter { max_flutter = flutter }
+    }
+    assert bark_verts > 2500u64 && fol_verts > 18000u64
+    assert min_fol_ao <= 100u8 && max_fol_ao >= 230u8
+    assert max_bend > 220u8 && max_flutter > 240u8
+
+    let cooked = meshlet_build(hero, 0.01, 0.25, 0)
+    assert cooked.clusters.len() >= 250u64
+    let sum_tris: u32 = 0u32
+    for c in 0..cooked.clusters.len() {
+        let (vc, tc) = core.unpack_cluster_counts(cooked.clusters[c].counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        sum_tris += tc
+    }
+    assert sum_tris == tri_count.to_u32()
+
+    let dag = clod_build(hero, 5)
+    assert dag.level_count >= 2u32
+    assert dag.groups.len() >= 2u64
+    for i in 0..dag.clusters.len() {
+        let ch = dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+    }
+
+    let vox = voxelize_mesh_to_bricks(hero, 0.35)
+    assert vox.bricks.len() > 0u64 && vox.attrs.len() > 0u64
+    for i in 0..vox.attrs.len() {
+        let n = core.unpack_normal_snorm8x3(vox.attrs[i].packed_normal)
+        assert core.vec3_len(n) > 0.9
+    }
+
+    // Verify deterministic range across multiple whorl counts (26..32 whorls).
+    for s in 1u32..7u32 {
+        let h = gen_hero_douglas_fir(s * 31u32)
+        assert_valid_raw_asset(h, true)
+        let tc = h.indices.len() / 3u64
+        assert tc >= 20000u64 && tc <= 42000u64
+    }
+}
