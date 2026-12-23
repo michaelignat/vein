@@ -32,9 +32,11 @@ compile_pair "vis_meshlet.slang" "visFragmentMain" "fragment" "vis_frag"
 compile_pair "vox_raymarch.slang" "voxRaymarchMain" "compute" "vox"
 compile_pair "shade_visibility.slang" "shadeVisibilityMain" "compute" "shade"
 
-# Verify reflection strides & offsets match pkg/core/gpu_layout.blood on BOTH SPIR-V and Metal 3.
-python3 - "$OUT/cull.spv.reflect.json" "$OUT/cull.metal.reflect.json" "$OUT/vox.spv.reflect.json" "$OUT/vox.metal.reflect.json" <<'PY'
-import json, sys
+# Verify reflection strides, uniform layouts, matrix layout, and exact SPIR-V + Metal 3 binding slots.
+python3 - "$OUT" <<'PY'
+import json, os, sys
+
+out = sys.argv[1]
 
 expected_cull = {
     "gInstances": (48, {
@@ -62,7 +64,104 @@ expected_vox = {
     }),
 }
 
-def verify(path, expected):
+expected_uniforms = {
+    "hiz": ("uHiZ", 16, {
+        "srcWidth": 0, "srcHeight": 4, "dstWidth": 8, "dstHeight": 12,
+    }),
+    "cull": ("uCull", 224, {
+        "view": 0, "frustumPlanes": 64, "cameraPosAndLodScale": 160, "projParams": 176,
+        "workItemCount": 192, "maxVisibleClusters": 196, "hizWidth": 200, "hizHeight": 204,
+        "hizMipCount": 208, "enableHiZ": 212, "emitIndexedFallback": 216, "pad0": 220,
+    }),
+    "vis_mesh": ("uView", 80, {
+        "viewProj": 0, "visibleClusterCount": 64, "pad0": 68, "pad1": 72, "pad2": 76,
+    }),
+    "shade": ("uShade", 48, {
+        "sunDirAndIntensity": 0, "skyColorAndAmbient": 16,
+        "screenWidth": 32, "screenHeight": 36, "debugView": 40, "pad0": 44,
+    }),
+}
+
+# Exact Vulkan SPIR-V descriptor bindings (matching native/gpu/vein_vulkan.c).
+expected_spv_bindings = {
+    "hiz": {
+        "uHiZ": ("descriptorTableSlot", 0),
+        "gSrcDepth": ("descriptorTableSlot", 1),
+        "gDstDepth": ("descriptorTableSlot", 2),
+    },
+    "cull": {
+        "uCull": ("descriptorTableSlot", 0),
+        "gInstances": ("descriptorTableSlot", 1),
+        "gClusters": ("descriptorTableSlot", 2),
+        "gWorkItems": ("descriptorTableSlot", 3),
+        "gHiZ": ("descriptorTableSlot", 4),
+        "gVisibleOut": ("descriptorTableSlot", 5),
+        "gMeshDispatchArgs": ("descriptorTableSlot", 6),
+        "gIndexedFallbackArgs": ("descriptorTableSlot", 7),
+        "gRawCounter": ("descriptorTableSlot", 8),
+    },
+    "vis_mesh": {
+        "uView": ("descriptorTableSlot", 0),
+        "gInstances": ("descriptorTableSlot", 1),
+        "gClusters": ("descriptorTableSlot", 2),
+        "gVisibleClusters": ("descriptorTableSlot", 3),
+        "gVertices": ("descriptorTableSlot", 4),
+        "gTriangles": ("descriptorTableSlot", 5),
+    },
+    "shade": {
+        "uShade": ("descriptorTableSlot", 0),
+        "gVisBuffer": ("descriptorTableSlot", 1),
+        "gDepth": ("descriptorTableSlot", 2),
+        "gInstances": ("descriptorTableSlot", 3),
+        "gClusters": ("descriptorTableSlot", 4),
+        "gVisibleClusters": ("descriptorTableSlot", 5),
+        "gVertices": ("descriptorTableSlot", 6),
+        "gTriangles": ("descriptorTableSlot", 7),
+        "gOutHdr": ("descriptorTableSlot", 8),
+    },
+}
+
+# Exact Metal 3 buffer/texture slots (matching native/gpu/vein_metal.m):
+# Slang reflects Metal [[buffer(N)]] as kind="constantBuffer" and [[texture(N)]] as kind="shaderResource".
+expected_metal_bindings = {
+    "hiz": {
+        "uHiZ": ("constantBuffer", 0),
+        "gSrcDepth": ("shaderResource", 0),
+        "gDstDepth": ("shaderResource", 1),
+    },
+    "cull": {
+        "uCull": ("constantBuffer", 0),
+        "gInstances": ("constantBuffer", 1),
+        "gClusters": ("constantBuffer", 2),
+        "gWorkItems": ("constantBuffer", 3),
+        "gHiZ": ("shaderResource", 0),
+        "gVisibleOut": ("constantBuffer", 4),
+        "gMeshDispatchArgs": ("constantBuffer", 5),
+        "gIndexedFallbackArgs": ("constantBuffer", 6),
+        "gRawCounter": ("constantBuffer", 7),
+    },
+    "vis_mesh": {
+        "uView": ("constantBuffer", 0),
+        "gInstances": ("constantBuffer", 1),
+        "gClusters": ("constantBuffer", 2),
+        "gVisibleClusters": ("constantBuffer", 3),
+        "gVertices": ("constantBuffer", 4),
+        "gTriangles": ("constantBuffer", 5),
+    },
+    "shade": {
+        "uShade": ("constantBuffer", 0),
+        "gVisBuffer": ("shaderResource", 0),
+        "gDepth": ("shaderResource", 1),
+        "gInstances": ("constantBuffer", 1),
+        "gClusters": ("constantBuffer", 2),
+        "gVisibleClusters": ("constantBuffer", 3),
+        "gVertices": ("constantBuffer", 4),
+        "gTriangles": ("constantBuffer", 5),
+        "gOutHdr": ("shaderResource", 2),
+    },
+}
+
+def verify_struct_buffers(path, expected):
     doc = json.load(open(path))
     found = {}
     for p in doc.get("parameters", []):
@@ -76,12 +175,48 @@ def verify(path, expected):
             assert fields == want_fields, f"{path} {name}: offsets {fields} != {want_fields}"
             found[name] = size
     assert set(found.keys()) == set(expected.keys()), f"{path}: missing {set(expected) - set(found)}"
-    print(f"ABI reflection verified ({path.split('/')[-1]}):", found)
+    print(f"ABI reflection verified ({os.path.basename(path)}):", found)
 
-verify(sys.argv[1], expected_cull)
-verify(sys.argv[2], expected_cull)
-verify(sys.argv[3], expected_vox)
-verify(sys.argv[4], expected_vox)
+def verify_uniform(path, uname, want_size, want_fields):
+    doc = json.load(open(path))
+    for p in doc.get("parameters", []):
+        if p.get("name") == uname:
+            et = p["type"]["elementType"]
+            size = et["sizes"][0]["value"]
+            fields = {f["name"]: f["binding"]["offset"] for f in et["fields"]}
+            assert size == want_size, f"{path} {uname}: size {size} != {want_size}"
+            assert fields == want_fields, f"{path} {uname}: offsets {fields} != {want_fields}"
+            return
+    raise AssertionError(f"{path}: missing uniform {uname}")
+
+def verify_bindings(path, want_bindings):
+    doc = json.load(open(path))
+    actual = {}
+    for p in doc.get("parameters", []):
+        b = p.get("binding", {})
+        actual[p["name"]] = (b.get("kind"), b.get("index"))
+    assert actual == want_bindings, f"{path}: bindings {actual} != {want_bindings}"
+    print(f"Binding slots verified ({os.path.basename(path)}):", actual)
+
+verify_struct_buffers(os.path.join(out, "cull.spv.reflect.json"), expected_cull)
+verify_struct_buffers(os.path.join(out, "cull.metal.reflect.json"), expected_cull)
+verify_struct_buffers(os.path.join(out, "vox.spv.reflect.json"), expected_vox)
+verify_struct_buffers(os.path.join(out, "vox.metal.reflect.json"), expected_vox)
+
+for tag, (uname, sz, fields) in expected_uniforms.items():
+    verify_uniform(os.path.join(out, f"{tag}.spv.reflect.json"), uname, sz, fields)
+    verify_uniform(os.path.join(out, f"{tag}.metal.reflect.json"), uname, sz, fields)
+
+for tag in ("hiz", "cull", "vis_mesh", "shade"):
+    verify_bindings(os.path.join(out, f"{tag}.spv.reflect.json"), expected_spv_bindings[tag])
+    verify_bindings(os.path.join(out, f"{tag}.metal.reflect.json"), expected_metal_bindings[tag])
+
+# Assert explicit column-major matrix storage in Metal 3 output (never row-major default).
+for tag in ("cull", "vis_mesh"):
+    msl = open(os.path.join(out, f"{tag}.metal")).read()
+    assert "_MatrixStorage_float4x4_ColMajor" in msl, f"{tag}.metal: expected column_major float4x4 storage"
+    assert "_MatrixStorage_float4x4_RowMajor" not in msl, f"{tag}.metal: unexpected row_major float4x4 storage"
+print("Column-major matrix layout verified for cull.metal and vis_mesh.metal.")
 PY
 
 echo "All 6 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."

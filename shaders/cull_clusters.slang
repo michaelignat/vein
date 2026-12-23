@@ -1,7 +1,7 @@
 import abi;
 
 struct CullUniforms {
-    float4x4 view;
+    column_major float4x4 view;
     float4 frustumPlanes[6];
     float4 cameraPosAndLodScale; // xyz = camera world pos, w = pixelsPerUnit / maxErrorPx
     float4 projParams;           // x = proj[0][0], y = proj[1][1], z = nearPlane, w = 0
@@ -100,78 +100,97 @@ bool isOccludedByHiZ(float3 worldCenter, float worldRadius) {
 [numthreads(64, 1, 1)]
 void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
-    if (idx >= uCull.workItemCount) {
-        return;
-    }
+    bool survived = false;
+    CullWorkItem item = { 0u, 0u };
+    ClusterHeader cl = (ClusterHeader)0;
 
-    CullWorkItem item = gWorkItems[idx];
-    InstanceGpu inst = gInstances[item.instanceIndex];
-    ClusterHeader cl = gClusters[item.clusterIndex];
+    if (idx < uCull.workItemCount) {
+        item = gWorkItems[idx];
+        InstanceGpu inst = gInstances[item.instanceIndex];
+        cl = gClusters[item.clusterIndex];
 
-    float4 q = decodeQuatSnorm16(inst.rotXY, inst.rotZW);
-    float3 scale = float3(inst.scaleX, inst.scaleY, inst.scaleZ);
-    float3 localCenter = float3(cl.centerX, cl.centerY, cl.centerZ);
-    float3 worldCenter = rotateByQuat(q, localCenter * scale) + float3(inst.posX, inst.posY, inst.posZ);
+        float4 q = decodeQuatSnorm16(inst.rotXY, inst.rotZW);
+        float3 scale = float3(inst.scaleX, inst.scaleY, inst.scaleZ);
+        float3 localCenter = float3(cl.centerX, cl.centerY, cl.centerZ);
+        float3 worldCenter = rotateByQuat(q, localCenter * scale) + float3(inst.posX, inst.posY, inst.posZ);
 
-    float3 absScale = abs(scale);
-    float maxScale = max(absScale.x, max(absScale.y, absScale.z));
-    float minScale = min(absScale.x, min(absScale.y, absScale.z));
-    float worldRadius = cl.radius * maxScale;
+        float3 absScale = abs(scale);
+        float maxScale = max(absScale.x, max(absScale.y, absScale.z));
+        float minScale = min(absScale.x, min(absScale.y, absScale.z));
+        float worldRadius = cl.radius * maxScale;
 
-    if (!frustumContainsSphere(worldCenter, worldRadius)) {
-        return;
-    }
+        bool visible = frustumContainsSphere(worldCenter, worldRadius);
 
-    // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise).
-    bool uniformPosScale = (scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0) &&
-        (minScale >= maxScale * 0.99);
-    if (uniformPosScale && cl.normalCone != NORMAL_CONE_DISABLED) {
-        float4 cone = decodeNormalCone(cl.normalCone);
-        if (cone.w < 0.999) {
-            float3 worldAxis = normalize(rotateByQuat(q, cone.xyz));
-            float3 viewVec = worldCenter - uCull.cameraPosAndLodScale.xyz;
-            float dist = max(length(viewVec), 1e-5);
-            if (dot(viewVec, worldAxis) >= cone.w * dist + worldRadius) {
-                return;
+        // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise).
+        if (visible) {
+            bool uniformPosScale = (scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0) &&
+                (minScale >= maxScale * 0.99);
+            if (uniformPosScale && cl.normalCone != NORMAL_CONE_DISABLED) {
+                float4 cone = decodeNormalCone(cl.normalCone);
+                if (cone.w < 0.999) {
+                    float3 worldAxis = normalize(rotateByQuat(q, cone.xyz));
+                    float3 viewVec = worldCenter - uCull.cameraPosAndLodScale.xyz;
+                    float dist = max(length(viewVec), 1e-5);
+                    if (dot(viewVec, worldAxis) >= cone.w * dist + worldRadius) {
+                        visible = false;
+                    }
+                }
             }
+        }
+
+        // Projected CLOD DAG cut test using shared group sphere stamped onto ClusterHeader.
+        if (visible) {
+            float distToCam = max(length(worldCenter - uCull.cameraPosAndLodScale.xyz) - worldRadius, 0.1);
+            float threshold = distToCam / max(uCull.cameraPosAndLodScale.w, 1e-4);
+            float scaledLodErr = cl.lodError * maxScale;
+            float scaledParentErr = cl.parentError * maxScale;
+            if (!(scaledLodErr <= threshold && threshold < scaledParentErr)) {
+                visible = false;
+            }
+        }
+
+        if (visible && !isOccludedByHiZ(worldCenter, worldRadius)) {
+            survived = true;
         }
     }
 
-    // Projected CLOD DAG cut test using shared group sphere stamped onto ClusterHeader.
-    float distToCam = max(length(worldCenter - uCull.cameraPosAndLodScale.xyz) - worldRadius, 0.1);
-    float threshold = distToCam / max(uCull.cameraPosAndLodScale.w, 1e-4);
-    float scaledLodErr = cl.lodError * maxScale;
-    float scaledParentErr = cl.parentError * maxScale;
-    if (!(scaledLodErr <= threshold && threshold < scaledParentErr)) {
-        return;
+    // Wave/subgroup-level compaction: one atomic increment + one indirect clamp per wave.
+    // Uses WavePrefixSum/WaveActiveSum (simd_prefix_exclusive_sum/simd_sum on Metal 3,
+    // OpGroupNonUniformIAdd on Vulkan 1.3 SPIR-V) for portable cross-target support.
+    uint survivedFlag = survived ? 1u : 0u;
+    uint laneOffset = WavePrefixSum(survivedFlag);
+    uint waveCount = WaveActiveSum(survivedFlag);
+    bool isFirst = WaveIsFirstLane();
+    uint baseIdx = 0u;
+    if (isFirst && waveCount > 0u) {
+        InterlockedAdd(gRawCounter[0], waveCount, baseIdx);
+    }
+    baseIdx = WaveReadLaneFirst(baseIdx);
+    if (isFirst && waveCount > 0u && baseIdx < uCull.maxVisibleClusters) {
+        uint endIdx = min(baseIdx + waveCount, uCull.maxVisibleClusters);
+        InterlockedMax(gMeshDispatchArgs[0].x, endIdx);
     }
 
-    if (isOccludedByHiZ(worldCenter, worldRadius)) {
-        return;
-    }
+    if (survived) {
+        uint outIdx = baseIdx + laneOffset;
+        if (outIdx < uCull.maxVisibleClusters) {
+            VisibleCluster vc;
+            vc.instanceIndex = item.instanceIndex;
+            vc.clusterIndex = item.clusterIndex;
+            gVisibleOut[outIdx] = vc;
 
-    uint outIdx;
-    InterlockedAdd(gRawCounter[0], 1u, outIdx);
-    if (outIdx < uCull.maxVisibleClusters) {
-        VisibleCluster vc;
-        vc.instanceIndex = item.instanceIndex;
-        vc.clusterIndex = item.clusterIndex;
-        gVisibleOut[outIdx] = vc;
-
-        // Clamp indirect dispatch count strictly to <= maxVisibleClusters.
-        InterlockedMax(gMeshDispatchArgs[0].x, outIdx + 1u);
-
-        // Emit indexed-indirect args ONLY on non-mesh-shader fallback hardware
-        // (paired with an unpacked U32/U16 index buffer bound on the fallback path).
-        if (uCull.emitIndexedFallback != 0u) {
-            uint triCount = cl.counts >> 16u;
-            DrawIndexedIndirectArgs drawArg;
-            drawArg.indexCount = triCount * 3u;
-            drawArg.instanceCount = 1u;
-            drawArg.firstIndex = cl.triangleOffset * 3u;
-            drawArg.vertexOffset = int(cl.vertexOffset);
-            drawArg.firstInstance = outIdx;
-            gIndexedFallbackArgs[outIdx] = drawArg;
+            // Emit indexed-indirect args ONLY on non-mesh-shader fallback hardware
+            // (paired with an unpacked U32/U16 index buffer bound on the fallback path).
+            if (uCull.emitIndexedFallback != 0u) {
+                uint triCount = cl.counts >> 16u;
+                DrawIndexedIndirectArgs drawArg;
+                drawArg.indexCount = triCount * 3u;
+                drawArg.instanceCount = 1u;
+                drawArg.firstIndex = cl.triangleOffset * 3u;
+                drawArg.vertexOffset = int(cl.vertexOffset);
+                drawArg.firstInstance = outIdx;
+                gIndexedFallbackArgs[outIdx] = drawArg;
+            }
         }
     }
 }

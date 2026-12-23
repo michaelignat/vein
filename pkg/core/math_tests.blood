@@ -58,4 +58,20 @@ test "simd8 sphere frustum culling matches scalar reference with zero allocs" {
     for i in 0..count {
         assert out[i] == expected[i]
     }
+
+    // Mismatched slice lengths must clamp cleanly to the shortest slice without panicking.
+    let short_r: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0]
+    let out_short: Vec<u32> = Vec.with_capacity(20)
+    let short_count = cull_spheres_frustum_simd8(f, cx, cy, cz, short_r, mut out_short)
+    let expected_short: Vec<u32> = []
+    for k in 0..5 {
+        let s = Sphere { cx: cx[k], cy: cy[k], cz: cz[k], r: short_r[k] }
+        if frustum_contains_sphere(f, s) {
+            expected_short.push(k.to_u32())
+        }
+    }
+    assert short_count == expected_short.len()
+    for i in 0..short_count {
+        assert out_short[i] == expected_short[i]
+    }
 }

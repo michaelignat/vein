@@ -1,7 +1,7 @@
 import abi;
 
 struct ViewUniforms {
-    float4x4 viewProj;
+    column_major float4x4 viewProj;
     uint visibleClusterCount;
     uint pad0;
     uint pad1;

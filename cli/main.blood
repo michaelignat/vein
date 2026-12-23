@@ -15,6 +15,38 @@ priv struct BakeReport {
     bake_ns: u64
 }
 
+@derive(std.Json)
+priv struct AgentSceneReport {
+    trees_placed: u64
+    bipeds_placed: u64
+    total_instances: u64
+    visible_instances: u64
+    near_meshlets: u64
+    mid_voxels: u64
+    far_proxies: u64
+    proxy_gpu_bytes: u64
+    cull_parallel_ns: u64
+    classify_ns: u64
+    weather_sun_y: f32
+    weather_wind_strength: f32
+}
+
+@derive(Copy, std.Json)
+priv struct ParallelCullReport {
+    instances: u64
+    visible: u64
+    single_thread_ns: u64
+    multi_core_ns: u64
+}
+
+@derive(std.Json)
+priv struct PngWriteReport {
+    path: str
+    width: u32
+    height: u32
+    bytes: u64
+}
+
 priv fn run_sim_forest() -> str {
     let n: u64 = 100000
     let s = core.instance_store_new(n)
@@ -145,8 +177,150 @@ priv fn run_sim_frame() -> str {
     std.json.encode(report)
 }
 
+priv fn run_agent_scene() -> str needs { std.tasks.Tasks } {
+    let spec = agent.ForestSceneSpec {
+        seed: 42,
+        area_size: 800.0,
+        terrain_grid_res: 32,
+        tree_attempts: 25000,
+        biped_count: 128,
+        clod_levels: 4,
+        voxel_size: 0.45,
+    }
+    let scene = agent.build_agent_forest_scene(spec)
+    let weather = agent.weather_at_tick(1800, 7200)
+    let total = core.instance_store_len(scene.instances).to_u64()
+
+    let cam = core.vec3(0.0, 20.0, 0.0)
+    let view = core.mat4_look_at_rh(cam, core.vec3(0.0, 16.0, -20.0), core.vec3(0.0, 1.0, 0.0))
+    let proj = core.mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 900.0)
+    let frustum = core.frustum_from_vp_rev_z(core.mat4_mul(proj, view))
+
+    let visible: Vec<u32> = Vec.with_capacity(total)
+    let near_ids: Vec<u32> = Vec.with_capacity(total)
+    let mid_ids: Vec<u32> = Vec.with_capacity(total)
+    let far_ids: Vec<u32> = Vec.with_capacity(total)
+    let proxy_arena = core.byte_arena_new(total * agent.HORIZON_PROXY_GPU_STRIDE)
+
+    let thresholds = agent.LodTierThresholds { voxel_dist: 120.0, proxy_dist: 380.0 }
+
+    // Warmup both passes before timing
+    let _ = core.instance_store_cull_frustum_parallel(scene.instances, frustum, mut visible)
+    agent.classify_distance_tiers(
+        scene.instances,
+        visible,
+        cam,
+        thresholds,
+        mut near_ids,
+        mut mid_ids,
+        mut far_ids,
+    )
+
+    let t0 = std.perf.now_ns()
+    let vis_n = core.instance_store_cull_frustum_parallel(scene.instances, frustum, mut visible)
+    let t1 = std.perf.now_ns()
+    agent.classify_distance_tiers(
+        scene.instances,
+        visible,
+        cam,
+        thresholds,
+        mut near_ids,
+        mut mid_ids,
+        mut far_ids,
+    )
+    let t2 = std.perf.now_ns()
+    let packed_proxies = agent.pack_horizon_proxies_gpu(scene.instances, far_ids, 42, 84, 34, mut proxy_arena)
+
+    let r = AgentSceneReport {
+        trees_placed: scene.tree_count,
+        bipeds_placed: scene.biped_handles.len(),
+        total_instances: total,
+        visible_instances: vis_n,
+        near_meshlets: near_ids.len(),
+        mid_voxels: mid_ids.len(),
+        far_proxies: far_ids.len(),
+        proxy_gpu_bytes: packed_proxies * agent.HORIZON_PROXY_GPU_STRIDE,
+        cull_parallel_ns: t1 - t0,
+        classify_ns: t2 - t1,
+        weather_sun_y: weather.sun_dir.y,
+        weather_wind_strength: weather.wind_strength,
+    }
+    std.json.encode(r)
+}
+
+priv fn run_bench_parallel(n: u64) -> str needs { std.tasks.Tasks } {
+    let s = core.instance_store_new(n)
+    let unit_bounds = core.Sphere { cx: 0.0, cy: 2.0, cz: 0.0, r: 2.0 }
+    let side = if n >= 1000000 { 1000 } else { 400 }
+    let half = (side.to_f32() * 2.5) * 0.5
+    for i in 0..n {
+        let gx = (i % side).to_f32() * 2.5 - half
+        let gz = -((i / side).to_f32() * 2.5) - 2.0
+        let _ = core.instance_store_spawn(mut s, core.SpawnDesc {
+            pos: core.vec3(gx, 0.0, gz), rot: core.quat_identity(), scale: core.vec3(1.0, 1.0, 1.0),
+            local_bounds: unit_bounds,
+            asset_id: (i & 7).to_u32(), material_id: (i & 3).to_u32(), flags: 0, variation_seed: i.to_u32(),
+        })
+    }
+    let view = core.mat4_look_at_rh(core.vec3(0.0, 10.0, 0.0), core.vec3(0.0, 8.0, -10.0), core.vec3(0.0, 1.0, 0.0))
+    let proj = core.mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 1000.0)
+    let f = core.frustum_from_vp_rev_z(core.mat4_mul(proj, view))
+    let out_st: Vec<u32> = Vec.with_capacity(n)
+    let out_mt: Vec<u32> = Vec.with_capacity(n)
+
+    // Warmup both paths
+    let _ = core.instance_store_cull_frustum(s, f, mut out_st)
+    let _ = core.instance_store_cull_frustum_parallel(s, f, mut out_mt)
+
+    let iters: u64 = 10
+    let t0 = std.perf.now_ns()
+    let vis_st: u64 = 0
+    for _ in 0..iters {
+        vis_st = core.instance_store_cull_frustum(s, f, mut out_st)
+    }
+    let t1 = std.perf.now_ns()
+    let vis_mt: u64 = 0
+    for _ in 0..iters {
+        vis_mt = core.instance_store_cull_frustum_parallel(s, f, mut out_mt)
+    }
+    let t2 = std.perf.now_ns()
+
+    let parity_ok = vis_mt == vis_st && out_st.len() == out_mt.len()
+    if parity_ok {
+        for i in 0..out_st.len() {
+            if out_st[i] != out_mt[i] {
+                parity_ok = false
+                break
+            }
+        }
+    }
+
+    let r = ParallelCullReport {
+        instances: n,
+        visible: if parity_ok { vis_mt } else { 0 },
+        single_thread_ns: (t1 - t0) / iters,
+        multi_core_ns: (t2 - t1) / iters,
+    }
+    std.json.encode(r)
+}
+
+priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w: u32 = 256
+    let h: u32 = 256
+    let rgba = core.image_fill_test_pattern(w, h)
+    let png = core.png_encode_rgba8(w, h, rgba)
+    std.sys.Fs.write(path, png)?
+    let r = PngWriteReport {
+        path: path.clone(),
+        width: w,
+        height: h,
+        bytes: png.len(),
+    }
+    std.json.encode(r)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let out = if args.len() > 0 && args[0] == "sim-forest" {
             "${run_sim_forest()}\n"
@@ -154,8 +328,19 @@ pub fn main() -> u8 {
             "${run_bake_forest()}\n"
         } else if args.len() > 0 && args[0] == "sim-frame" {
             "${run_sim_frame()}\n"
+        } else if args.len() > 0 && args[0] == "agent-scene" {
+            "${run_agent_scene()}\n"
+        } else if args.len() > 0 && args[0] == "bench-parallel" {
+            let n: u64 = if args.len() > 1 && args[1] == "1m" { 1000000 } else { 100000 }
+            "${run_bench_parallel(n)}\n"
+        } else if args.len() > 1 && args[0] == "write-test-png" {
+            try {
+                "${run_write_test_png(args[1])?}\n"
+            } catch {
+                std.sys.IoError { .. } => return 2
+            }
         } else {
-            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame)\n"
+            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | write-test-png <path>)\n"
         }
         try {
             std.sys.Stdio.write_out(out)?

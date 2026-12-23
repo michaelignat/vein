@@ -67,6 +67,11 @@ typedef struct VeinVisibleCluster {
     uint32_t cluster_index;
 } VeinVisibleCluster;
 
+typedef struct VeinCullWorkItem {
+    uint32_t instance_index;
+    uint32_t cluster_index;
+} VeinCullWorkItem;
+
 typedef struct VeinDispatchIndirectArgs {
     uint32_t x;
     uint32_t y;
@@ -88,6 +93,47 @@ typedef struct VeinClusterVertex {
     uint32_t packed_normal;
 } VeinClusterVertex;
 
+// Shader uniform buffers — exact layout match to shaders/*.slang (column-major matrices).
+
+typedef struct VeinCullUniforms {
+    float view[16];
+    float frustum_planes[24]; // 6 x float4
+    float camera_pos_and_lod_scale[4];
+    float proj_params[4];
+    uint32_t work_item_count;
+    uint32_t max_visible_clusters;
+    uint32_t hiz_width;
+    uint32_t hiz_height;
+    uint32_t hiz_mip_count;
+    uint32_t enable_hiz;
+    uint32_t emit_indexed_fallback;
+    uint32_t pad0;
+} VeinCullUniforms;
+
+typedef struct VeinViewUniforms {
+    float view_proj[16];
+    uint32_t visible_cluster_count;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+} VeinViewUniforms;
+
+typedef struct VeinHiZUniforms {
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t dst_width;
+    uint32_t dst_height;
+} VeinHiZUniforms;
+
+typedef struct VeinShadeUniforms {
+    float sun_dir_and_intensity[4];
+    float sky_color_and_ambient[4];
+    uint32_t screen_width;
+    uint32_t screen_height;
+    uint32_t debug_view;
+    uint32_t pad0;
+} VeinShadeUniforms;
+
 _Static_assert(sizeof(VeinInstanceGpu) == 48, "InstanceGpu stride must be 48B");
 _Static_assert(offsetof(VeinInstanceGpu, asset_id) == 12, "InstanceGpu.asset_id offset");
 _Static_assert(offsetof(VeinInstanceGpu, rot_xy) == 16, "InstanceGpu.rot_xy offset");
@@ -103,15 +149,58 @@ _Static_assert(sizeof(VeinClusterGroup) == 32, "ClusterGroup stride must be 32B"
 _Static_assert(sizeof(VeinVoxelBrickHeader) == 32, "VoxelBrickHeader stride must be 32B");
 _Static_assert(offsetof(VeinVoxelBrickHeader, origin_x) == 16, "VoxelBrickHeader.origin_x offset");
 _Static_assert(sizeof(VeinVisibleCluster) == 8, "VisibleCluster stride must be 8B");
+_Static_assert(sizeof(VeinCullWorkItem) == 8, "CullWorkItem stride must be 8B");
+_Static_assert(offsetof(VeinCullWorkItem, cluster_index) == 4, "CullWorkItem.cluster_index offset");
 _Static_assert(sizeof(VeinDispatchIndirectArgs) == 12, "DispatchIndirectArgs stride must be 12B");
 _Static_assert(sizeof(VeinDrawIndexedIndirectArgs) == 20, "DrawIndexedIndirectArgs stride must be 20B");
 _Static_assert(sizeof(VeinClusterVertex) == 16, "ClusterVertex stride must be 16B");
+
+_Static_assert(sizeof(VeinCullUniforms) == 224, "CullUniforms size must be 224B");
+_Static_assert(offsetof(VeinCullUniforms, view) == 0, "CullUniforms.view offset");
+_Static_assert(offsetof(VeinCullUniforms, frustum_planes) == 64, "CullUniforms.frustum_planes offset");
+_Static_assert(offsetof(VeinCullUniforms, camera_pos_and_lod_scale) == 160, "CullUniforms.camera_pos_and_lod_scale offset");
+_Static_assert(offsetof(VeinCullUniforms, proj_params) == 176, "CullUniforms.proj_params offset");
+_Static_assert(offsetof(VeinCullUniforms, work_item_count) == 192, "CullUniforms.work_item_count offset");
+_Static_assert(offsetof(VeinCullUniforms, max_visible_clusters) == 196, "CullUniforms.max_visible_clusters offset");
+_Static_assert(offsetof(VeinCullUniforms, hiz_width) == 200, "CullUniforms.hiz_width offset");
+_Static_assert(offsetof(VeinCullUniforms, hiz_height) == 204, "CullUniforms.hiz_height offset");
+_Static_assert(offsetof(VeinCullUniforms, hiz_mip_count) == 208, "CullUniforms.hiz_mip_count offset");
+_Static_assert(offsetof(VeinCullUniforms, enable_hiz) == 212, "CullUniforms.enable_hiz offset");
+_Static_assert(offsetof(VeinCullUniforms, emit_indexed_fallback) == 216, "CullUniforms.emit_indexed_fallback offset");
+_Static_assert(offsetof(VeinCullUniforms, pad0) == 220, "CullUniforms.pad0 offset");
+
+_Static_assert(sizeof(VeinViewUniforms) == 80, "ViewUniforms size must be 80B");
+_Static_assert(offsetof(VeinViewUniforms, view_proj) == 0, "ViewUniforms.view_proj offset");
+_Static_assert(offsetof(VeinViewUniforms, visible_cluster_count) == 64, "ViewUniforms.visible_cluster_count offset");
+_Static_assert(offsetof(VeinViewUniforms, pad2) == 76, "ViewUniforms.pad2 offset");
+
+_Static_assert(sizeof(VeinHiZUniforms) == 16, "HiZUniforms size must be 16B");
+_Static_assert(offsetof(VeinHiZUniforms, src_width) == 0, "HiZUniforms.src_width offset");
+_Static_assert(offsetof(VeinHiZUniforms, src_height) == 4, "HiZUniforms.src_height offset");
+_Static_assert(offsetof(VeinHiZUniforms, dst_width) == 8, "HiZUniforms.dst_width offset");
+_Static_assert(offsetof(VeinHiZUniforms, dst_height) == 12, "HiZUniforms.dst_height offset");
+
+_Static_assert(sizeof(VeinShadeUniforms) == 48, "ShadeUniforms size must be 48B");
+_Static_assert(offsetof(VeinShadeUniforms, sun_dir_and_intensity) == 0, "ShadeUniforms.sun_dir_and_intensity offset");
+_Static_assert(offsetof(VeinShadeUniforms, sky_color_and_ambient) == 16, "ShadeUniforms.sky_color_and_ambient offset");
+_Static_assert(offsetof(VeinShadeUniforms, screen_width) == 32, "ShadeUniforms.screen_width offset");
+_Static_assert(offsetof(VeinShadeUniforms, screen_height) == 36, "ShadeUniforms.screen_height offset");
+_Static_assert(offsetof(VeinShadeUniforms, debug_view) == 40, "ShadeUniforms.debug_view offset");
+_Static_assert(offsetof(VeinShadeUniforms, pad0) == 44, "ShadeUniforms.pad0 offset");
 
 typedef enum VeinBackendKind {
     VEIN_BACKEND_SIM = 0,
     VEIN_BACKEND_METAL3 = 1,
     VEIN_BACKEND_VULKAN13 = 2,
 } VeinBackendKind;
+
+typedef enum VeinDebugView {
+    VEIN_DEBUG_SHADED = 0,
+    VEIN_DEBUG_CLUSTER_ID = 1,
+    VEIN_DEBUG_LOD_LEVEL = 2,
+    VEIN_DEBUG_DEPTH = 3,
+    VEIN_DEBUG_NORMALS = 4,
+} VeinDebugView;
 
 typedef struct VeinDeviceCaps {
     uint32_t backend;
@@ -132,11 +221,80 @@ typedef struct VeinFrameTimings {
     uint32_t pad0;
 } VeinFrameTimings;
 
+typedef struct VeinCamera {
+    float view[16];                    // Column-major right-handed view matrix
+    float view_proj[16];               // Column-major Reverse-Z view-projection matrix
+    float frustum_planes[24];          // 6 x float4 inward-facing normalized planes
+    float camera_pos_and_lod_scale[4]; // xyz = world pos, w = pixelsPerUnit / maxErrorPx
+    float proj_params[4];              // x = proj[0][0], y = proj[1][1], z = nearPlane, w = 0
+    float sun_dir_and_intensity[4];    // xyz = sun dir, w = intensity
+    float sky_color_and_ambient[4];    // rgb = sky color, a = ambient
+    uint32_t enable_hiz;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+} VeinCamera;
+
+_Static_assert(sizeof(VeinFrameTimings) == 40, "FrameTimings size must be 40B");
+_Static_assert(offsetof(VeinFrameTimings, visible_clusters) == 32, "FrameTimings.visible_clusters offset");
+_Static_assert(sizeof(VeinCamera) == 304, "Camera size must be 304B");
+_Static_assert(offsetof(VeinCamera, view_proj) == 64, "Camera.view_proj offset");
+_Static_assert(offsetof(VeinCamera, frustum_planes) == 128, "Camera.frustum_planes offset");
+_Static_assert(offsetof(VeinCamera, camera_pos_and_lod_scale) == 224, "Camera.camera_pos_and_lod_scale offset");
+_Static_assert(offsetof(VeinCamera, proj_params) == 240, "Camera.proj_params offset");
+_Static_assert(offsetof(VeinCamera, sun_dir_and_intensity) == 256, "Camera.sun_dir_and_intensity offset");
+_Static_assert(offsetof(VeinCamera, sky_color_and_ambient) == 272, "Camera.sky_color_and_ambient offset");
+_Static_assert(offsetof(VeinCamera, enable_hiz) == 288, "Camera.enable_hiz offset");
+
+typedef struct VeinShaderBlob {
+    const void *data;
+    size_t size;
+} VeinShaderBlob;
+
+typedef struct VeinShaderBundleDesc {
+    VeinShaderBlob cull_clusters;    // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_mesh;         // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_frag;         // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob hiz_reduce;       // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob shade_visibility; // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+} VeinShaderBundleDesc;
+
+typedef struct VeinSceneUploadDesc {
+    const VeinInstanceGpu *instances;
+    uint32_t instance_count;
+    const VeinClusterHeader *clusters;
+    uint32_t cluster_count;
+    const VeinCullWorkItem *work_items; // Optional: NULL + count 0 expands all instance x cluster pairs
+    uint32_t work_item_count;
+    const VeinClusterVertex *vertices;
+    uint32_t vertex_count;
+    const uint32_t *triangles; // 3 x U8 local indices packed per U32
+    uint32_t triangle_count;
+    uint32_t max_visible_clusters; // 0 => defaults to work_item_count (min 1)
+} VeinSceneUploadDesc;
+
 typedef struct VeinGpuDevice VeinGpuDevice;
+typedef struct VeinGpuScene VeinGpuScene;
 
 VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps);
 void vein_gpu_destroy(VeinGpuDevice *dev);
 int32_t vein_gpu_query_caps(const VeinGpuDevice *dev, VeinDeviceCaps *out_caps);
+
+int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bundle);
+
+VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDesc *desc);
+void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene);
+
+int32_t vein_gpu_render_headless(
+    VeinGpuDevice *dev,
+    const VeinGpuScene *scene,
+    const VeinCamera *camera,
+    uint32_t width,
+    uint32_t height,
+    uint32_t debug_view,
+    uint8_t *out_rgba8,
+    VeinFrameTimings *out_timings
+);
 
 #ifdef __cplusplus
 }

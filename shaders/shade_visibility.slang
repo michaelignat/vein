@@ -4,7 +4,6 @@ import abi;
 // + agent diagnostic view modes (0=shaded, 1=clusters, 2=lod, 3=depth, 4=normals).
 
 struct ShadeUniforms {
-    float4x4 viewProj;
     float4 sunDirAndIntensity;
     float4 skyColorAndAmbient;
     uint screenWidth;

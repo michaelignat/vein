@@ -1,0 +1,137 @@
+namespace agent
+
+pub const HORIZON_PROXY_GPU_STRIDE: u64 = 16
+
+/// Stripped 16-byte GPU horizon proxy for far-distance rendering (1M trees = 16 MB).
+/// `packed_height_color` stores RGB8 in bytes 0..2 and quantized height (0.25m steps, 0..63.75m) in byte 3.
+@derive(Copy, Eq)
+pub struct HorizonProxyGpu {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub packed_height_color: u32
+}
+
+/// Distance thresholds partitioning visible instances across Vein's 3-tier pipeline:
+/// - `< voxel_dist`: Near (CLOD meshlets)
+/// - `[voxel_dist, proxy_dist)`: Mid (4^3 volumetric voxels)
+/// - `>= proxy_dist`: Far (16-byte horizon proxies)
+@derive(Copy, Eq)
+pub struct LodTierThresholds {
+    pub voxel_dist: f32
+    pub proxy_dist: f32
+}
+
+pub fn pack_horizon_height_color(height_m: f32, r: u8, g: u8, b: u8) -> u32 {
+    let qh = std.f32.round(std.f32.clamp(height_m, 0.0, 63.75) * 4.0).to_u32() & 0xFF
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (qh << 24)
+}
+
+pub fn unpack_horizon_height_color(packed: u32) -> (f32, u8, u8, u8) {
+    let r = (packed & 0xFF).to_u8()
+    let g = ((packed >> 8) & 0xFF).to_u8()
+    let b = ((packed >> 16) & 0xFF).to_u8()
+    let height_m = ((packed >> 24) & 0xFF).to_f32() * 0.25
+    (height_m, r, g, b)
+}
+
+/// Writes a 16-byte `HorizonProxyGpu` into `a` with a single 128-bit SIMD store.
+pub fn write_horizon_proxy_gpu(mut a: core.ByteArena, proxy: HorizonProxyGpu) -> Option<u64> {
+    let .Some(base) = core.byte_arena_alloc(mut a, HORIZON_PROXY_GPU_STRIDE, 16) else {
+        return .None
+    }
+    core.byte_arena_put_u32x4_le(
+        mut a,
+        base,
+        std.f32.to_bits(proxy.pos_x),
+        std.f32.to_bits(proxy.pos_y),
+        std.f32.to_bits(proxy.pos_z),
+        proxy.packed_height_color,
+    )
+    .Some(base)
+}
+
+/// Streams far-tier dense instances into 16-byte `HorizonProxyGpu` records via 128-bit SIMD stores.
+pub fn pack_horizon_proxies_gpu(
+    store: core.InstanceStore,
+    proxy_dense: [u32],
+    r: u8,
+    g: u8,
+    b: u8,
+    mut arena: core.ByteArena,
+) -> u64 {
+    let want = proxy_dense.len()
+    if want == 0 {
+        return 0
+    }
+    let .Some(aligned) = core.align_up(core.byte_arena_used(arena), 16) else {
+        return 0
+    }
+    let cap = core.byte_arena_cap(arena)
+    if aligned >= cap {
+        return 0
+    }
+    let fit = (cap - aligned) / HORIZON_PROXY_GPU_STRIDE
+    let count = if want < fit { want } else { fit }
+    if count == 0 {
+        return 0
+    }
+    let .Some(base) = core.byte_arena_alloc(mut arena, count * HORIZON_PROXY_GPU_STRIDE, 16) else {
+        return 0
+    }
+    let off = base
+    for i in 0..count {
+        let idx = proxy_dense[i].to_u64()
+        let h_m = store.rows.bound_r[idx] * 2.0
+        core.byte_arena_put_u32x4_le(
+            mut arena,
+            off,
+            std.f32.to_bits(store.rows.pos_x[idx]),
+            std.f32.to_bits(store.rows.pos_y[idx]),
+            std.f32.to_bits(store.rows.pos_z[idx]),
+            pack_horizon_height_color(h_m, r, g, b),
+        )
+        off += HORIZON_PROXY_GPU_STRIDE
+    }
+    count
+}
+
+/// Partitions visible dense instance indices into near (meshlet), mid (voxel), and far (horizon proxy)
+/// tiers in a single zero-allocation pass using squared Euclidean distance to bounding centers.
+pub fn classify_distance_tiers(
+    store: core.InstanceStore,
+    visible_dense: [u32],
+    cam: core.Vec3,
+    thresholds: LodTierThresholds,
+    mut out_meshlet: Vec<u32>,
+    mut out_voxel: Vec<u32>,
+    mut out_proxy: Vec<u32>,
+) {
+    out_meshlet.clear()
+    out_voxel.clear()
+    out_proxy.clear()
+
+    let vd = std.f32.max(0.0, thresholds.voxel_dist)
+    let pd = std.f32.max(vd, thresholds.proxy_dist)
+    let voxel_sq = vd * vd
+    let proxy_sq = pd * pd
+    let cx = cam.x
+    let cy = cam.y
+    let cz = cam.z
+
+    for i in 0..visible_dense.len() {
+        let dense = visible_dense[i]
+        let idx = dense.to_u64()
+        let dx = store.rows.bound_cx[idx] - cx
+        let dy = store.rows.bound_cy[idx] - cy
+        let dz = store.rows.bound_cz[idx] - cz
+        let dsq = std.f32.fma(dx, dx, std.f32.fma(dy, dy, dz * dz))
+        if dsq < voxel_sq {
+            out_meshlet.push(dense)
+        } else if dsq < proxy_sq {
+            out_voxel.push(dense)
+        } else {
+            out_proxy.push(dense)
+        }
+    }
+}

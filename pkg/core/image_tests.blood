@@ -1,0 +1,185 @@
+namespace core
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32) |
+    (bytes[at + 1u64].to_u32() << 16u32) |
+    (bytes[at + 2u64].to_u32() << 8u32) |
+    bytes[at + 3u64].to_u32()
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+test "crc32_ieee matches standard IEEE 802.3 test vectors" {
+    let empty: Vec<u8> = []
+    assert crc32_ieee(empty) == 0x0000_0000u32
+    let digits = std.bytes.of_str("123456789")
+    assert crc32_ieee(digits) == 0xCBF4_3926u32
+    let split = crc32_ieee_update(crc32_ieee_update(0u32, digits[0u64..4u64]), digits[4u64..9u64])
+    assert split == 0xCBF4_3926u32
+    let iend = std.bytes.of_str("IEND")
+    assert crc32_ieee(iend) == 0xAE42_6082u32
+}
+
+priv fn adler32_scalar_ref(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for i in 0..data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+test "adler32 matches RFC 1950 test vectors and scalar reference across SIMD chunk boundaries" {
+    let empty: Vec<u8> = []
+    assert adler32(empty) == 0x0000_0001u32
+    let wiki = std.bytes.of_str("Wikipedia")
+    assert adler32(wiki) == 0x11E6_0398u32
+
+    // Incremental update and SIMD path must match scalar reference across all chunk/tail sizes.
+    let buf = image_fill_test_pattern(64u32, 64u32)
+    let lengths: [u64; 11] = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 2047u64, 2048u64, 2049u64, 6000u64]
+    for k in 0..11u64 {
+        let len = lengths[k]
+        assert adler32(buf[0u64..len]) == adler32_scalar_ref(buf[0u64..len])
+    }
+    let whole = adler32(buf)
+    assert whole == adler32_scalar_ref(buf)
+    let split = adler32_update(adler32_update(1u32, buf[0u64..6000u64]), buf[6000u64..buf.len()])
+    assert whole == split
+}
+
+test "png_encode_rgba8 produces spec-compliant signature, IHDR, IDAT, and IEND framing" {
+    let w: u32 = 19u32
+    let h: u32 = 11u32
+    let rgba = image_fill_test_pattern(w, h)
+    assert rgba.len() == (w.to_u64() * h.to_u64() * 4u64)
+
+    let png = png_encode_rgba8(w, h, rgba)
+    // Verify 8-byte PNG signature.
+    assert png.len() > 57u64
+    assert png[0] == 137u8
+    assert png[1] == 80u8
+    assert png[2] == 78u8
+    assert png[3] == 71u8
+    assert png[4] == 13u8
+    assert png[5] == 10u8
+    assert png[6] == 26u8
+    assert png[7] == 10u8
+
+    // Walk chunks from offset 8 and validate every CRC-32 and payload.
+    let pos: u64 = 8u64
+
+    // Chunk 1: IHDR.
+    let ihdr_len = read_u32_be(png, pos)
+    assert ihdr_len == 13u32
+    assert read_u32_be(png, pos + 4u64) == 0x4948_4452u32
+    assert read_u32_be(png, pos + 8u64) == w
+    assert read_u32_be(png, pos + 12u64) == h
+    assert png[pos + 16u64] == 8u8
+    assert png[pos + 17u64] == 6u8
+    assert png[pos + 18u64] == 0u8
+    assert png[pos + 19u64] == 0u8
+    assert png[pos + 20u64] == 0u8
+    let ihdr_crc = read_u32_be(png, pos + 21u64)
+    assert ihdr_crc == crc32_ieee(png[pos + 4u64..pos + 21u64])
+    pos += 25u64
+
+    // Chunk 2: IDAT.
+    let idat_len = read_u32_be(png, pos).to_u64()
+    assert read_u32_be(png, pos + 4u64) == 0x4944_4154u32
+    let idat_data = png[pos + 8u64..pos + 8u64 + idat_len]
+    let idat_crc = read_u32_be(png, pos + 8u64 + idat_len)
+    assert idat_crc == crc32_ieee(png[pos + 4u64..pos + 8u64 + idat_len])
+
+    // Verify zlib header check (CMF*256 + FLG) % 31 == 0.
+    assert idat_data[0] == 0x78u8
+    assert idat_data[1] == 0x01u8
+    assert ((idat_data[0].to_u32() * 256u32 + idat_data[1].to_u32()) % 31u32) == 0u32
+
+    // Reconstruct raw scanlines from deflate stored blocks and verify Adler-32 + pixel equality.
+    let zpos: u64 = 2u64
+    let raw = std.bytes.Bytes.with_capacity(h.to_u64() * (1u64 + w.to_u64() * 4u64))
+    let saw_final = false
+    while !saw_final {
+        let hdr = idat_data[zpos]
+        assert hdr == 0u8 || hdr == 1u8
+        saw_final = hdr == 1u8
+        let blen = read_u16_le(idat_data, zpos + 1u64)
+        let nlen = read_u16_le(idat_data, zpos + 3u64)
+        assert (blen ^ nlen) == 0xFFFFu16
+        zpos += 5u64
+        raw.push_bytes(idat_data[zpos..zpos + blen.to_u64()])
+        zpos += blen.to_u64()
+    }
+    let stored_adler = read_u32_be(idat_data, zpos)
+    assert zpos + 4u64 == idat_len
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    assert stored_adler == adler32(raw_vec)
+
+    let row_bytes = w.to_u64() * 4u64
+    assert raw_vec.len() == h.to_u64() * (1u64 + row_bytes)
+    for y in 0..h.to_u64() {
+        let scan = y * (1u64 + row_bytes)
+        assert raw_vec[scan] == 0u8
+        for x in 0..row_bytes {
+            assert raw_vec[scan + 1u64 + x] == rgba[y * row_bytes + x]
+        }
+    }
+    pos += 12u64 + idat_len
+
+    // Chunk 3: IEND.
+    assert read_u32_be(png, pos) == 0u32
+    assert read_u32_be(png, pos + 4u64) == 0x4945_4E44u32
+    assert read_u32_be(png, pos + 8u64) == 0xAE42_6082u32
+    assert pos + 12u64 == png.len()
+}
+
+test "png_encode_rgba8 splits multi-block IDAT cleanly across 65535-byte stored blocks" {
+    // 256x256 RGBA raw stream is 256 * (1 + 1024) = 262400 bytes -> 5 stored blocks.
+    let rgba = image_fill_test_pattern(256u32, 256u32)
+    let png = png_encode_rgba8(256u32, 256u32, rgba)
+    let idat_pos: u64 = 8u64 + 25u64
+    let idat_len = read_u32_be(png, idat_pos).to_u64()
+    assert idat_len == 2u64 + 5u64 * 5u64 + 262400u64 + 4u64
+    let idat_crc = read_u32_be(png, idat_pos + 8u64 + idat_len)
+    assert idat_crc == crc32_ieee(png[idat_pos + 4u64..idat_pos + 8u64 + idat_len])
+
+    // Walk all 5 stored blocks and confirm exact stream length + Adler-32.
+    let idat_data = png[idat_pos + 8u64..idat_pos + 8u64 + idat_len]
+    let zpos: u64 = 2u64
+    let blocks: u64 = 0u64
+    let adler: u32 = 1u32
+    let saw_final = false
+    while !saw_final {
+        let hdr = idat_data[zpos]
+        saw_final = hdr == 1u8
+        let blen = read_u16_le(idat_data, zpos + 1u64)
+        let nlen = read_u16_le(idat_data, zpos + 3u64)
+        assert (blen ^ nlen) == 0xFFFFu16
+        zpos += 5u64
+        adler = adler32_update(adler, idat_data[zpos..zpos + blen.to_u64()])
+        zpos += blen.to_u64()
+        blocks += 1u64
+    }
+    assert blocks == 5u64
+    assert read_u32_be(idat_data, zpos) == adler
+    assert zpos + 4u64 == idat_len
+
+    // Invalid and overflow-inducing dimensions return empty vec cleanly without trapping.
+    assert png_encode_rgba8(0u32, 16u32, rgba).len() == 0u64
+    assert png_encode_rgba8(16u32, 0u32, rgba).len() == 0u64
+    assert png_encode_rgba8(0x8000_0000u32, 1u32, rgba).len() == 0u64
+    assert png_encode_rgba8(1u32, 0x8000_0000u32, rgba).len() == 0u64
+    assert png_encode_rgba8(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, rgba).len() == 0u64
+    assert png_encode_rgba8(65536u32, 65536u32, rgba).len() == 0u64
+    assert image_fill_test_pattern(0u32, 16u32).len() == 0u64
+    assert image_fill_test_pattern(16u32, 0u32).len() == 0u64
+    assert image_fill_test_pattern(0x8000_0000u32, 1u32).len() == 0u64
+    assert image_fill_test_pattern(0xFFFF_FFFFu32, 0xFFFF_FFFFu32).len() == 0u64
+    assert image_fill_test_pattern(65536u32, 65536u32).len() == 0u64
+    let short: Vec<u8> = [0u8, 1u8, 2u8]
+    assert png_encode_rgba8(4u32, 4u32, short).len() == 0u64
+}

@@ -1,0 +1,55 @@
+namespace agent
+
+pub fn bench_biped_rig_solve_1k(mut b: std.perf.Bencher) -> u64 {
+    let rig = gen_biped_rig()
+    let locals: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_pos: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_rot: Vec<core.Quat> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_scale: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+
+    let acc: u64 = 0
+    while b.step() {
+        for c in 0..1000 {
+            let phase = (c.to_f32() * 0.001)
+            biped_walk_pose(rig, phase, mut locals)
+            rig_solve_world_poses(rig, locals, mut w_pos, mut w_rot, mut w_scale)
+            acc = acc.wrapping_add(std.f32.to_bits(w_pos[BIPED_L_LOWER_LEG.to_u64()].z).to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_classify_lod_tiers_50k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 50000
+    let store = core.instance_store_new(n)
+    let visible: Vec<u32> = Vec.with_capacity(n)
+    let tree_bounds = core.Sphere { cx: 0.0, cy: 5.0, cz: 0.0, r: 4.5 }
+    for i in 0..n {
+        let gx = (i % 250).to_f32() * 4.0 - 500.0
+        let gz = -((i / 250).to_f32() * 4.0) - 5.0
+        let _ = core.instance_store_spawn(mut store, core.SpawnDesc {
+            pos: core.vec3(gx, 0.0, gz),
+            rot: core.quat_identity(),
+            scale: core.vec3(1.0, 1.0, 1.0),
+            local_bounds: tree_bounds,
+            asset_id: ASSET_PINE_TREE,
+            material_id: 1,
+            flags: 0,
+            variation_seed: i.to_u32(),
+        })
+        visible.push(i.to_u32())
+    }
+
+    let cam = core.vec3(0.0, 10.0, 0.0)
+    let thresholds = LodTierThresholds { voxel_dist: 120.0, proxy_dist: 420.0 }
+    let out_meshlet: Vec<u32> = Vec.with_capacity(n)
+    let out_voxel: Vec<u32> = Vec.with_capacity(n)
+    let out_proxy: Vec<u32> = Vec.with_capacity(n)
+
+    let acc: u64 = 0
+    while b.step() {
+        classify_distance_tiers(store, visible, cam, thresholds, mut out_meshlet, mut out_voxel, mut out_proxy)
+        acc = acc.wrapping_add(out_meshlet.len() + out_voxel.len() + out_proxy.len())
+    }
+    acc
+}

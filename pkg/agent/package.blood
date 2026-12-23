@@ -1,0 +1,8 @@
+Package {
+    name: "agent"
+    caps: []
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "geom" }
+    ]
+}

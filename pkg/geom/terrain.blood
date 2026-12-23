@@ -20,13 +20,19 @@ priv fn value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
     std.f32.lerp(nx0, nx1, uz)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn terrain_octave_seed(seed: u32, oct: u32) -> u32 {
+    seed + oct * 97u32
+}
+
 /// Deterministic 4-octave fBM forest terrain elevation in meters.
 pub fn terrain_height(x: f32, z: f32, seed: u32) -> f32 {
     let amp: f32 = 18.0
     let freq: f32 = 0.008
     let sum: f32 = 0.0
     for oct in 0..4 {
-        let n = value_noise_2d(x * freq, z * freq, seed + oct.to_u32() * 97) * 2.0 - 1.0
+        let n = value_noise_2d(x * freq, z * freq, terrain_octave_seed(seed, oct.to_u32())) * 2.0 - 1.0
         sum += n * amp
         amp *= 0.48
         freq *= 2.07
@@ -43,7 +49,73 @@ pub fn terrain_normal(x: f32, z: f32, seed: u32) -> core.Vec3 {
     core.vec3_normalize(core.vec3(hx0 - hx1, 2.0 * eps, hz0 - hz1))
 }
 
+/// Fills `dst[0..n]` with `lerp(hash(col_ix[i], iz), hash(col_ix[i]+1, iz), col_ux[i])`,
+/// caching adjacent lattice hashes along the row.
+priv fn fill_lattice_row(
+    col_ix: [i32],
+    col_ux: [f32],
+    iz: i32,
+    seed: u32,
+    mut dst: Vec<f32>,
+) {
+    let n = col_ix.len()
+    let prev_ix = col_ix[0u64]
+    let v0 = core.hash_to_f32_01(core.hash_2d(prev_ix, iz, seed))
+    let v1 = core.hash_to_f32_01(core.hash_2d(prev_ix + 1, iz, seed))
+    for i in 0..n {
+        let ix = col_ix[i]
+        if ix != prev_ix {
+            if ix == prev_ix + 1 {
+                v0 = v1
+                v1 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz, seed))
+            } else {
+                v0 = core.hash_to_f32_01(core.hash_2d(ix, iz, seed))
+                v1 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz, seed))
+            }
+            prev_ix = ix
+        }
+        dst[i] = std.f32.lerp(v0, v1, col_ux[i])
+    }
+}
+
+/// Blends one octave row from ping-pong lattice rows `row_a`/`row_b` into `heights[row_off..]`.
+priv fn blend_terrain_octave_row(
+    row_a: [f32],
+    row_b: [f32],
+    halo_w: u64,
+    uz: f32,
+    amp: f32,
+    scale2: f32,
+    oct: u64,
+    row_off: u64,
+    mut heights: Vec<f32>,
+) {
+    let v_uz = std.simd.f32x8.splat(uz)
+    let v_scale2 = std.simd.f32x8.splat(scale2)
+    let v_neg_amp = std.simd.f32x8.splat(-amp)
+    let hx: u64 = 0u64
+    while hx + 8u64 <= halo_w {
+        let a = std.simd.f32x8.load_slice(row_a, hx)
+        let b = std.simd.f32x8.load_slice(row_b, hx)
+        let n01 = std.simd.f32x8.fma(v_uz, std.simd.f32x8.sub(b, a), a)
+        let contrib = std.simd.f32x8.fma(n01, v_scale2, v_neg_amp)
+        let h_cur = std.simd.f32x8.load_slice(heights, row_off + hx)
+        let h_next = if oct == 0u64 { contrib } else { std.simd.f32x8.add(h_cur, contrib) }
+        std.simd.f32x8.store_slice(h_next, mut heights, row_off + hx)
+        hx += 8u64
+    }
+    while hx < halo_w {
+        let n01 = std.f32.lerp(row_a[hx], row_b[hx], uz)
+        let contrib = std.f32.fma(n01, scale2, -amp)
+        heights[row_off + hx] = if oct == 0u64 { contrib } else { heights[row_off + hx] + contrib }
+        hx += 1u64
+    }
+}
+
 /// Generates a heightfield terrain chunk mesh ready for `meshlet_build` and `clod_build`.
+/// Evaluates the 4-octave fBM height grid once per vertex (+ 1-ring border halo for seamless
+/// patch-boundary normals) using ping-ponged 2D lattice rows + SIMD8 blending, and derives
+/// normals directly from grid neighbor differences via SIMD8 normalization.
 pub fn gen_terrain_patch(
     origin_x: f32,
     origin_z: f32,
@@ -51,27 +123,151 @@ pub fn gen_terrain_patch(
     grid_res: u32,
     seed: u32,
 ) -> RawMesh {
+    if !(patch_size > 0.0) {
+        return RawMesh {
+            positions: [],
+            normals: [],
+            indices: [],
+            two_sided: false,
+        }
+    }
+
     let res = if grid_res < 2 { 2 } else { grid_res }
+    let res_u64 = res.to_u64()
+    let vps = res_u64 + 1u64
     let verts_per_side = res + 1
     let step = patch_size / res.to_f32()
+    let halo_w = vps + 2u64
+    let halo_len = halo_w * halo_w
 
-    let positions: Vec<core.Vec3> = Vec.with_capacity((verts_per_side * verts_per_side).to_u64())
-    let normals: Vec<core.Vec3> = Vec.with_capacity((verts_per_side * verts_per_side).to_u64())
-    let indices: Vec<u32> = Vec.with_capacity((res * res * 6).to_u64())
+    let heights: Vec<f32> = Vec.filled(halo_len, 0.0)
+    let col_ix: Vec<i32> = Vec.filled(halo_w, 0)
+    let col_ux: Vec<f32> = Vec.filled(halo_w, 0.0)
+    let lat0: Vec<f32> = Vec.filled(halo_w, 0.0)
+    let lat1: Vec<f32> = Vec.filled(halo_w, 0.0)
+
+    let amp: f32 = 18.0
+    let freq: f32 = 0.008
+    for oct in 0..4 {
+        let oct_seed = terrain_octave_seed(seed, oct.to_u32())
+        let scale2 = amp * 2.0
+
+        // X lattice indices and smoothstep weights are shared across every row in this octave.
+        for hx in 0..halo_w {
+            let sx = (origin_x + (hx.to_i32() - 1).to_f32() * step) * freq
+            let fx = std.f32.floor(sx)
+            col_ix[hx] = fx.to_i32()
+            let tx = sx - fx
+            col_ux[hx] = tx * tx * (3.0 - 2.0 * tx)
+        }
+
+        let prev_iz: i32 = 0
+        let has_lat = false
+        let lat_swapped = false
+        for hz in 0..halo_w {
+            let sz = (origin_z + (hz.to_i32() - 1).to_f32() * step) * freq
+            let fz = std.f32.floor(sz)
+            let iz_cell = fz.to_i32()
+            let tz = sz - fz
+            let uz = tz * tz * (3.0 - 2.0 * tz)
+
+            if !has_lat || iz_cell != prev_iz {
+                if has_lat && iz_cell == prev_iz + 1 {
+                    // Ping-pong buffers: previous upper row becomes lower row with zero copy.
+                    lat_swapped = !lat_swapped
+                    if lat_swapped {
+                        fill_lattice_row(col_ix, col_ux, iz_cell + 1, oct_seed, mut lat0)
+                    } else {
+                        fill_lattice_row(col_ix, col_ux, iz_cell + 1, oct_seed, mut lat1)
+                    }
+                } else {
+                    lat_swapped = false
+                    fill_lattice_row(col_ix, col_ux, iz_cell, oct_seed, mut lat0)
+                    fill_lattice_row(col_ix, col_ux, iz_cell + 1, oct_seed, mut lat1)
+                }
+                prev_iz = iz_cell
+                has_lat = true
+            }
+
+            let row_off = hz * halo_w
+            if lat_swapped {
+                blend_terrain_octave_row(lat1, lat0, halo_w, uz, amp, scale2, oct, row_off, mut heights)
+            } else {
+                blend_terrain_octave_row(lat0, lat1, halo_w, uz, amp, scale2, oct, row_off, mut heights)
+            }
+        }
+        amp *= 0.48
+        freq *= 2.07
+    }
+
+    let vert_count = vps * vps
+    let positions: Vec<core.Vec3> = Vec.with_capacity(vert_count)
+    let normals: Vec<core.Vec3> = Vec.with_capacity(vert_count)
+    let indices: Vec<u32> = Vec.with_capacity(res_u64 * res_u64 * 6u64)
+    let two_step = 2.0 * step
+    let two_step_sq = two_step * two_step
+    let v_two_step = std.simd.f32x8.splat(two_step)
+    let v_two_step_sq = std.simd.f32x8.splat(two_step_sq)
+    let v_one = std.simd.f32x8.splat(1.0)
+    let v_step = std.simd.f32x8.splat(step)
+    let v_lane_off = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
 
     for iz in 0..verts_per_side {
         let wz = origin_z + iz.to_f32() * step
-        for ix in 0..verts_per_side {
+        let row = (iz.to_u64() + 1u64) * halo_w
+        let row_prev = row - halo_w
+        let row_next = row + halo_w
+        let ix: u64 = 0u64
+        let vps = verts_per_side.to_u64()
+        while ix + 8u64 <= vps {
+            let hx = ix + 1u64
+            let wx_base = origin_x + ix.to_f32() * step
+            let v_wx = std.simd.f32x8.fma(v_lane_off, v_step, std.simd.f32x8.splat(wx_base))
+            let v_wy = std.simd.f32x8.load_slice(heights, row + hx)
+
+            let v_dx = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(heights, row + hx - 1u64),
+                std.simd.f32x8.load_slice(heights, row + hx + 1u64),
+            )
+            let v_dz = std.simd.f32x8.sub(
+                std.simd.f32x8.load_slice(heights, row_prev + hx),
+                std.simd.f32x8.load_slice(heights, row_next + hx),
+            )
+            let v_len_sq = std.simd.f32x8.fma(v_dx, v_dx, std.simd.f32x8.fma(v_dz, v_dz, v_two_step_sq))
+            let v_inv = std.simd.f32x8.div(v_one, std.simd.f32x8.sqrt(v_len_sq))
+            let v_nx = std.simd.f32x8.mul(v_dx, v_inv)
+            let v_ny = std.simd.f32x8.mul(v_two_step, v_inv)
+            let v_nz = std.simd.f32x8.mul(v_dz, v_inv)
+
+            let wx_arr = std.simd.f32x8.to_array(v_wx)
+            let wy_arr = std.simd.f32x8.to_array(v_wy)
+            let nx_arr = std.simd.f32x8.to_array(v_nx)
+            let ny_arr = std.simd.f32x8.to_array(v_ny)
+            let nz_arr = std.simd.f32x8.to_array(v_nz)
+            for lane in 0..8u64 {
+                positions.push(core.vec3(wx_arr[lane], wy_arr[lane], wz))
+                normals.push(core.vec3(nx_arr[lane], ny_arr[lane], nz_arr[lane]))
+            }
+            ix += 8u64
+        }
+        while ix < vps {
+            let hx = ix + 1u64
             let wx = origin_x + ix.to_f32() * step
-            let wy = terrain_height(wx, wz, seed)
+            let wy = heights[row + hx]
             positions.push(core.vec3(wx, wy, wz))
-            normals.push(terrain_normal(wx, wz, seed))
+
+            let dx = heights[row + hx - 1u64] - heights[row + hx + 1u64]
+            let dz = heights[row_prev + hx] - heights[row_next + hx]
+            let inv_len = 1.0 / std.f32.sqrt(dx * dx + two_step_sq + dz * dz)
+            normals.push(core.vec3(dx * inv_len, two_step * inv_len, dz * inv_len))
+            ix += 1u64
         }
     }
 
     for iz in 0..res {
+        let row_i = iz * verts_per_side
         for ix in 0..res {
-            let i00 = iz * verts_per_side + ix
+            let i00 = row_i + ix
             let i10 = i00 + 1
             let i01 = i00 + verts_per_side
             let i11 = i01 + 1

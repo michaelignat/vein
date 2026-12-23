@@ -394,18 +394,29 @@ pub fn frustum_classify_aabb(f: Frustum, b: Aabb) -> u32 {
     1
 }
 
-/// 8-wide SIMD frustum culling over SoA sphere columns (cx, cy, cz, r).
-/// Writes surviving indices into `out_indices` (caller pre-allocates `out_indices`) and returns count.
-pub fn cull_spheres_frustum_simd8(
+fn min_sphere_slice_len(cx: [f32], cy: [f32], cz: [f32], r: [f32]) -> u64 {
+    let n0 = if cx.len() < cy.len() { cx.len() } else { cy.len() }
+    let n1 = if cz.len() < r.len() { cz.len() } else { r.len() }
+    if n0 < n1 { n0 } else { n1 }
+}
+
+/// 8-wide SIMD frustum culling over SoA sphere columns for `[start, end)`.
+/// Appends surviving indices into `out` and clamps `end` to the shortest input slice.
+pub fn cull_spheres_range_simd8(
     f: Frustum,
     cx: [f32],
     cy: [f32],
     cz: [f32],
     r: [f32],
-    mut out_indices: Vec<u32>,
-) -> u64 {
-    let n = cx.len()
-    out_indices.clear()
+    start: u64,
+    end: u64,
+    mut out: Vec<u32>,
+) {
+    let max_n = min_sphere_slice_len(cx, cy, cz, r)
+    let hi = if end < max_n { end } else { max_n }
+    if start >= hi {
+        return
+    }
 
     let lx = std.simd.f32x8.splat(f.left.x)
     let ly = std.simd.f32x8.splat(f.left.y)
@@ -437,8 +448,8 @@ pub fn cull_spheres_frustum_simd8(
     let fz = std.simd.f32x8.splat(f.far.z)
     let fw = std.simd.f32x8.splat(f.far.w)
 
-    let i: u64 = 0
-    while i + 8 <= n {
+    let i = start
+    while i + 8u64 <= hi {
         let vx = std.simd.f32x8.load_slice(cx, i)
         let vy = std.simd.f32x8.load_slice(cy, i)
         let vz = std.simd.f32x8.load_slice(cz, i)
@@ -453,28 +464,42 @@ pub fn cull_spheres_frustum_simd8(
         let min45 = std.simd.f32x8.min(d4, d5)
         let min_h = std.simd.f32x8.min(min01, min45)
         let mask_h = std.simd.boolx8.bitmask(min_h >= neg_vr)
-        if mask_h != 0 {
+        if mask_h != 0u32 {
             let d2 = std.simd.f32x8.fma(bx, vx, std.simd.f32x8.fma(by, vy, std.simd.f32x8.fma(bz, vz, bw)))
             let d3 = std.simd.f32x8.fma(tx, vx, std.simd.f32x8.fma(ty, vy, std.simd.f32x8.fma(tz, vz, tw)))
             let min23 = std.simd.f32x8.min(d2, d3)
             let mask = mask_h & std.simd.boolx8.bitmask(min23 >= neg_vr)
             let m = mask
-            while m != 0 {
+            while m != 0u32 {
                 let lane = std.u32.trailing_zeros(m)
-                out_indices.push((i + lane.to_u64()).to_u32())
-                m = m & (m - 1)
+                out.push((i + lane.to_u64()).to_u32())
+                m = m & (m - 1u32)
             }
         }
-        i += 8
+        i += 8u64
     }
 
-    while i < n {
+    while i < hi {
         let s = Sphere { cx: cx[i], cy: cy[i], cz: cz[i], r: r[i] }
         if frustum_contains_sphere(f, s) {
-            out_indices.push(i.to_u32())
+            out.push(i.to_u32())
         }
-        i += 1
+        i += 1u64
     }
+}
 
+/// 8-wide SIMD frustum culling over SoA sphere columns (cx, cy, cz, r).
+/// Writes surviving indices into `out_indices` (caller pre-allocates `out_indices`) and returns count.
+pub fn cull_spheres_frustum_simd8(
+    f: Frustum,
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    r: [f32],
+    mut out_indices: Vec<u32>,
+) -> u64 {
+    let n = min_sphere_slice_len(cx, cy, cz, r)
+    out_indices.clear()
+    cull_spheres_range_simd8(f, cx, cy, cz, r, 0u64, n, mut out_indices)
     out_indices.len()
 }

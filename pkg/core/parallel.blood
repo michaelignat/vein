@@ -1,0 +1,87 @@
+namespace core
+
+const PARALLEL_CULL_MIN_ITEMS: u64 = 200000u64
+
+/// Multi-core parallel 8-wide SIMD frustum culling over SoA sphere columns with an explicit
+/// minimum-items threshold per worker chunk.
+/// Produces the exact same ordered visible indices as `cull_spheres_frustum_simd8`.
+pub fn cull_spheres_frustum_parallel_with_threshold(
+    f: Frustum,
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    r: [f32],
+    min_items: u64,
+    mut out_indices: Vec<u32>,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = min_sphere_slice_len(cx, cy, cz, r)
+    let threshold = if min_items == 0u64 { 1u64 } else { min_items }
+    let width = std.tasks.Tasks.width()
+    if n < threshold || width <= 1u64 {
+        return cull_spheres_frustum_simd8(f, cx, cy, cz, r, mut out_indices)
+    }
+
+    let max_chunks = n / threshold
+    let workers = if width < max_chunks { width } else { max_chunks }
+    if workers <= 1u64 {
+        return cull_spheres_frustum_simd8(f, cx, cy, cz, r, mut out_indices)
+    }
+
+    // Align chunk boundaries to 8 lanes so every worker hits identical SIMD8 alignment.
+    let raw_chunk = (n + workers - 1u64) / workers
+    let chunk = ((raw_chunk + 7u64) / 8u64) * 8u64
+
+    let partials = std.tasks.run_workers(workers, { w: u64 =>
+        let start = w * chunk
+        if start >= n {
+            let empty: Vec<u32> = []
+            empty
+        } else {
+            let end_cand = start + chunk
+            let end = if end_cand < n { end_cand } else { n }
+            let out: Vec<u32> = Vec.with_capacity((end - start) / 2u64 + 8u64)
+            cull_spheres_range_simd8(f, cx, cy, cz, r, start, end, mut out)
+            out
+        }
+    })
+
+    out_indices.clear()
+    let total: u64 = 0u64
+    for p in partials {
+        total += p.len()
+    }
+    out_indices.reserve(total)
+    for p in partials {
+        out_indices.append_copy(p)
+    }
+    out_indices.len()
+}
+
+/// Multi-core parallel 8-wide SIMD frustum culling over SoA sphere columns.
+/// Produces the exact same ordered visible indices as `cull_spheres_frustum_simd8`.
+pub fn cull_spheres_frustum_parallel(
+    f: Frustum,
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    r: [f32],
+    mut out_indices: Vec<u32>,
+) -> u64 needs { std.tasks.Tasks } {
+    cull_spheres_frustum_parallel_with_threshold(f, cx, cy, cz, r, PARALLEL_CULL_MIN_ITEMS, mut out_indices)
+}
+
+/// Multi-core parallel SIMD8 frustum cull over an `InstanceStore`'s contiguous SoA sphere columns.
+pub fn instance_store_cull_frustum_parallel(
+    s: InstanceStore,
+    f: Frustum,
+    mut out_dense: Vec<u32>,
+) -> u64 needs { std.tasks.Tasks } {
+    cull_spheres_frustum_parallel(
+        f,
+        s.rows.bound_cx,
+        s.rows.bound_cy,
+        s.rows.bound_cz,
+        s.rows.bound_r,
+        mut out_dense,
+    )
+}

@@ -1,0 +1,117 @@
+namespace core
+
+priv fn make_test_frustum() -> Frustum {
+    let view = mat4_look_at_rh(vec3(0.0, 10.0, 0.0), vec3(0.0, 8.0, -10.0), vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 500.0)
+    frustum_from_vp_rev_z(mat4_mul(proj, view))
+}
+
+priv fn build_grid_store(n: u64) -> InstanceStore {
+    let s = instance_store_new(n)
+    let unit_bounds = Sphere { cx: 0.0, cy: 2.0, cz: 0.0, r: 2.0 }
+    for i in 0..n {
+        let gx = (i % 400u64).to_f32() * 2.5 - 500.0
+        let gz = -((i / 400u64).to_f32() * 2.5) - 2.0
+        let _ = instance_store_spawn(mut s, SpawnDesc {
+            pos: vec3(gx, 0.0, gz),
+            rot: quat_identity(),
+            scale: vec3(1.0, 1.0, 1.0),
+            local_bounds: unit_bounds,
+            asset_id: (i & 7u64).to_u32(),
+            material_id: (i & 3u64).to_u32(),
+            flags: 0u32,
+            variation_seed: i.to_u32(),
+        })
+    }
+    s
+}
+
+priv fn assert_exact_parity(s: InstanceStore, f: Frustum) needs { std.tasks.Tasks } {
+    let n = instance_store_len(s).to_u64()
+    let expected: Vec<u32> = Vec.with_capacity(n)
+    let actual: Vec<u32> = Vec.with_capacity(n)
+    let c_seq = instance_store_cull_frustum(s, f, mut expected)
+    let c_par = instance_store_cull_frustum_parallel(s, f, mut actual)
+    assert c_par == c_seq
+    assert actual.len() == expected.len()
+    for i in 0..c_seq {
+        assert actual[i] == expected[i]
+    }
+
+    // Also exercise the multi-worker chunking path on small/medium scenes via low threshold.
+    let actual_low: Vec<u32> = Vec.with_capacity(n)
+    let c_low = cull_spheres_frustum_parallel_with_threshold(
+        f,
+        s.rows.bound_cx,
+        s.rows.bound_cy,
+        s.rows.bound_cz,
+        s.rows.bound_r,
+        4096u64,
+        mut actual_low,
+    )
+    assert c_low == c_seq
+    assert actual_low.len() == expected.len()
+    for i in 0..c_seq {
+        assert actual_low[i] == expected[i]
+    }
+}
+
+test "parallel frustum cull matches single-threaded on empty, small, and tail edge cases" {
+    let f = make_test_frustum()
+    provide { std.tasks.Tasks.Deterministic } {
+        assert_exact_parity(build_grid_store(0u64), f)
+        assert_exact_parity(build_grid_store(1u64), f)
+        assert_exact_parity(build_grid_store(7u64), f)
+        assert_exact_parity(build_grid_store(13u64), f)
+        assert_exact_parity(build_grid_store(4095u64), f)
+        assert_exact_parity(build_grid_store(4096u64), f)
+        assert_exact_parity(build_grid_store(8199u64), f)
+        assert_exact_parity(build_grid_store(20003u64), f)
+    }
+    provide { std.tasks.PoolTasks } {
+        assert_exact_parity(build_grid_store(0u64), f)
+        assert_exact_parity(build_grid_store(1u64), f)
+        assert_exact_parity(build_grid_store(7u64), f)
+        assert_exact_parity(build_grid_store(13u64), f)
+        assert_exact_parity(build_grid_store(4095u64), f)
+        assert_exact_parity(build_grid_store(4096u64), f)
+        assert_exact_parity(build_grid_store(8199u64), f)
+        assert_exact_parity(build_grid_store(20003u64), f)
+    }
+}
+
+test "parallel frustum cull handles mismatched slice lengths without panicking" {
+    let f = make_test_frustum()
+    let s = build_grid_store(9000u64)
+    let short_r = s.rows.bound_r[0u64..8200u64]
+    let expected: Vec<u32> = Vec.with_capacity(8200u64)
+    let actual: Vec<u32> = Vec.with_capacity(8200u64)
+    let c_seq = cull_spheres_frustum_simd8(f, s.rows.bound_cx, s.rows.bound_cy, s.rows.bound_cz, short_r, mut expected)
+    provide { std.tasks.PoolTasks } {
+        let c_par = cull_spheres_frustum_parallel_with_threshold(
+            f,
+            s.rows.bound_cx,
+            s.rows.bound_cy,
+            s.rows.bound_cz,
+            short_r,
+            2048u64,
+            mut actual,
+        )
+        assert c_par == c_seq
+        assert actual.len() == expected.len()
+        for i in 0..c_seq {
+            assert actual[i] == expected[i]
+        }
+    }
+}
+
+test "parallel frustum cull matches single-threaded on 100k scene" {
+    let f = make_test_frustum()
+    let s = build_grid_store(100000u64)
+    provide { std.tasks.Tasks.Deterministic } {
+        assert_exact_parity(s, f)
+    }
+    provide { std.tasks.PoolTasks } {
+        assert_exact_parity(s, f)
+    }
+}

@@ -72,3 +72,13 @@ pub fn bench_bvh_query_frustum_10k(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_png_encode_256x256(mut b: std.perf.Bencher) -> u64 {
+    let rgba = image_fill_test_pattern(256u32, 256u32)
+    let acc: u64 = 0
+    while b.step() {
+        let png = png_encode_rgba8(256u32, 256u32, rgba)
+        acc = acc.wrapping_add(png.len())
+    }
+    acc
+}

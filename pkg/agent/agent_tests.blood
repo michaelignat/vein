@@ -1,0 +1,272 @@
+namespace agent
+
+@budget(max_heap_allocs: 0)
+priv fn solve_walk_zero_alloc(
+    skel: Skeleton,
+    phase: f32,
+    mut local_poses: Vec<BonePose>,
+    mut out_pos: Vec<core.Vec3>,
+    mut out_rot: Vec<core.Quat>,
+    mut out_scale: Vec<core.Vec3>,
+) {
+    biped_walk_pose(skel, phase, mut local_poses)
+    rig_solve_world_poses(skel, local_poses, mut out_pos, mut out_rot, mut out_scale)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skin_zero_alloc(
+    world_pos: [core.Vec3],
+    world_rot: [core.Quat],
+    world_scale: [core.Vec3],
+    bind_pos: [core.Vec3],
+    bone_indices: [u32],
+    mut out_pos: Vec<core.Vec3>,
+) {
+    rig_skin_positions(world_pos, world_rot, world_scale, bind_pos, bone_indices, mut out_pos)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn classify_tiers_zero_alloc(
+    store: core.InstanceStore,
+    visible: [u32],
+    cam: core.Vec3,
+    thresholds: LodTierThresholds,
+    mut out_meshlet: Vec<u32>,
+    mut out_voxel: Vec<u32>,
+    mut out_proxy: Vec<u32>,
+) {
+    classify_distance_tiers(store, visible, cam, thresholds, mut out_meshlet, mut out_voxel, mut out_proxy)
+}
+
+test "topological FK propagates parent rotation, scale, and translation accurately" {
+    let skel = Skeleton {
+        parents: [BONE_PARENT_NONE, 0, 1],
+        bind_pos: [core.vec3_zero(), core.vec3(1.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0)],
+        bind_rot: [core.quat_identity(), core.quat_identity(), core.quat_identity()],
+        bind_scale: [core.vec3(1.0, 1.0, 1.0), core.vec3(1.0, 1.0, 1.0), core.vec3(1.0, 1.0, 1.0)],
+    }
+    assert skeleton_is_valid(skel)
+    let bad_skel = Skeleton {
+        parents: [BONE_PARENT_NONE, 2, 1],
+        bind_pos: [core.vec3_zero(), core.vec3_zero(), core.vec3_zero()],
+        bind_rot: [core.quat_identity(), core.quat_identity(), core.quat_identity()],
+        bind_scale: [core.vec3(1.0, 1.0, 1.0), core.vec3(1.0, 1.0, 1.0), core.vec3(1.0, 1.0, 1.0)],
+    }
+    assert !skeleton_is_valid(bad_skel)
+
+    let rot90_z = core.quat_from_axis_angle(core.vec3(0.0, 0.0, 1.0), std.f32.HALF_PI)
+    let locals: Vec<BonePose> = [
+        BonePose { pos: core.vec3(10.0, 0.0, 0.0), rot: rot90_z, scale: core.vec3(2.0, 2.0, 2.0) },
+        BonePose { pos: core.vec3(1.0, 0.0, 0.0), rot: core.quat_identity(), scale: core.vec3(1.0, 1.0, 1.0) },
+        BonePose { pos: core.vec3(0.0, 1.0, 0.0), rot: core.quat_identity(), scale: core.vec3(0.5, 0.5, 0.5) },
+    ]
+    let w_pos: Vec<core.Vec3> = Vec.with_capacity(3)
+    let w_rot: Vec<core.Quat> = Vec.with_capacity(3)
+    let w_scale: Vec<core.Vec3> = Vec.with_capacity(3)
+    rig_solve_world_poses(skel, locals, mut w_pos, mut w_rot, mut w_scale)
+
+    // Bone 0 at (10, 0, 0) rotated +90 deg around Z with scale 2:
+    // Bone 1 local (+1, 0, 0) -> scaled (+2, 0, 0) -> rotated (0, +2, 0) -> world (10, 2, 0)
+    assert std.f32.abs(w_pos[1].x - 10.0) < 1.0e-4
+    assert std.f32.abs(w_pos[1].y - 2.0) < 1.0e-4
+    assert std.f32.abs(w_pos[1].z) < 1.0e-4
+
+    // Bone 2 local (0, +1, 0) -> scaled (0, +2, 0) -> rotated (-2, 0, 0) -> world (8, 2, 0)
+    assert std.f32.abs(w_pos[2].x - 8.0) < 1.0e-4
+    assert std.f32.abs(w_pos[2].y - 2.0) < 1.0e-4
+    assert std.f32.abs(w_scale[2].x - 1.0) < 1.0e-4
+
+    // Rigid 1-bone skinning with world scale and zero heap allocations
+    let bind_verts: Vec<core.Vec3> = [core.vec3(1.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0)]
+    let bone_idx: Vec<u32> = [1, 2]
+    let skinned: Vec<core.Vec3> = Vec.with_capacity(2)
+    skin_zero_alloc(w_pos, w_rot, w_scale, bind_verts, bone_idx, mut skinned)
+    // Vertex 0 on bone 1 (world scale 2): local (1,0,0) -> scaled (2,0,0) -> rotated +90Z (0,2,0) + (10,2,0) = (10,4,0)
+    assert std.f32.abs(skinned[0].x - 10.0) < 1.0e-4
+    assert std.f32.abs(skinned[0].y - 4.0) < 1.0e-4
+    // Vertex 1 on bone 2 (world scale 1): local (0,1,0) -> scaled (0,1,0) -> rotated +90Z (-1,0,0) + (8,2,0) = (7,2,0)
+    assert std.f32.abs(skinned[1].x - 7.0) < 1.0e-4
+    assert std.f32.abs(skinned[1].y - 2.0) < 1.0e-4
+}
+
+test "biped walk pose and FK solve run with zero heap allocations" {
+    let rig = gen_biped_rig()
+    assert rig.parents.len() == BIPED_BONE_COUNT
+    assert skeleton_is_valid(rig)
+
+    let locals: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_pos: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_rot: Vec<core.Quat> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_scale: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+
+    solve_walk_zero_alloc(rig, 0.0, mut locals, mut w_pos, mut w_rot, mut w_scale)
+    assert w_pos.len() == BIPED_BONE_COUNT
+    // Head stays above pelvis in upright walk
+    assert w_pos[BIPED_HEAD.to_u64()].y > w_pos[BIPED_PELVIS.to_u64()].y + 0.6
+    // At phase=0 (cos=1), left leg is mid-swing (bent knee) while right leg is mid-stance (straight)
+    assert std.f32.abs(locals[BIPED_L_LOWER_LEG.to_u64()].rot.x) > std.f32.abs(locals[BIPED_R_LOWER_LEG.to_u64()].rot.x) + 0.2
+    // All solved world quaternions are normalized
+    for i in 0..BIPED_BONE_COUNT {
+        let q = w_rot[i]
+        let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        assert std.f32.abs(l - 1.0) < 1.0e-5
+    }
+
+    // Quarter-cycle stride swings left and right legs in opposite directions along Z
+    solve_walk_zero_alloc(rig, 0.25, mut locals, mut w_pos, mut w_rot, mut w_scale)
+    let l_knee_z = w_pos[BIPED_L_LOWER_LEG.to_u64()].z
+    let r_knee_z = w_pos[BIPED_R_LOWER_LEG.to_u64()].z
+    assert l_knee_z * r_knee_z < 0.0
+
+    // Half-cycle: right leg swings (bent knee), left leg is stance (nearly straight)
+    solve_walk_zero_alloc(rig, 0.5, mut locals, mut w_pos, mut w_rot, mut w_scale)
+    assert std.f32.abs(locals[BIPED_R_LOWER_LEG.to_u64()].rot.x) > std.f32.abs(locals[BIPED_L_LOWER_LEG.to_u64()].rot.x) + 0.2
+
+    // Skinned biped mesh feeds directly into rig_skin_positions with zero allocs
+    let (skinned_mesh, bone_indices) = gen_biped_skinned_mesh()
+    assert skinned_mesh.positions.len() == 264
+    assert bone_indices.len() == 264
+    let posed_verts: Vec<core.Vec3> = Vec.with_capacity(264)
+    skin_zero_alloc(w_pos, w_rot, w_scale, skinned_mesh.positions, bone_indices, mut posed_verts)
+    assert posed_verts.len() == 264
+}
+
+test "biped mesh compiles cleanly into 64v/124t GPU meshlets" {
+    let mesh = gen_biped_mesh()
+    assert mesh.positions.len() == 264
+    assert mesh.indices.len() == 396
+
+    let cooked = geom.meshlet_build(mesh, 0.0, std.f32.MAX, 0)
+    assert cooked.clusters.len() >= 2
+    assert cooked.bounds.r > 0.8 && cooked.bounds.r < 1.5
+
+    let total_tris: u32 = 0
+    for i in 0..cooked.clusters.len() {
+        let ch = cooked.clusters[i]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0 && tc <= core.MESHLET_MAX_TRIS
+        total_tris += tc
+    }
+    assert total_tris == 132
+}
+
+test "horizon proxy 16B GPU packing and 3-tier distance classifier with zero allocs" {
+    let packed_hc = pack_horizon_height_color(14.5, 42, 95, 38)
+    let (h, r, g, b) = unpack_horizon_height_color(packed_hc)
+    assert std.f32.abs(h - 14.5) < 1.0e-5
+    assert r == 42 && g == 95 && b == 38
+
+    let arena = core.byte_arena_new(64)
+    let proxy = HorizonProxyGpu {
+        pos_x: 120.5,
+        pos_y: 12.25,
+        pos_z: -480.0,
+        packed_height_color: packed_hc,
+    }
+    let .Some(off) = write_horizon_proxy_gpu(mut arena, proxy) else { assert false; return }
+    assert off == 0
+    assert core.byte_arena_used(arena) == HORIZON_PROXY_GPU_STRIDE
+    assert std.f32.abs(core.byte_arena_get_f32_le(arena, 0) - 120.5) < 1.0e-5
+    assert std.f32.abs(core.byte_arena_get_f32_le(arena, 4) - 12.25) < 1.0e-5
+    assert std.f32.abs(core.byte_arena_get_f32_le(arena, 8) - -480.0) < 1.0e-5
+    assert core.byte_arena_get_u32_le(arena, 12) == packed_hc
+
+    // Partition 30 instances across near (<50m), mid ([50m, 200m)), and far (>=200m)
+    let store = core.instance_store_new(32)
+    let visible: Vec<u32> = Vec.with_capacity(32)
+    let unit_b = core.Sphere { cx: 0.0, cy: 0.0, cz: 0.0, r: 4.0 }
+    for i in 0..30 {
+        let dist: f32 = if i < 10 { 10.0 + i.to_f32() * 3.0 } else if i < 20 { 60.0 + (i - 10).to_f32() * 10.0 } else { 250.0 + (i - 20).to_f32() * 25.0 }
+        let _ = core.instance_store_spawn(mut store, core.SpawnDesc {
+            pos: core.vec3(0.0, 0.0, -dist),
+            rot: core.quat_identity(),
+            scale: core.vec3(1.0, 1.0, 1.0),
+            local_bounds: unit_b,
+            asset_id: ASSET_PINE_TREE,
+            material_id: 1,
+            flags: 0,
+            variation_seed: i.to_u32(),
+        })
+        visible.push(i.to_u32())
+    }
+
+    let out_meshlet: Vec<u32> = Vec.with_capacity(32)
+    let out_voxel: Vec<u32> = Vec.with_capacity(32)
+    let out_proxy: Vec<u32> = Vec.with_capacity(32)
+    let thresholds = LodTierThresholds { voxel_dist: 50.0, proxy_dist: 200.0 }
+    classify_tiers_zero_alloc(store, visible, core.vec3_zero(), thresholds, mut out_meshlet, mut out_voxel, mut out_proxy)
+
+    assert out_meshlet.len() == 10
+    assert out_voxel.len() == 10
+    assert out_proxy.len() == 10
+
+    let proxy_arena = core.byte_arena_new(16 * HORIZON_PROXY_GPU_STRIDE)
+    let written = pack_horizon_proxies_gpu(store, out_proxy, 35, 72, 30, mut proxy_arena)
+    assert written == 10
+    assert core.byte_arena_used(proxy_arena) == 10 * HORIZON_PROXY_GPU_STRIDE
+}
+
+test "deterministic weather sun arc and wind gusts" {
+    let day: u64 = 24000
+    let dawn = weather_at_tick(0, day)
+    let noon = weather_at_tick(6000, day)
+    let dusk = weather_at_tick(12000, day)
+    let midnight = weather_at_tick(18000, day)
+
+    // Determinism check
+    let noon_again = weather_at_tick(6000, day)
+    assert noon == noon_again
+
+    // Sun arcs from +X horizon -> +Y zenith -> -X horizon -> below horizon
+    assert dawn.sun_dir.x > 0.9 && std.f32.abs(dawn.sun_dir.y) < 0.05
+    assert noon.sun_dir.y > 0.95 && noon.sun_intensity > 0.95
+    assert dusk.sun_dir.x < -0.9 && std.f32.abs(dusk.sun_dir.y) < 0.05
+    assert midnight.sun_dir.y < -0.95 && midnight.sun_intensity == 0.0
+
+    // Unit vectors and positive physical quantities
+    assert std.f32.abs(core.vec3_len(noon.sun_dir) - 1.0) < 1.0e-4
+    assert std.f32.abs(core.vec3_len(noon.wind_dir) - 1.0) < 1.0e-4
+    assert noon.wind_strength > 0.0
+    assert dawn.fog_density > noon.fog_density
+    let safe_zero = weather_at_tick(100, 0)
+    assert std.f32.abs(core.vec3_len(safe_zero.sun_dir) - 1.0) < 1.0e-4
+
+    // Wind stays precise and periodic on very large tick counts
+    let huge_base: u64 = 360000u64 * 1000000u64 + 6000u64
+    let huge_weather = weather_at_tick(huge_base, day)
+    assert huge_weather == noon
+}
+
+test "one-call agent forest scene assembles terrain, pine CLOD+voxels, and bipeds" {
+    let spec = ForestSceneSpec {
+        seed: 77,
+        area_size: 200.0,
+        terrain_grid_res: 16,
+        tree_attempts: 64,
+        biped_count: 8,
+        clod_levels: 3,
+        voxel_size: 0.6,
+    }
+    let scene = build_agent_forest_scene(spec)
+    assert scene.terrain_clod.clusters.len() > 0
+    assert scene.pine_clod.clusters.len() > 0
+    assert scene.pine_voxels.bricks.len() > 0
+    assert scene.biped_mesh.clusters.len() > 0
+    assert skeleton_is_valid(scene.biped_rig)
+    assert scene.tree_count > 0
+    assert scene.biped_handles.len() == 8
+    assert core.instance_store_len(scene.instances).to_u64() == 1 + scene.tree_count + 8
+
+    // High seed offsets wrap cleanly without trapping
+    let wrap_scene = build_agent_forest_scene(ForestSceneSpec {
+        seed: 0xFFFF_FFFFu32,
+        area_size: 80.0,
+        terrain_grid_res: 4,
+        tree_attempts: 8,
+        biped_count: 2,
+        clod_levels: 2,
+        voxel_size: 0.8,
+    })
+    assert wrap_scene.biped_handles.len() == 2
+}

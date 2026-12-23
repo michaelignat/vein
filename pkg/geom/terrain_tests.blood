@@ -11,9 +11,29 @@ test "procedural terrain generates deterministic heightfield and valid CLOD mesh
 
     let patch = gen_terrain_patch(-50.0, -100.0, 100.0, 16, 101)
     assert patch.indices.len() == 16 * 16 * 6
+    // Every patch vertex height must match scalar terrain_height (verifies ping-pong lattice rows).
+    for i in 0..patch.positions.len() {
+        let p = patch.positions[i]
+        assert std.f32.abs(p.y - terrain_height(p.x, p.z, 101)) < 1.0e-4
+    }
     let dag = clod_build(patch, 4)
     assert dag.level_count >= 2
     assert dag.clusters.len() > 4
+
+    // Non-positive patch sizes return an empty mesh cleanly instead of NaN/flipped normals.
+    let empty_zero = gen_terrain_patch(0.0, 0.0, 0.0, 8, 101)
+    assert empty_zero.positions.len() == 0 && empty_zero.indices.len() == 0
+    let empty_neg = gen_terrain_patch(0.0, 0.0, -25.0, 8, 101)
+    assert empty_neg.positions.len() == 0 && empty_neg.indices.len() == 0
+
+    // High seeds wrap cleanly without trapping and match scalar terrain_height.
+    let max_seed: u32 = 0xFFFF_FFFFu32
+    let hi_patch = gen_terrain_patch(-10.0, -10.0, 20.0, 4, max_seed)
+    assert hi_patch.positions.len() == 25
+    for i in 0..hi_patch.positions.len() {
+        let p = hi_patch.positions[i]
+        assert std.f32.abs(p.y - terrain_height(p.x, p.z, max_seed)) < 1.0e-4
+    }
 }
 
 test "forest scatter on terrain places trees at exact terrain elevation" {

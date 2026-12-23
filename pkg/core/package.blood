@@ -1,4 +1,5 @@
 Package {
     name: "core"
     caps: []
+    test_caps: [.Scheduler]
 }

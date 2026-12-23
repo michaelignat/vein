@@ -1,0 +1,180 @@
+namespace agent
+
+pub const ASSET_TERRAIN: u32 = 0
+pub const ASSET_PINE_TREE: u32 = 1
+pub const ASSET_BIPED: u32 = 2
+
+const WIND_PERIOD_TICKS: u64 = 360000u64
+
+@inline(always)
+@overflow(wrap)
+priv fn seed_offset(seed: u32, delta: u32) -> u32 {
+    seed + delta
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn biped_seed(seed: u32, idx: u64) -> u32 {
+    seed + 9001u32 + idx.to_u32() * 13u32
+}
+
+@derive(Copy, Eq)
+pub struct WeatherState {
+    pub sun_dir: core.Vec3
+    pub sun_intensity: f32
+    pub sky_color: core.Vec3
+    pub wind_dir: core.Vec3
+    pub wind_strength: f32
+    pub fog_density: f32
+}
+
+/// Deterministic atmospheric and wind state from simulation tick and day-cycle length.
+/// `phase = 0.0` is sunrise (+X horizon), `0.25` is noon (+Y zenith), `0.5` is sunset, `0.75` is midnight.
+pub fn weather_at_tick(tick: u64, day_cycle_ticks: u64) -> WeatherState {
+    let cycle = if day_cycle_ticks == 0 { 1 } else { day_cycle_ticks }
+    let phase = (tick % cycle).to_f32() / cycle.to_f32()
+    let (sin_a, cos_a) = std.f32.sin_cos(phase * std.f32.TAU)
+    let sun_dir = core.vec3_normalize(core.vec3(cos_a, sin_a, -0.22))
+
+    let sun_elev = std.f32.max(0.0, sun_dir.y)
+    let sun_intensity = sun_elev * (1.2 - 0.2 * sun_elev)
+    let day_t = std.f32.clamp(sun_dir.y * 2.5, 0.0, 1.0)
+    let horizon_glow = std.f32.max(0.0, 1.0 - std.f32.abs(sun_dir.y) * 3.5)
+
+    let base_r = std.f32.lerp(0.03, 0.36, day_t)
+    let base_g = std.f32.lerp(0.05, 0.62, day_t)
+    let base_b = std.f32.lerp(0.12, 0.94, day_t)
+    let glow_t = horizon_glow * 0.5
+    let sky_color = core.vec3(
+        std.f32.lerp(base_r, 0.85, glow_t),
+        std.f32.lerp(base_g, 0.45, glow_t),
+        std.f32.lerp(base_b, 0.22, glow_t),
+    )
+
+    let t_sec = (tick % WIND_PERIOD_TICKS).to_f32() * (1.0 / 60.0)
+    let wind_yaw = 0.6 + 0.35 * std.f32.sin(t_sec * 0.07) + 0.15 * std.f32.cos(t_sec * 0.19)
+    let (ws, wc) = std.f32.sin_cos(wind_yaw)
+    let wind_dir = core.vec3(wc, 0.0, ws)
+    let gust = 0.5 + 0.5 * std.f32.sin(t_sec * 0.23) * std.f32.cos(t_sec * 0.11)
+    let wind_strength = 1.5 + gust * 4.5
+    let fog_density = 0.0012 + (1.0 - day_t) * 0.0018 + horizon_glow * 0.0015
+
+    WeatherState {
+        sun_dir: sun_dir,
+        sun_intensity: sun_intensity,
+        sky_color: sky_color,
+        wind_dir: wind_dir,
+        wind_strength: wind_strength,
+        fog_density: fog_density,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ForestSceneSpec {
+    pub seed: u32
+    pub area_size: f32
+    pub terrain_grid_res: u32
+    pub tree_attempts: u64
+    pub biped_count: u64
+    pub clod_levels: u32
+    pub voxel_size: f32
+}
+
+pub struct ForestScene {
+    pub terrain_clod: geom.ClodAsset
+    pub pine_clod: geom.ClodAsset
+    pub pine_voxels: geom.CookedVoxels
+    pub biped_mesh: geom.CookedMesh
+    pub biped_rig: Skeleton
+    pub instances: core.InstanceStore
+    pub tree_count: u64
+    pub biped_handles: Vec<core.Handle>
+}
+
+pub fn default_forest_scene_spec() -> ForestSceneSpec {
+    ForestSceneSpec {
+        seed: 42,
+        area_size: 400.0,
+        terrain_grid_res: 32,
+        tree_attempts: 512,
+        biped_count: 16,
+        clod_levels: 4,
+        voxel_size: 0.45,
+    }
+}
+
+/// One-call scene assembler combining terrain CLOD, pine tree CLOD + 4^3 voxel bricks,
+/// terrain-conforming forest scatter, and animated biped instances in a single `InstanceStore`.
+pub fn build_agent_forest_scene(spec: ForestSceneSpec) -> ForestScene {
+    let origin = -spec.area_size * 0.5
+    let terrain_raw = geom.gen_terrain_patch(origin, origin, spec.area_size, spec.terrain_grid_res, spec.seed)
+    let terrain_clod = geom.clod_build(terrain_raw, spec.clod_levels)
+
+    let pine_raw = geom.gen_pine_tree(seed_offset(spec.seed, 17u32), 12, 6)
+    let pine_clod = geom.clod_build(pine_raw, spec.clod_levels)
+    let pine_voxels = geom.voxelize_mesh_to_bricks(pine_raw, spec.voxel_size)
+
+    let biped_rig = gen_biped_rig()
+    let biped_raw = gen_biped_mesh()
+    let biped_mesh = geom.meshlet_build(biped_raw, 0.0, std.f32.MAX, 0)
+
+    let cap = 1 + spec.tree_attempts + spec.biped_count
+    let instances = core.instance_store_new(cap)
+
+    let _ = core.instance_store_spawn(mut instances, core.SpawnDesc {
+        pos: core.vec3_zero(),
+        rot: core.quat_identity(),
+        scale: core.vec3(1.0, 1.0, 1.0),
+        local_bounds: terrain_clod.bounds,
+        asset_id: ASSET_TERRAIN,
+        material_id: 0,
+        flags: 0,
+        variation_seed: spec.seed,
+    })
+
+    let tree_count = geom.scatter_forest(mut instances, geom.ForestScatterConfig {
+        attempts: spec.tree_attempts,
+        origin_x: origin,
+        origin_z: origin,
+        area_size: spec.area_size,
+        local_bounds: pine_clod.bounds,
+        asset_id: ASSET_PINE_TREE,
+        material_id: 1,
+        scatter_seed: seed_offset(spec.seed, 101u32),
+        use_terrain: true,
+        terrain_seed: spec.seed,
+        min_normal_y: 0.72,
+    })
+
+    let biped_handles: Vec<core.Handle> = Vec.with_capacity(spec.biped_count)
+    let biped_span = spec.area_size * 0.4
+    for i in 0..spec.biped_count {
+        let h_base = biped_seed(spec.seed, i)
+        let bx = (core.hash_f32_01(seed_offset(h_base, 1u32)) - 0.5) * biped_span
+        let bz = (core.hash_f32_01(seed_offset(h_base, 2u32)) - 0.5) * biped_span
+        let by = geom.terrain_height(bx, bz, spec.seed)
+        let yaw = core.hash_f32_01(seed_offset(h_base, 3u32)) * std.f32.TAU
+        let handle = core.instance_store_spawn(mut instances, core.SpawnDesc {
+            pos: core.vec3(bx, by, bz),
+            rot: core.quat_from_axis_angle(core.vec3(0.0, 1.0, 0.0), yaw),
+            scale: core.vec3(1.0, 1.0, 1.0),
+            local_bounds: biped_mesh.bounds,
+            asset_id: ASSET_BIPED,
+            material_id: 2,
+            flags: 1,
+            variation_seed: h_base,
+        })
+        biped_handles.push(handle)
+    }
+
+    ForestScene {
+        terrain_clod: terrain_clod,
+        pine_clod: pine_clod,
+        pine_voxels: pine_voxels,
+        biped_mesh: biped_mesh,
+        biped_rig: biped_rig,
+        instances: instances,
+        tree_count: tree_count,
+        biped_handles: biped_handles,
+    }
+}

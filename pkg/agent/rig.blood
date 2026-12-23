@@ -1,0 +1,356 @@
+namespace agent
+
+pub const BONE_PARENT_NONE: u16 = 0xFFFF
+pub const MAX_BONES: u64 = 64
+
+pub const BIPED_PELVIS: u16 = 0
+pub const BIPED_SPINE: u16 = 1
+pub const BIPED_HEAD: u16 = 2
+pub const BIPED_L_UPPER_ARM: u16 = 3
+pub const BIPED_L_LOWER_ARM: u16 = 4
+pub const BIPED_R_UPPER_ARM: u16 = 5
+pub const BIPED_R_LOWER_ARM: u16 = 6
+pub const BIPED_L_UPPER_LEG: u16 = 7
+pub const BIPED_L_LOWER_LEG: u16 = 8
+pub const BIPED_R_UPPER_LEG: u16 = 9
+pub const BIPED_R_LOWER_LEG: u16 = 10
+pub const BIPED_BONE_COUNT: u64 = 11
+
+@derive(Copy, Eq)
+pub struct BonePose {
+    pub pos: core.Vec3
+    pub rot: core.Quat
+    pub scale: core.Vec3
+}
+
+/// Flat SoA skeleton stored in topological order (`parents[i] < i` or `BONE_PARENT_NONE`),
+/// capped at `MAX_BONES` so forward kinematics is a single linear pass with zero recursion.
+pub struct Skeleton {
+    pub parents: Vec<u16>
+    pub bind_pos: Vec<core.Vec3>
+    pub bind_rot: Vec<core.Quat>
+    pub bind_scale: Vec<core.Vec3>
+}
+
+pub fn bone_pose_identity() -> BonePose {
+    BonePose {
+        pos: core.vec3_zero(),
+        rot: core.quat_identity(),
+        scale: core.vec3(1.0, 1.0, 1.0),
+    }
+}
+
+pub fn skeleton_is_valid(skel: Skeleton) -> bool {
+    let n = skel.parents.len()
+    if n > MAX_BONES || skel.bind_pos.len() != n || skel.bind_rot.len() != n || skel.bind_scale.len() != n {
+        return false
+    }
+    for i in 0..n {
+        let p = skel.parents[i]
+        if p != BONE_PARENT_NONE && p.to_u64() >= i {
+            return false
+        }
+    }
+    true
+}
+
+/// Single linear forward-kinematics pass over a topologically sorted skeleton.
+/// Zero heap allocations when output vectors are pre-allocated with capacity >= bone count.
+pub fn rig_solve_world_poses(
+    skel: Skeleton,
+    local_poses: [BonePose],
+    mut out_world_pos: Vec<core.Vec3>,
+    mut out_world_rot: Vec<core.Quat>,
+    mut out_world_scale: Vec<core.Vec3>,
+) {
+    out_world_pos.clear()
+    out_world_rot.clear()
+    out_world_scale.clear()
+
+    let raw_n = if skel.parents.len() < local_poses.len() { skel.parents.len() } else { local_poses.len() }
+    let n = if raw_n > MAX_BONES { MAX_BONES } else { raw_n }
+
+    for i in 0..n {
+        let lp = local_poses[i]
+        let p = skel.parents[i]
+        if p == BONE_PARENT_NONE || p.to_u64() >= i {
+            out_world_pos.push(lp.pos)
+            out_world_rot.push(core.quat_normalize(lp.rot))
+            out_world_scale.push(lp.scale)
+        } else {
+            let pi = p.to_u64()
+            let p_pos = out_world_pos[pi]
+            let p_rot = out_world_rot[pi]
+            let p_scale = out_world_scale[pi]
+
+            let scaled = core.vec3(lp.pos.x * p_scale.x, lp.pos.y * p_scale.y, lp.pos.z * p_scale.z)
+            let w_pos = core.vec3_add(p_pos, core.quat_rotate_vec3(p_rot, scaled))
+            let w_rot = core.quat_normalize(core.quat_mul(p_rot, lp.rot))
+            let w_scale = core.vec3(p_scale.x * lp.scale.x, p_scale.y * lp.scale.y, p_scale.z * lp.scale.z)
+
+            out_world_pos.push(w_pos)
+            out_world_rot.push(w_rot)
+            out_world_scale.push(w_scale)
+        }
+    }
+}
+
+/// Fast rigid 1-bone-per-vertex skinning (`bind_pos[v]` is in the owning bone's local space).
+/// Applies bone world scale before rotation and translation.
+/// Zero heap allocations when `out_pos` is pre-allocated with capacity >= vertex count.
+pub fn rig_skin_positions(
+    world_pos: [core.Vec3],
+    world_rot: [core.Quat],
+    world_scale: [core.Vec3],
+    bind_pos: [core.Vec3],
+    bone_indices: [u32],
+    mut out_pos: Vec<core.Vec3>,
+) {
+    out_pos.clear()
+    let n = if bind_pos.len() < bone_indices.len() { bind_pos.len() } else { bone_indices.len() }
+    let cap0 = if world_pos.len() < world_rot.len() { world_pos.len() } else { world_rot.len() }
+    let bone_cap = if cap0 < world_scale.len() { cap0 } else { world_scale.len() }
+
+    for v in 0..n {
+        let b = bone_indices[v].to_u64()
+        let local_p = bind_pos[v]
+        if b < bone_cap {
+            let ws = world_scale[b]
+            let scaled = core.vec3(local_p.x * ws.x, local_p.y * ws.y, local_p.z * ws.z)
+            let rotated = core.quat_rotate_vec3(world_rot[b], scaled)
+            out_pos.push(core.vec3_add(world_pos[b], rotated))
+        } else {
+            out_pos.push(local_p)
+        }
+    }
+}
+
+/// 11-bone humanoid biped skeleton standing ~1.8m tall (+Y up, feet at y = 0).
+pub fn gen_biped_rig() -> Skeleton {
+    let parents: Vec<u16> = [
+        BONE_PARENT_NONE,   // 0: pelvis
+        BIPED_PELVIS,       // 1: spine
+        BIPED_SPINE,        // 2: head
+        BIPED_SPINE,        // 3: left upper arm
+        BIPED_L_UPPER_ARM,  // 4: left lower arm
+        BIPED_SPINE,        // 5: right upper arm
+        BIPED_R_UPPER_ARM,  // 6: right lower arm
+        BIPED_PELVIS,       // 7: left upper leg
+        BIPED_L_UPPER_LEG,  // 8: left lower leg
+        BIPED_PELVIS,       // 9: right upper leg
+        BIPED_R_UPPER_LEG,  // 10: right lower leg
+    ]
+    let bind_pos: Vec<core.Vec3> = [
+        core.vec3(0.0, 0.95, 0.0),
+        core.vec3(0.0, 0.40, 0.0),
+        core.vec3(0.0, 0.30, 0.0),
+        core.vec3(-0.24, 0.08, 0.0),
+        core.vec3(0.0, -0.28, 0.0),
+        core.vec3(0.24, 0.08, 0.0),
+        core.vec3(0.0, -0.28, 0.0),
+        core.vec3(-0.11, -0.05, 0.0),
+        core.vec3(0.0, -0.45, 0.0),
+        core.vec3(0.11, -0.05, 0.0),
+        core.vec3(0.0, -0.45, 0.0),
+    ]
+    let id_q = core.quat_identity()
+    let one = core.vec3(1.0, 1.0, 1.0)
+    let bind_rot: Vec<core.Quat> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let bind_scale: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    for _ in 0..BIPED_BONE_COUNT {
+        bind_rot.push(id_q)
+        bind_scale.push(one)
+    }
+
+    Skeleton {
+        parents: parents,
+        bind_pos: bind_pos,
+        bind_rot: bind_rot,
+        bind_scale: bind_scale,
+    }
+}
+
+@inline(always)
+priv fn quat_rot_x(radians: f32) -> core.Quat {
+    let (s, c) = std.f32.sin_cos(radians * 0.5)
+    core.Quat { x: s, y: 0.0, z: 0.0, w: c }
+}
+
+@inline(always)
+priv fn quat_rot_y(radians: f32) -> core.Quat {
+    let (s, c) = std.f32.sin_cos(radians * 0.5)
+    core.Quat { x: 0.0, y: s, z: 0.0, w: c }
+}
+
+/// Deterministic procedural walk cycle for `gen_biped_rig` (`phase` in [0, 1) per full stride).
+/// Reads rest translations and scales from `skel` so bind offsets are never duplicated.
+/// Zero heap allocations when `out_poses` is pre-allocated with capacity >= `BIPED_BONE_COUNT`.
+pub fn biped_walk_pose(skel: Skeleton, phase: f32, mut out_poses: Vec<BonePose>) {
+    out_poses.clear()
+    if skel.bind_pos.len() < BIPED_BONE_COUNT || skel.bind_scale.len() < BIPED_BONE_COUNT {
+        return
+    }
+    let angle = phase * std.f32.TAU
+    let (s, c) = std.f32.sin_cos(angle)
+    let (_, cos2) = std.f32.sin_cos(angle * 2.0)
+
+    let bob = 0.04 * (1.0 - cos2)
+    let l_elbow = 0.25 + std.f32.max(0.0, -s) * 0.35
+    let r_elbow = 0.25 + std.f32.max(0.0, s) * 0.35
+    let l_knee = -std.f32.max(0.0, c) * 0.75 - 0.05
+    let r_knee = -std.f32.max(0.0, -c) * 0.75 - 0.05
+
+    let p0 = skel.bind_pos[BIPED_PELVIS.to_u64()]
+    out_poses.push(BonePose { pos: core.vec3(p0.x, p0.y + bob, p0.z), rot: quat_rot_y(s * 0.08), scale: skel.bind_scale[BIPED_PELVIS.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_SPINE.to_u64()], rot: quat_rot_y(-s * 0.12), scale: skel.bind_scale[BIPED_SPINE.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_HEAD.to_u64()], rot: quat_rot_y(s * 0.04), scale: skel.bind_scale[BIPED_HEAD.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_L_UPPER_ARM.to_u64()], rot: quat_rot_x(-s * 0.55), scale: skel.bind_scale[BIPED_L_UPPER_ARM.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_L_LOWER_ARM.to_u64()], rot: quat_rot_x(l_elbow), scale: skel.bind_scale[BIPED_L_LOWER_ARM.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_R_UPPER_ARM.to_u64()], rot: quat_rot_x(s * 0.55), scale: skel.bind_scale[BIPED_R_UPPER_ARM.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_R_LOWER_ARM.to_u64()], rot: quat_rot_x(r_elbow), scale: skel.bind_scale[BIPED_R_LOWER_ARM.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_L_UPPER_LEG.to_u64()], rot: quat_rot_x(s * 0.65), scale: skel.bind_scale[BIPED_L_UPPER_LEG.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_L_LOWER_LEG.to_u64()], rot: quat_rot_x(l_knee), scale: skel.bind_scale[BIPED_L_LOWER_LEG.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_R_UPPER_LEG.to_u64()], rot: quat_rot_x(-s * 0.65), scale: skel.bind_scale[BIPED_R_UPPER_LEG.to_u64()] })
+    out_poses.push(BonePose { pos: skel.bind_pos[BIPED_R_LOWER_LEG.to_u64()], rot: quat_rot_x(r_knee), scale: skel.bind_scale[BIPED_R_LOWER_LEG.to_u64()] })
+}
+
+priv fn append_quad(
+    mut positions: Vec<core.Vec3>,
+    mut normals: Vec<core.Vec3>,
+    mut indices: Vec<u32>,
+    p0: core.Vec3,
+    p1: core.Vec3,
+    p2: core.Vec3,
+    p3: core.Vec3,
+    n: core.Vec3,
+) {
+    let base = positions.len().to_u32()
+    positions.push(p0)
+    positions.push(p1)
+    positions.push(p2)
+    positions.push(p3)
+    normals.push(n)
+    normals.push(n)
+    normals.push(n)
+    normals.push(n)
+    indices.push(base)
+    indices.push(base + 1)
+    indices.push(base + 2)
+    indices.push(base)
+    indices.push(base + 2)
+    indices.push(base + 3)
+}
+
+priv fn append_box(
+    mut positions: Vec<core.Vec3>,
+    mut normals: Vec<core.Vec3>,
+    mut indices: Vec<u32>,
+    c: core.Vec3,
+    h: core.Vec3,
+) {
+    let x0 = c.x - h.x
+    let x1 = c.x + h.x
+    let y0 = c.y - h.y
+    let y1 = c.y + h.y
+    let z0 = c.z - h.z
+    let z1 = c.z + h.z
+
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x1, y0, z1), core.vec3(x1, y0, z0), core.vec3(x1, y1, z0), core.vec3(x1, y1, z1),
+        core.vec3(1.0, 0.0, 0.0))
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x0, y0, z0), core.vec3(x0, y0, z1), core.vec3(x0, y1, z1), core.vec3(x0, y1, z0),
+        core.vec3(-1.0, 0.0, 0.0))
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x0, y1, z1), core.vec3(x1, y1, z1), core.vec3(x1, y1, z0), core.vec3(x0, y1, z0),
+        core.vec3(0.0, 1.0, 0.0))
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x0, y0, z0), core.vec3(x1, y0, z0), core.vec3(x1, y0, z1), core.vec3(x0, y0, z1),
+        core.vec3(0.0, -1.0, 0.0))
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x0, y0, z1), core.vec3(x1, y0, z1), core.vec3(x1, y1, z1), core.vec3(x0, y1, z1),
+        core.vec3(0.0, 0.0, 1.0))
+    append_quad(mut positions, mut normals, mut indices,
+        core.vec3(x1, y0, z0), core.vec3(x0, y0, z0), core.vec3(x0, y1, z0), core.vec3(x1, y1, z0),
+        core.vec3(0.0, 0.0, -1.0))
+}
+
+priv fn append_skinned_box(
+    mut positions: Vec<core.Vec3>,
+    mut normals: Vec<core.Vec3>,
+    mut indices: Vec<u32>,
+    mut bone_indices: Vec<u32>,
+    bone: u16,
+    c: core.Vec3,
+    h: core.Vec3,
+) {
+    append_box(mut positions, mut normals, mut indices, c, h)
+    let bone_u32 = bone.to_u32()
+    for _ in 0..24 {
+        bone_indices.push(bone_u32)
+    }
+}
+
+/// Generates an articulated 11-limb humanoid mesh in per-bone local space along with
+/// per-vertex bone indices (`bone_indices.len() == mesh.positions.len()`), ready to
+/// feed directly into `rig_skin_positions`.
+pub fn gen_biped_skinned_mesh() -> (geom.RawMesh, Vec<u32>) {
+    let positions: Vec<core.Vec3> = Vec.with_capacity(264)
+    let normals: Vec<core.Vec3> = Vec.with_capacity(264)
+    let indices: Vec<u32> = Vec.with_capacity(396)
+    let bone_indices: Vec<u32> = Vec.with_capacity(264)
+
+    // Pelvis, torso, head (centers relative to owning bone pivot in `gen_biped_rig`)
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_PELVIS, core.vec3(0.0, 0.0, 0.0), core.vec3(0.15, 0.09, 0.10))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_SPINE, core.vec3(0.0, -0.10, 0.0), core.vec3(0.18, 0.21, 0.11))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_HEAD, core.vec3(0.0, 0.0, 0.0), core.vec3(0.11, 0.13, 0.12))
+
+    // Left + right upper and lower arms
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_L_UPPER_ARM, core.vec3(0.0, -0.14, 0.0), core.vec3(0.055, 0.14, 0.055))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_L_LOWER_ARM, core.vec3(0.0, -0.14, 0.0), core.vec3(0.048, 0.14, 0.048))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_R_UPPER_ARM, core.vec3(0.0, -0.14, 0.0), core.vec3(0.055, 0.14, 0.055))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_R_LOWER_ARM, core.vec3(0.0, -0.14, 0.0), core.vec3(0.048, 0.14, 0.048))
+
+    // Left + right upper and lower legs
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_L_UPPER_LEG, core.vec3(0.0, -0.225, 0.0), core.vec3(0.07, 0.225, 0.07))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_L_LOWER_LEG, core.vec3(0.0, -0.225, 0.0), core.vec3(0.055, 0.225, 0.06))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_R_UPPER_LEG, core.vec3(0.0, -0.225, 0.0), core.vec3(0.07, 0.225, 0.07))
+    append_skinned_box(mut positions, mut normals, mut indices, mut bone_indices, BIPED_R_LOWER_LEG, core.vec3(0.0, -0.225, 0.0), core.vec3(0.055, 0.225, 0.06))
+
+    let mesh = geom.RawMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        two_sided: false,
+    }
+    (mesh, bone_indices)
+}
+
+/// Generates an articulated 11-limb humanoid mesh in bind pose matching `gen_biped_rig`,
+/// ready for `geom.meshlet_build` and `geom.clod_build`.
+pub fn gen_biped_mesh() -> geom.RawMesh {
+    let rig = gen_biped_rig()
+    let (local_mesh, bone_indices) = gen_biped_skinned_mesh()
+    let locals: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+    for i in 0..BIPED_BONE_COUNT {
+        locals.push(BonePose {
+            pos: rig.bind_pos[i],
+            rot: rig.bind_rot[i],
+            scale: rig.bind_scale[i],
+        })
+    }
+    let w_pos: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_rot: Vec<core.Quat> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_scale: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    rig_solve_world_poses(rig, locals, mut w_pos, mut w_rot, mut w_scale)
+
+    let world_positions: Vec<core.Vec3> = Vec.with_capacity(local_mesh.positions.len())
+    rig_skin_positions(w_pos, w_rot, w_scale, local_mesh.positions, bone_indices, mut world_positions)
+
+    geom.RawMesh {
+        positions: world_positions,
+        normals: local_mesh.normals,
+        indices: local_mesh.indices,
+        two_sided: local_mesh.two_sided,
+    }
+}
