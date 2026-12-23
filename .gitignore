@@ -1,0 +1,12 @@
+.blood/
+.direnv/
+build/
+target/
+result
+*.o
+*.a
+*.so
+*.dylib
+*.spv
+*.metallib
+/vein

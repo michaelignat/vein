@@ -1,0 +1,30 @@
+namespace core
+
+/// Generational 64-bit packed handle: low 32 bits index, high 32 bits generation.
+/// Generation 0 is reserved for the null/invalid handle.
+@derive(Copy, Eq)
+pub struct Handle {
+    priv raw: u64
+}
+
+pub fn handle_null() -> Handle {
+    Handle { raw: 0 }
+}
+
+pub fn handle_make(index: u32, generation: u32) -> Handle {
+    let hi = generation.to_u64() << 32
+    let lo = index.to_u64()
+    Handle { raw: hi | lo }
+}
+
+pub fn handle_index(h: Handle) -> u32 {
+    (h.raw & 0xFFFF_FFFF).to_u32()
+}
+
+pub fn handle_generation(h: Handle) -> u32 {
+    (h.raw >> 32).to_u32()
+}
+
+pub fn handle_is_null(h: Handle) -> bool {
+    handle_generation(h) == 0
+}

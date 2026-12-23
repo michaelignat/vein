@@ -1,0 +1,8 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "core" }
+    ]
+}

@@ -1,0 +1,20 @@
+namespace core
+
+@budget(max_heap_allocs: 0)
+fn roundtrip_zero_alloc(idx: u32, gen: u32) -> bool {
+    let h = handle_make(idx, gen)
+    handle_index(h) == idx && handle_generation(h) == gen && !handle_is_null(h)
+}
+
+test "null handle has generation zero" {
+    let h = handle_null()
+    assert handle_is_null(h)
+    assert handle_index(h) == 0
+    assert handle_generation(h) == 0
+}
+
+test "handle packs index and generation without heap allocation" {
+    assert roundtrip_zero_alloc(42, 7)
+    assert roundtrip_zero_alloc(0xFFFF_FFFF, 1)
+    assert roundtrip_zero_alloc(0, 0xFFFF_FFFF)
+}
