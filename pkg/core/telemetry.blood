@@ -1,0 +1,56 @@
+namespace core
+
+/// Deterministic fixed-timestep accumulator in nanoseconds (zero float drift).
+@derive(Copy, Eq)
+pub struct StepClock {
+    pub step_ns: u64
+    pub max_steps_per_frame: u32
+    pub accumulator_ns: u64
+    pub tick: u64
+}
+
+pub fn step_clock_new(step_ns: u64, max_steps_per_frame: u32) -> StepClock {
+    StepClock {
+        step_ns: if step_ns == 0 { 16_666_667 } else { step_ns },
+        max_steps_per_frame: if max_steps_per_frame == 0 { 4 } else { max_steps_per_frame },
+        accumulator_ns: 0,
+        tick: 0,
+    }
+}
+
+/// Advances the clock by `delta_ns` and returns how many fixed ticks should execute.
+/// Clamps accumulated debt on hitch frames to avoid spiral-of-death catch-up.
+pub fn step_clock_advance(mut c: StepClock, delta_ns: u64) -> u32 {
+    let max_accum = c.step_ns * c.max_steps_per_frame.to_u64()
+    let added = c.accumulator_ns + delta_ns
+    c.accumulator_ns = if added > max_accum { max_accum } else { added }
+
+    let steps: u32 = 0
+    while c.accumulator_ns >= c.step_ns && steps < c.max_steps_per_frame {
+        c.accumulator_ns -= c.step_ns
+        c.tick += 1
+        steps += 1
+    }
+    steps
+}
+
+/// Interpolation alpha in [0, 1) for smooth rendering between fixed simulation ticks.
+pub fn step_clock_alpha(c: StepClock) -> f32 {
+    c.accumulator_ns.to_f32() / c.step_ns.to_f32()
+}
+
+/// Machine-readable frame telemetry emitted by headless CLI runs for agent optimization loops.
+@derive(std.Json)
+pub struct FrameMetrics {
+    pub scene: str
+    pub total_instances: u64
+    pub visible_instances: u64
+    pub packed_gpu_bytes: u64
+    pub cull_ns: u64
+    pub pack_ns: u64
+    pub frame_heap_allocs: u64
+}
+
+pub fn frame_metrics_to_json(m: FrameMetrics) -> str {
+    std.json.encode(m)
+}

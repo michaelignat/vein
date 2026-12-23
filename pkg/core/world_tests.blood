@@ -1,0 +1,67 @@
+namespace core
+
+@budget(max_heap_allocs: 0)
+fn cull_and_pack_frame_zero_alloc(
+    s: InstanceStore,
+    f: Frustum,
+    mut visible: Vec<u32>,
+    mut staging: ByteArena,
+) -> u64 {
+    byte_arena_reset(mut staging)
+    let _ = instance_store_cull_frustum(s, f, mut visible)
+    instance_store_pack_gpu(s, visible, mut staging)
+}
+
+test "SoA instance store spawn, despawn swap-remove, and transform update" {
+    let s = instance_store_new(16)
+    let h0 = instance_store_spawn(mut s, vec3(0.0, 0.0, -10.0), quat_identity(), vec3(1.0, 1.0, 1.0), 2.0, 1, 10, 0, 100)
+    let h1 = instance_store_spawn(mut s, vec3(5.0, 0.0, -10.0), quat_identity(), vec3(1.0, 3.0, 1.0), 2.0, 2, 20, 0, 200)
+    let h2 = instance_store_spawn(mut s, vec3(-5.0, 0.0, -10.0), quat_identity(), vec3(2.0, 2.0, 2.0), 1.5, 3, 30, 0, 300)
+    assert instance_store_len(s) == 3
+
+    // Despawn h0 -> h2 swaps into dense index 0
+    assert instance_store_despawn(mut s, h0)
+    assert !instance_store_despawn(mut s, h0)
+    assert instance_store_len(s) == 2
+    assert handle_pool_dense_index(s.pool, h2) is .Some(0)
+    assert s.rows.asset_id[0] == 3
+    assert s.rows.bound_r[0] == 3.0
+
+    // Update h1 scale -> bounding radius updates conservatively using max abs axis
+    assert instance_store_set_transform(mut s, h1, vec3(1.0, 2.0, -15.0), quat_identity(), vec3(1.0, 4.0, 2.0))
+    let .Some(d1) = handle_pool_dense_index(s.pool, h1) else {
+        assert false
+        return
+    }
+    assert s.rows.bound_r[d1.to_u64()] == 8.0
+}
+
+test "SoA frustum cull + GPU 48B staging pack runs with zero heap allocations" {
+    let s = instance_store_new(64)
+    for i in 0..32 {
+        let z = if i < 16 { -10.0 - i.to_f32() } else { 20.0 + i.to_f32() }
+        let _ = instance_store_spawn(
+            mut s,
+            vec3(0.0, 0.0, z),
+            quat_identity(),
+            vec3(1.0, 1.0, 1.0),
+            1.0,
+            i.to_u32(),
+            1,
+            0,
+            i.to_u32(),
+        )
+    }
+
+    let view = mat4_look_at_rh(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 1.0, 0.5, 100.0)
+    let f = frustum_from_vp_rev_z(mat4_mul(proj, view))
+
+    let visible: Vec<u32> = Vec.with_capacity(64)
+    let staging = byte_arena_new(64 * INSTANCE_GPU_STRIDE)
+    let packed = cull_and_pack_frame_zero_alloc(s, f, mut visible, mut staging)
+    assert packed == 16
+    assert byte_arena_used(staging) == 16 * INSTANCE_GPU_STRIDE
+    assert byte_arena_get_u32_le(staging, 12) == 0
+    assert byte_arena_get_u32_le(staging, 15 * INSTANCE_GPU_STRIDE + 12) == 15
+}

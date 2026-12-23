@@ -1,0 +1,43 @@
+namespace core
+
+@budget(max_heap_allocs: 0)
+fn frame_scratch_cycle(mut a: ByteArena) -> u32 {
+    byte_arena_reset(mut a)
+    let .Some(o1) = byte_arena_alloc(mut a, 12, 16) else { return 0 }
+    byte_arena_put_f32_le(mut a, o1, 1.5)
+    byte_arena_put_u32_le(mut a, o1 + 4, 0xCAFE_BABE)
+    let .Some(o2) = byte_arena_alloc(mut a, 64, 256) else { return 0 }
+    if o2 != 256 {
+        return 0
+    }
+    byte_arena_get_u32_le(a, o1 + 4)
+}
+
+test "byte arena enforces power-of-two alignment and bounds" {
+    let a = byte_arena_new(512)
+    assert byte_arena_alloc(mut a, 16, 0) is .None
+    assert byte_arena_alloc(mut a, 16, 3) is .None
+
+    let .Some(o0) = byte_arena_alloc(mut a, 5, 1) else {
+        assert false
+        return
+    }
+    assert o0 == 0
+    let mark = byte_arena_mark(a)
+    let .Some(o1) = byte_arena_alloc(mut a, 16, 16) else {
+        assert false
+        return
+    }
+    assert o1 == 16
+    assert byte_arena_used(a) == 32
+    assert byte_arena_rewind(mut a, mark)
+    assert byte_arena_used(a) == 5
+    assert byte_arena_alloc(mut a, 512, 1) is .None
+}
+
+test "byte arena hot frame cycle allocates zero heap memory" {
+    let a = byte_arena_new(1024)
+    assert frame_scratch_cycle(mut a) == 0xCAFE_BABE
+    assert frame_scratch_cycle(mut a) == 0xCAFE_BABE
+    assert byte_arena_get_f32_le(a, 0) == 1.5
+}

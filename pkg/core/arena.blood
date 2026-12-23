@@ -1,0 +1,102 @@
+namespace core
+
+/// Fixed-capacity bump allocator over a pre-allocated byte slab for per-frame staging
+/// and scratch buffers. Zero heap allocations after creation; bulk O(1) reset.
+pub struct ByteArena {
+    priv buf: Vec<u8>
+    priv cursor: u64
+}
+
+pub fn byte_arena_new(capacity: u64) -> ByteArena {
+    let buf: Vec<u8> = Vec.with_capacity(capacity)
+    buf.resize_u8(capacity, 0)
+    ByteArena { buf: buf, cursor: 0 }
+}
+
+pub fn byte_arena_cap(a: ByteArena) -> u64 {
+    a.buf.len()
+}
+
+pub fn byte_arena_used(a: ByteArena) -> u64 {
+    a.cursor
+}
+
+pub fn byte_arena_remaining(a: ByteArena) -> u64 {
+    a.buf.len() - a.cursor
+}
+
+pub fn byte_arena_mark(a: ByteArena) -> u64 {
+    a.cursor
+}
+
+pub fn byte_arena_rewind(mut a: ByteArena, mark: u64) -> bool {
+    if mark > a.cursor {
+        return false
+    }
+    a.cursor = mark
+    true
+}
+
+pub fn byte_arena_reset(mut a: ByteArena) {
+    a.cursor = 0
+}
+
+pub fn is_pow2(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+pub fn align_up(offset: u64, align: u64) -> Option<u64> {
+    if !is_pow2(align) {
+        return .None
+    }
+    let mask = align - 1
+    if offset > std.u64.MAX - mask {
+        return .None
+    }
+    .Some((offset + mask) & (mask ^ std.u64.MAX))
+}
+
+/// Reserves `size` bytes aligned to `align` (must be power of two).
+/// Returns the byte offset into the slab, or None on overflow/OOM/bad align.
+pub fn byte_arena_alloc(mut a: ByteArena, size: u64, align: u64) -> Option<u64> {
+    let .Some(aligned) = align_up(a.cursor, align) else {
+        return .None
+    }
+    if size > a.buf.len() || aligned > a.buf.len() - size {
+        return .None
+    }
+    a.cursor = aligned + size
+    .Some(aligned)
+}
+
+pub fn byte_arena_put_u32_le(mut a: ByteArena, at: u64, val: u32) {
+    a.buf.put_u32_le(at, val)
+}
+
+pub fn byte_arena_put_u16_le(mut a: ByteArena, at: u64, val: u16) {
+    a.buf.put_u16_le(at, val)
+}
+
+pub fn byte_arena_put_u64_le(mut a: ByteArena, at: u64, val: u64) {
+    a.buf.put_u64_le(at, val)
+}
+
+pub fn byte_arena_put_f32_le(mut a: ByteArena, at: u64, val: f32) {
+    a.buf.put_u32_le(at, std.f32.to_bits(val))
+}
+
+pub fn byte_arena_get_u32_le(a: ByteArena, at: u64) -> u32 {
+    let b0 = a.buf[at].to_u32()
+    let b1 = a.buf[at + 1].to_u32() << 8
+    let b2 = a.buf[at + 2].to_u32() << 16
+    let b3 = a.buf[at + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+pub fn byte_arena_get_f32_le(a: ByteArena, at: u64) -> f32 {
+    std.f32.from_bits(byte_arena_get_u32_le(a, at))
+}
+
+pub fn byte_arena_bytes_used(a: ByteArena) -> [u8] {
+    a.buf.view_range(0, a.cursor)
+}

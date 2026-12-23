@@ -1,0 +1,49 @@
+namespace core
+
+@budget(max_heap_allocs: 0)
+fn churn_pool_zero_alloc(mut p: HandlePool, count: u32) -> u32 {
+    let ok: u32 = 0
+    for _ in 0..count {
+        let (h, d) = handle_pool_alloc(mut p)
+        if handle_pool_is_alive(p, h) {
+            if handle_pool_dense_index(p, h) is .Some(got) && got == d {
+                ok += 1
+            }
+        }
+        let _ = handle_pool_free(mut p, h)
+    }
+    ok
+}
+
+test "pool alloc, dense lookup, swap-remove, and stale handle rejection" {
+    let p = handle_pool_new(8)
+    let (h0, d0) = handle_pool_alloc(mut p)
+    let (h1, d1) = handle_pool_alloc(mut p)
+    let (h2, d2) = handle_pool_alloc(mut p)
+    assert d0 == 0 && d1 == 1 && d2 == 2
+    assert handle_pool_len(p) == 3
+
+    // Free middle slot: h2 swaps into dense index 1
+    assert handle_pool_free(mut p, h1) is .Some(1)
+    assert !handle_pool_is_alive(p, h1)
+    assert handle_pool_free(mut p, h1) is .None
+    assert handle_pool_len(p) == 2
+    assert handle_pool_dense_index(p, h2) is .Some(1)
+    assert handle_pool_handle_at_dense(p, 1) == h2
+
+    // Reallocate reuses slot 1 with bumped generation
+    let (h3, d3) = handle_pool_alloc(mut p)
+    assert d3 == 2
+    assert handle_index(h3) == handle_index(h1)
+    assert handle_generation(h3) == handle_generation(h1) + 1
+    assert !handle_pool_is_alive(p, h1)
+    assert handle_pool_is_alive(p, h3)
+}
+
+test "warm pool alloc and free churn does zero heap allocations" {
+    let p = handle_pool_new(16)
+    let (seed, _) = handle_pool_alloc(mut p)
+    let _ = handle_pool_free(mut p, seed)
+    assert churn_pool_zero_alloc(mut p, 128) == 128
+    assert handle_pool_len(p) == 0
+}

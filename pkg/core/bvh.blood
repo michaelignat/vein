@@ -1,0 +1,366 @@
+namespace core
+
+/// 32-byte flat BVH node (two sibling nodes share one 64-byte cache line).
+/// When `count == 0`, the node is internal with left child `first_or_left` and right child `first_or_left + 1`.
+/// When `count > 0`, the node is a leaf covering `prim_indices[first_or_left .. first_or_left + count]`.
+@derive(Copy, Eq)
+pub struct BvhNode {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    pub first_or_left: u32
+    pub count: u32
+}
+
+/// Flat Morton-ordered LBVH over arbitrary AABBs.
+/// Steady-state traversal allocates zero heap memory when given a reusable scratch stack.
+pub struct Bvh {
+    pub nodes: Vec<BvhNode>
+    pub prim_indices: Vec<u32>
+    pub prim_bounds: Vec<Aabb>
+}
+
+@derive(Copy, Eq)
+struct MortonEntry {
+    code: u32
+    prim: u32
+}
+
+const BVH_LEAF_MAX: u32 = 4
+
+priv fn expand_bits_10(v: u32) -> u32 {
+    let x = v & 0x0000_03FF
+    let x1 = (x | (x << 16)) & 0x0300_00FF
+    let x2 = (x1 | (x1 << 8)) & 0x0300_F00F
+    let x3 = (x2 | (x2 << 4)) & 0x030C_30C3
+    (x3 | (x3 << 2)) & 0x0924_9249
+}
+
+/// Interleaves three 10-bit coordinates into a 30-bit 3D Morton Z-order code.
+pub fn morton3d_encode(x: u32, y: u32, z: u32) -> u32 {
+    expand_bits_10(x) | (expand_bits_10(y) << 1) | (expand_bits_10(z) << 2)
+}
+
+priv fn quantize_10(v: f32, lo: f32, inv_extent: f32) -> u32 {
+    let t = std.f32.clamp((v - lo) * inv_extent, 0.0, 1.0)
+    let q = (t * 1023.0).to_u32()
+    if q > 1023 { 1023 } else { q }
+}
+
+priv fn node_aabb(n: BvhNode) -> Aabb {
+    Aabb {
+        min: vec3(n.min_x, n.min_y, n.min_z),
+        max: vec3(n.max_x, n.max_y, n.max_z),
+    }
+}
+
+priv fn make_node(b: Aabb, first_or_left: u32, count: u32) -> BvhNode {
+    BvhNode {
+        min_x: b.min.x,
+        min_y: b.min.y,
+        min_z: b.min.z,
+        max_x: b.max.x,
+        max_y: b.max.y,
+        max_z: b.max.z,
+        first_or_left: first_or_left,
+        count: count,
+    }
+}
+
+priv fn find_morton_split(entries: [MortonEntry], first: u32, last: u32) -> u32 {
+    let first_code = entries[first.to_u64()].code
+    let last_code = entries[last.to_u64()].code
+    if first_code == last_code {
+        return first + (last - first) / 2
+    }
+    let common_prefix = std.u32.leading_zeros(first_code ^ last_code)
+    let split = first
+    let step = last - first
+    while step > 1 {
+        step = (step + 1) >> 1
+        let new_split = split + step
+        if new_split < last {
+            let split_code = entries[new_split.to_u64()].code
+            let split_prefix = std.u32.leading_zeros(first_code ^ split_code)
+            if split_prefix > common_prefix {
+                split = new_split
+            }
+        }
+    }
+    split
+}
+
+priv fn build_subtree(
+    entries: [MortonEntry],
+    bounds: [Aabb],
+    mut nodes: Vec<BvhNode>,
+    node_idx: u32,
+    first: u32,
+    count: u32,
+) -> Aabb {
+    if count <= BVH_LEAF_MAX {
+        let acc = aabb_empty()
+        for i in 0..count {
+            let p = entries[(first + i).to_u64()].prim
+            acc = aabb_union(acc, bounds[p.to_u64()])
+        }
+        nodes[node_idx.to_u64()] = make_node(acc, first, count)
+        return acc
+    }
+
+    let last = first + count - 1
+    let split = find_morton_split(entries, first, last)
+    let left_count = split - first + 1
+    let right_count = count - left_count
+
+    // Allocate left and right children as a contiguous pair so they share a 64B cache line.
+    let left_idx = nodes.len().to_u32()
+    let right_idx = left_idx + 1
+    let empty_node = make_node(aabb_empty(), 0, 0)
+    nodes.push(empty_node)
+    nodes.push(empty_node)
+
+    let left_box = build_subtree(entries, bounds, mut nodes, left_idx, first, left_count)
+    let right_box = build_subtree(entries, bounds, mut nodes, right_idx, first + left_count, right_count)
+    let total = aabb_union(left_box, right_box)
+    nodes[node_idx.to_u64()] = make_node(total, left_idx, 0)
+    total
+}
+
+/// Builds a flat Morton-ordered LBVH from a slice of primitive AABBs.
+pub fn bvh_build(bounds: [Aabb]) -> Bvh {
+    let n = bounds.len()
+    if n == 0 {
+        return Bvh { nodes: [], prim_indices: [], prim_bounds: [] }
+    }
+
+    let centroid_box = aabb_empty()
+    for i in 0..n {
+        let c = aabb_center(bounds[i])
+        centroid_box = aabb_union(centroid_box, Aabb { min: c, max: c })
+    }
+
+    let ex = centroid_box.max.x - centroid_box.min.x
+    let ey = centroid_box.max.y - centroid_box.min.y
+    let ez = centroid_box.max.z - centroid_box.min.z
+    let inv_x = if ex > 1.0e-12 { 1.0 / ex } else { 0.0 }
+    let inv_y = if ey > 1.0e-12 { 1.0 / ey } else { 0.0 }
+    let inv_z = if ez > 1.0e-12 { 1.0 / ez } else { 0.0 }
+
+    let entries: Vec<MortonEntry> = Vec.with_capacity(n)
+    let prim_bounds: Vec<Aabb> = Vec.with_capacity(n)
+    for i in 0..n {
+        let b = bounds[i]
+        prim_bounds.push(b)
+        let c = aabb_center(b)
+        let qx = quantize_10(c.x, centroid_box.min.x, inv_x)
+        let qy = quantize_10(c.y, centroid_box.min.y, inv_y)
+        let qz = quantize_10(c.z, centroid_box.min.z, inv_z)
+        entries.push(MortonEntry {
+            code: morton3d_encode(qx, qy, qz),
+            prim: i.to_u32(),
+        })
+    }
+
+    std.sort.sort_by_key(mut entries) { e => e.code }
+
+    let prim_indices: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        prim_indices.push(entries[i].prim)
+    }
+
+    let nodes: Vec<BvhNode> = Vec.with_capacity(n * 2)
+    nodes.push(make_node(aabb_empty(), 0, 0))
+    let _ = build_subtree(entries, bounds, mut nodes, 0, 0, n.to_u32())
+
+    Bvh {
+        nodes: nodes,
+        prim_indices: prim_indices,
+        prim_bounds: prim_bounds,
+    }
+}
+
+/// Zero-alloc AABB overlap query. Caller supplies reusable `stack` and `out` buffers.
+pub fn bvh_query_aabb(bvh: Bvh, query: Aabb, mut stack: Vec<u32>, mut out: Vec<u32>) -> u64 {
+    out.clear()
+    stack.clear()
+    if bvh.nodes.len() == 0 {
+        return 0
+    }
+    stack.push(0)
+    while stack.len() > 0 {
+        let idx = stack.pop() ?? 0
+        let node = bvh.nodes[idx.to_u64()]
+        if !aabb_intersects_aabb(node_aabb(node), query) {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.first_or_left.to_u64()
+            for i in 0..node.count.to_u64() {
+                let p = bvh.prim_indices[start + i]
+                if aabb_intersects_aabb(bvh.prim_bounds[p.to_u64()], query) {
+                    out.push(p)
+                }
+            }
+        } else {
+            stack.push(node.first_or_left + 1)
+            stack.push(node.first_or_left)
+        }
+    }
+    out.len()
+}
+
+/// Zero-alloc sphere overlap query.
+pub fn bvh_query_sphere(bvh: Bvh, s: Sphere, mut stack: Vec<u32>, mut out: Vec<u32>) -> u64 {
+    out.clear()
+    stack.clear()
+    if bvh.nodes.len() == 0 {
+        return 0
+    }
+    stack.push(0)
+    while stack.len() > 0 {
+        let idx = stack.pop() ?? 0
+        let node = bvh.nodes[idx.to_u64()]
+        if !aabb_intersects_sphere(node_aabb(node), s) {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.first_or_left.to_u64()
+            for i in 0..node.count.to_u64() {
+                let p = bvh.prim_indices[start + i]
+                if aabb_intersects_sphere(bvh.prim_bounds[p.to_u64()], s) {
+                    out.push(p)
+                }
+            }
+        } else {
+            stack.push(node.first_or_left + 1)
+            stack.push(node.first_or_left)
+        }
+    }
+    out.len()
+}
+
+priv fn emit_subtree(bvh: Bvh, root: u32, mut stack: Vec<u32>, mut out: Vec<u32>) {
+    let base = stack.len()
+    stack.push(root)
+    while stack.len() > base {
+        let idx = stack.pop() ?? 0
+        let node = bvh.nodes[idx.to_u64()]
+        if node.count > 0 {
+            let start = node.first_or_left.to_u64()
+            for i in 0..node.count.to_u64() {
+                out.push(bvh.prim_indices[start + i])
+            }
+        } else {
+            stack.push(node.first_or_left + 1)
+            stack.push(node.first_or_left)
+        }
+    }
+}
+
+/// Zero-alloc frustum intersection query over the BVH with full-containment fast path.
+pub fn bvh_query_frustum(bvh: Bvh, f: Frustum, mut stack: Vec<u32>, mut out: Vec<u32>) -> u64 {
+    out.clear()
+    stack.clear()
+    if bvh.nodes.len() == 0 {
+        return 0
+    }
+    stack.push(0)
+    while stack.len() > 0 {
+        let idx = stack.pop() ?? 0
+        let node = bvh.nodes[idx.to_u64()]
+        let cls = frustum_classify_aabb(f, node_aabb(node))
+        if cls == 0 {
+            continue
+        }
+        if cls == 2 {
+            emit_subtree(bvh, idx, mut stack, mut out)
+            continue
+        }
+        if node.count > 0 {
+            let start = node.first_or_left.to_u64()
+            for i in 0..node.count.to_u64() {
+                let p = bvh.prim_indices[start + i]
+                if frustum_intersects_aabb(f, bvh.prim_bounds[p.to_u64()]) {
+                    out.push(p)
+                }
+            }
+        } else {
+            stack.push(node.first_or_left + 1)
+            stack.push(node.first_or_left)
+        }
+    }
+    out.len()
+}
+
+priv fn safe_inv(d: f32) -> f32 {
+    if std.f32.abs(d) > 1.0e-12 {
+        1.0 / d
+    } else if d < 0.0 {
+        -1.0e12
+    } else {
+        1.0e12
+    }
+}
+
+priv fn ray_intersects_aabb(origin: Vec3, inv_dir: Vec3, t_max: f32, b: Aabb) -> bool {
+    let tx1 = (b.min.x - origin.x) * inv_dir.x
+    let tx2 = (b.max.x - origin.x) * inv_dir.x
+    let tmin_x = std.f32.min(tx1, tx2)
+    let tmax_x = std.f32.max(tx1, tx2)
+
+    let ty1 = (b.min.y - origin.y) * inv_dir.y
+    let ty2 = (b.max.y - origin.y) * inv_dir.y
+    let tmin_y = std.f32.min(ty1, ty2)
+    let tmax_y = std.f32.max(ty1, ty2)
+
+    let tz1 = (b.min.z - origin.z) * inv_dir.z
+    let tz2 = (b.max.z - origin.z) * inv_dir.z
+    let tmin_z = std.f32.min(tz1, tz2)
+    let tmax_z = std.f32.max(tz1, tz2)
+
+    let tmin = std.f32.max(0.0, std.f32.max(tmin_x, std.f32.max(tmin_y, tmin_z)))
+    let tmax = std.f32.min(t_max, std.f32.min(tmax_x, std.f32.min(tmax_y, tmax_z)))
+    tmax >= tmin
+}
+
+/// Zero-alloc ray-AABB intersection query.
+pub fn bvh_query_ray(
+    bvh: Bvh,
+    origin: Vec3,
+    dir: Vec3,
+    t_max: f32,
+    mut stack: Vec<u32>,
+    mut out: Vec<u32>,
+) -> u64 {
+    out.clear()
+    stack.clear()
+    if bvh.nodes.len() == 0 {
+        return 0
+    }
+    let inv_dir = vec3(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z))
+    stack.push(0)
+    while stack.len() > 0 {
+        let idx = stack.pop() ?? 0
+        let node = bvh.nodes[idx.to_u64()]
+        if !ray_intersects_aabb(origin, inv_dir, t_max, node_aabb(node)) {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.first_or_left.to_u64()
+            for i in 0..node.count.to_u64() {
+                let p = bvh.prim_indices[start + i]
+                if ray_intersects_aabb(origin, inv_dir, t_max, bvh.prim_bounds[p.to_u64()]) {
+                    out.push(p)
+                }
+            }
+        } else {
+            stack.push(node.first_or_left + 1)
+            stack.push(node.first_or_left)
+        }
+    }
+    out.len()
+}

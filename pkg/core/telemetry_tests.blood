@@ -1,0 +1,38 @@
+namespace core
+
+@budget(max_heap_allocs: 0)
+priv fn advance_zero_alloc(mut c: StepClock, dt: u64) -> u32 {
+    step_clock_advance(mut c, dt)
+}
+
+test "step clock advances deterministically and clamps hitch debt" {
+    let c = step_clock_new(10_000_000, 4)
+    assert advance_zero_alloc(mut c, 5_000_000) == 0
+    assert c.tick == 0
+    assert std.f32.abs(step_clock_alpha(c) - 0.5) < 1.0e-5
+
+    assert advance_zero_alloc(mut c, 15_000_000) == 2
+    assert c.tick == 2
+    assert c.accumulator_ns == 0
+
+    // Massive hitch frame clamps to max_steps_per_frame (4)
+    assert advance_zero_alloc(mut c, 500_000_000) == 4
+    assert c.tick == 6
+    assert c.accumulator_ns == 0
+}
+
+test "frame metrics encodes machine-readable json" {
+    let m = FrameMetrics {
+        scene: "forest-100k",
+        total_instances: 100000,
+        visible_instances: 24500,
+        packed_gpu_bytes: 24500 * INSTANCE_GPU_STRIDE,
+        cull_ns: 58000,
+        pack_ns: 112000,
+        frame_heap_allocs: 0,
+    }
+    let json = frame_metrics_to_json(m)
+    assert json.contains("\"scene\":\"forest-100k\"")
+    assert json.contains("\"frame_heap_allocs\":0")
+    assert json.contains("\"total_instances\":100000")
+}

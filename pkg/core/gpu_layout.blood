@@ -1,0 +1,323 @@
+namespace core
+
+// GPU-shared binary ABI matching Slang, Metal 3 (MSL), and Vulkan 1.3 (std430).
+// Rules: little-endian, scalar 4-byte-aligned fields only (no float3/bool/implicit padding),
+// GPU buffers allocated at >= 16-byte alignment, array stride == struct byte size.
+
+pub const MESHLET_MAX_VERTS: u32 = 64
+pub const MESHLET_MAX_TRIS: u32 = 124
+
+pub const INSTANCE_GPU_STRIDE: u64 = 48
+pub const CLUSTER_HEADER_STRIDE: u64 = 48
+pub const CLUSTER_GROUP_STRIDE: u64 = 48
+pub const VOXEL_BRICK_HEADER_STRIDE: u64 = 32
+pub const DRAW_INDEXED_INDIRECT_STRIDE: u64 = 20
+pub const DISPATCH_INDIRECT_STRIDE: u64 = 12
+
+// Cutoff = +1.0 (0x7F in top byte) disables normal-cone backface culling (e.g., two-sided foliage).
+pub const NORMAL_CONE_DISABLED: u32 = 0x7F00_0000
+
+/// 48-byte GPU instance record (TRS + SNORM16x4 quaternion + nonuniform scale).
+/// 1M instances = 48 MB (25% less bandwidth than 64B affine matrices).
+@derive(Copy, Eq)
+pub struct InstanceGpu {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub asset_id: u32
+    pub rot_xy: u32
+    pub rot_zw: u32
+    pub material_id: u32
+    pub flags: u32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub scale_z: f32
+    pub variation_seed: u32
+}
+
+/// 48-byte meshlet cluster header for CLOD DAG cuts and GPU culling.
+@derive(Copy, Eq)
+pub struct ClusterHeader {
+    pub center_x: f32
+    pub center_y: f32
+    pub center_z: f32
+    pub radius: f32
+    pub normal_cone: u32
+    pub lod_error: f32
+    pub parent_error: f32
+    pub group_id: u32
+    pub vertex_offset: u32
+    pub triangle_offset: u32
+    pub counts: u32
+    pub generating_group_id: u32
+}
+
+/// 48-byte simplification group evaluated atomically to prevent LOD cracks.
+@derive(Copy, Eq)
+pub struct ClusterGroup {
+    pub center_x: f32
+    pub center_y: f32
+    pub center_z: f32
+    pub radius: f32
+    pub lod_error: f32
+    pub parent_error: f32
+    pub first_cluster_ref: u32
+    pub cluster_count: u32
+    pub first_child_ref: u32
+    pub child_count: u32
+    pub first_parent_ref: u32
+    pub parent_count: u32
+}
+
+/// 32-byte 4x4x4 sparse volumetric voxel brick for mid/far foliage transitions.
+/// Bit index = x + 4*y + 16*z. Attribute index = attribute_offset + popcount(preceding bits).
+@derive(Copy, Eq)
+pub struct VoxelBrickHeader {
+    pub occupancy_lo: u32
+    pub occupancy_hi: u32
+    pub attribute_offset: u32
+    pub flags: u32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub origin_z: f32
+    pub voxel_size: f32
+}
+
+fn clamp_snorm(v: f32) -> f32 {
+    std.f32.clamp(v, -1.0, 1.0)
+}
+
+@overflow(wrap)
+fn f32_to_snorm16_u16(v: f32) -> u16 {
+    let clamped = clamp_snorm(v)
+    let scaled = std.f32.round(clamped * 32767.0)
+    let signed = scaled.to_i32()
+    (signed & 0xFFFF).to_u16()
+}
+
+fn snorm16_u16_to_f32(bits: u16) -> f32 {
+    let raw = bits.to_i32()
+    let signed = if raw >= 32768 { raw - 65536 } else { raw }
+    std.f32.clamp(signed.to_f32() / 32767.0, -1.0, 1.0)
+}
+
+pub fn pack_snorm16x2(a: f32, b: f32) -> u32 {
+    let lo = f32_to_snorm16_u16(a).to_u32()
+    let hi = f32_to_snorm16_u16(b).to_u32() << 16
+    lo | hi
+}
+
+pub fn unpack_snorm16x2(word: u32) -> (f32, f32) {
+    let lo = (word & 0xFFFF).to_u16()
+    let hi = (word >> 16).to_u16()
+    (snorm16_u16_to_f32(lo), snorm16_u16_to_f32(hi))
+}
+
+pub fn pack_quat_snorm16(q: Quat) -> (u32, u32) {
+    let n = quat_normalize(q)
+    (pack_snorm16x2(n.x, n.y), pack_snorm16x2(n.z, n.w))
+}
+
+pub fn unpack_quat_snorm16(rot_xy: u32, rot_zw: u32) -> Quat {
+    let (x, y) = unpack_snorm16x2(rot_xy)
+    let (z, w) = unpack_snorm16x2(rot_zw)
+    quat_normalize(Quat { x: x, y: y, z: z, w: w })
+}
+
+@overflow(wrap)
+fn f32_to_snorm8_u8(v: f32) -> u8 {
+    let clamped = clamp_snorm(v)
+    let scaled = std.f32.round(clamped * 127.0)
+    let signed = scaled.to_i32()
+    (signed & 0xFF).to_u8()
+}
+
+fn f32_to_snorm8_ceil_u8(v: f32) -> u8 {
+    let clamped = clamp_snorm(v)
+    let scaled = std.f32.ceil(clamped * 127.0)
+    let signed = scaled.to_i32()
+    (signed & 0xFF).to_u8()
+}
+
+fn snorm8_u8_to_f32(bits: u8) -> f32 {
+    let raw = bits.to_i32()
+    let signed = if raw >= 128 { raw - 256 } else { raw }
+    std.f32.clamp(signed.to_f32() / 127.0, -1.0, 1.0)
+}
+
+/// Packs a cluster normal cone (axis + cutoff) into SNORM8x4 (low-to-high: x, y, z, cutoff).
+/// Cutoff is conservatively widened to absorb axis quantization error so backface culling never false-culls.
+pub fn pack_normal_cone(axis: Vec3, cutoff: f32) -> u32 {
+    if cutoff >= 1.0 {
+        return NORMAL_CONE_DISABLED
+    }
+    let n = vec3_normalize(axis)
+    let qx = f32_to_snorm8_u8(n.x)
+    let qy = f32_to_snorm8_u8(n.y)
+    let qz = f32_to_snorm8_u8(n.z)
+    // Max axis quantization error on unit sphere is sqrt(3) / 254 < 0.007.
+    let widened_cutoff = std.f32.min(1.0, cutoff + 0.01)
+    let qc = f32_to_snorm8_ceil_u8(widened_cutoff)
+    qx.to_u32() | (qy.to_u32() << 8) | (qz.to_u32() << 16) | (qc.to_u32() << 24)
+}
+
+pub fn unpack_normal_cone(word: u32) -> (Vec3, f32) {
+    let x = snorm8_u8_to_f32((word & 0xFF).to_u8())
+    let y = snorm8_u8_to_f32(((word >> 8) & 0xFF).to_u8())
+    let z = snorm8_u8_to_f32(((word >> 16) & 0xFF).to_u8())
+    let c = snorm8_u8_to_f32(((word >> 24) & 0xFF).to_u8())
+    (vec3(x, y, z), c)
+}
+
+pub fn pack_cluster_counts(vertex_count: u32, triangle_count: u32) -> u32 {
+    (vertex_count & 0xFFFF) | ((triangle_count & 0xFFFF) << 16)
+}
+
+pub fn unpack_cluster_counts(counts: u32) -> (u32, u32) {
+    (counts & 0xFFFF, counts >> 16)
+}
+
+pub fn pack_triangle_u8x3(i0: u8, i1: u8, i2: u8) -> u32 {
+    i0.to_u32() | (i1.to_u32() << 8) | (i2.to_u32() << 16)
+}
+
+pub fn unpack_triangle_u8x3(word: u32) -> (u8, u8, u8) {
+    (
+        (word & 0xFF).to_u8(),
+        ((word >> 8) & 0xFF).to_u8(),
+        ((word >> 16) & 0xFF).to_u8(),
+    )
+}
+
+pub fn voxel_bit_index(x: u32, y: u32, z: u32) -> u32 {
+    (x & 3) + ((y & 3) << 2) + ((z & 3) << 4)
+}
+
+pub fn voxel_brick_is_occupied(b: VoxelBrickHeader, x: u32, y: u32, z: u32) -> bool {
+    let bit = voxel_bit_index(x, y, z)
+    if bit < 32 {
+        (b.occupancy_lo & (1 << bit)) != 0
+    } else {
+        (b.occupancy_hi & (1 << (bit - 32))) != 0
+    }
+}
+
+pub fn voxel_brick_set(b: VoxelBrickHeader, x: u32, y: u32, z: u32) -> VoxelBrickHeader {
+    let bit = voxel_bit_index(x, y, z)
+    if bit < 32 {
+        VoxelBrickHeader {
+            occupancy_lo: b.occupancy_lo | (1 << bit),
+            occupancy_hi: b.occupancy_hi,
+            attribute_offset: b.attribute_offset,
+            flags: b.flags,
+            origin_x: b.origin_x,
+            origin_y: b.origin_y,
+            origin_z: b.origin_z,
+            voxel_size: b.voxel_size,
+        }
+    } else {
+        VoxelBrickHeader {
+            occupancy_lo: b.occupancy_lo,
+            occupancy_hi: b.occupancy_hi | (1 << (bit - 32)),
+            attribute_offset: b.attribute_offset,
+            flags: b.flags,
+            origin_x: b.origin_x,
+            origin_y: b.origin_y,
+            origin_z: b.origin_z,
+            voxel_size: b.voxel_size,
+        }
+    }
+}
+
+pub fn voxel_brick_occupied_count(b: VoxelBrickHeader) -> u32 {
+    std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi)
+}
+
+/// Returns the sparse attribute buffer index for an occupied voxel, or None if empty.
+pub fn voxel_brick_attr_index(b: VoxelBrickHeader, x: u32, y: u32, z: u32) -> Option<u32> {
+    if !voxel_brick_is_occupied(b, x, y, z) {
+        return .None
+    }
+    let bit = voxel_bit_index(x, y, z)
+    let preceding = if bit < 32 {
+        let mask: u32 = if bit == 0 { 0 } else { (1 << bit) - 1 }
+        std.u32.popcount(b.occupancy_lo & mask)
+    } else {
+        let hi_bit = bit - 32
+        let hi_mask: u32 = if hi_bit == 0 { 0 } else { (1 << hi_bit) - 1 }
+        std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi & hi_mask)
+    }
+    .Some(b.attribute_offset + preceding)
+}
+
+pub fn write_instance_gpu(mut a: ByteArena, inst: InstanceGpu) -> Option<u64> {
+    let .Some(base) = byte_arena_alloc(mut a, INSTANCE_GPU_STRIDE, 16) else {
+        return .None
+    }
+    byte_arena_put_f32_le(mut a, base + 0, inst.pos_x)
+    byte_arena_put_f32_le(mut a, base + 4, inst.pos_y)
+    byte_arena_put_f32_le(mut a, base + 8, inst.pos_z)
+    byte_arena_put_u32_le(mut a, base + 12, inst.asset_id)
+    byte_arena_put_u32_le(mut a, base + 16, inst.rot_xy)
+    byte_arena_put_u32_le(mut a, base + 20, inst.rot_zw)
+    byte_arena_put_u32_le(mut a, base + 24, inst.material_id)
+    byte_arena_put_u32_le(mut a, base + 28, inst.flags)
+    byte_arena_put_f32_le(mut a, base + 32, inst.scale_x)
+    byte_arena_put_f32_le(mut a, base + 36, inst.scale_y)
+    byte_arena_put_f32_le(mut a, base + 40, inst.scale_z)
+    byte_arena_put_u32_le(mut a, base + 44, inst.variation_seed)
+    .Some(base)
+}
+
+pub fn write_cluster_header(mut a: ByteArena, ch: ClusterHeader) -> Option<u64> {
+    let .Some(base) = byte_arena_alloc(mut a, CLUSTER_HEADER_STRIDE, 16) else {
+        return .None
+    }
+    byte_arena_put_f32_le(mut a, base + 0, ch.center_x)
+    byte_arena_put_f32_le(mut a, base + 4, ch.center_y)
+    byte_arena_put_f32_le(mut a, base + 8, ch.center_z)
+    byte_arena_put_f32_le(mut a, base + 12, ch.radius)
+    byte_arena_put_u32_le(mut a, base + 16, ch.normal_cone)
+    byte_arena_put_f32_le(mut a, base + 20, ch.lod_error)
+    byte_arena_put_f32_le(mut a, base + 24, ch.parent_error)
+    byte_arena_put_u32_le(mut a, base + 28, ch.group_id)
+    byte_arena_put_u32_le(mut a, base + 32, ch.vertex_offset)
+    byte_arena_put_u32_le(mut a, base + 36, ch.triangle_offset)
+    byte_arena_put_u32_le(mut a, base + 40, ch.counts)
+    byte_arena_put_u32_le(mut a, base + 44, ch.generating_group_id)
+    .Some(base)
+}
+
+pub fn write_cluster_group(mut a: ByteArena, cg: ClusterGroup) -> Option<u64> {
+    let .Some(base) = byte_arena_alloc(mut a, CLUSTER_GROUP_STRIDE, 16) else {
+        return .None
+    }
+    byte_arena_put_f32_le(mut a, base + 0, cg.center_x)
+    byte_arena_put_f32_le(mut a, base + 4, cg.center_y)
+    byte_arena_put_f32_le(mut a, base + 8, cg.center_z)
+    byte_arena_put_f32_le(mut a, base + 12, cg.radius)
+    byte_arena_put_f32_le(mut a, base + 16, cg.lod_error)
+    byte_arena_put_f32_le(mut a, base + 20, cg.parent_error)
+    byte_arena_put_u32_le(mut a, base + 24, cg.first_cluster_ref)
+    byte_arena_put_u32_le(mut a, base + 28, cg.cluster_count)
+    byte_arena_put_u32_le(mut a, base + 32, cg.first_child_ref)
+    byte_arena_put_u32_le(mut a, base + 36, cg.child_count)
+    byte_arena_put_u32_le(mut a, base + 40, cg.first_parent_ref)
+    byte_arena_put_u32_le(mut a, base + 44, cg.parent_count)
+    .Some(base)
+}
+
+pub fn write_voxel_brick_header(mut a: ByteArena, vb: VoxelBrickHeader) -> Option<u64> {
+    let .Some(base) = byte_arena_alloc(mut a, VOXEL_BRICK_HEADER_STRIDE, 16) else {
+        return .None
+    }
+    byte_arena_put_u32_le(mut a, base + 0, vb.occupancy_lo)
+    byte_arena_put_u32_le(mut a, base + 4, vb.occupancy_hi)
+    byte_arena_put_u32_le(mut a, base + 8, vb.attribute_offset)
+    byte_arena_put_u32_le(mut a, base + 12, vb.flags)
+    byte_arena_put_f32_le(mut a, base + 16, vb.origin_x)
+    byte_arena_put_f32_le(mut a, base + 20, vb.origin_y)
+    byte_arena_put_f32_le(mut a, base + 24, vb.origin_z)
+    byte_arena_put_f32_le(mut a, base + 28, vb.voxel_size)
+    .Some(base)
+}

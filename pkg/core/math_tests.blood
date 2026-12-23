@@ -1,0 +1,61 @@
+namespace core
+
+fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+fn cull_zero_alloc(f: Frustum, cx: [f32], cy: [f32], cz: [f32], r: [f32], mut out: Vec<u32>) -> u64 {
+    cull_spheres_frustum_simd8(f, cx, cy, cz, r, mut out)
+}
+
+test "reverse-z perspective maps near to 1 and far to 0" {
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 1.0, 0.5, 100.0)
+    let p_near = mat4_mul_vec4(proj, vec4(0.0, 0.0, -0.5, 1.0))
+    let p_far = mat4_mul_vec4(proj, vec4(0.0, 0.0, -100.0, 1.0))
+    assert approx_eq(p_near.z / p_near.w, 1.0, 1.0e-5)
+    assert approx_eq(p_far.z / p_far.w, 0.0, 1.0e-5)
+}
+
+test "quaternion rotation preserves vector length and rotates 90 deg around Y" {
+    let q = quat_from_axis_angle(vec3(0.0, 1.0, 0.0), std.f32.HALF_PI)
+    let r = quat_rotate_vec3(q, vec3(1.0, 0.0, 0.0))
+    assert approx_eq(r.x, 0.0, 1.0e-5)
+    assert approx_eq(r.y, 0.0, 1.0e-5)
+    assert approx_eq(r.z, -1.0, 1.0e-5)
+}
+
+test "simd8 sphere frustum culling matches scalar reference with zero allocs" {
+    let view = mat4_look_at_rh(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 1.0, 0.5, 100.0)
+    let f = frustum_from_vp_rev_z(mat4_mul(proj, view))
+
+    let cx: Vec<f32> = Vec.with_capacity(20)
+    let cy: Vec<f32> = Vec.with_capacity(20)
+    let cz: Vec<f32> = Vec.with_capacity(20)
+    let r: Vec<f32> = Vec.with_capacity(20)
+
+    // Mix of inside, behind camera, beyond far, outside left/right, and tail items (20 % 8 == 4)
+    for k in 0..20 {
+        let kf = k.to_f32()
+        cx.push(if k % 3 == 0 { 0.0 } else if k % 3 == 1 { 50.0 } else { -2.0 })
+        cy.push(0.0)
+        cz.push(if k % 4 == 0 { 5.0 } else if k % 4 == 1 { -150.0 } else { -10.0 - kf })
+        r.push(1.0)
+    }
+
+    let expected: Vec<u32> = Vec.with_capacity(20)
+    for k in 0..20 {
+        let s = Sphere { cx: cx[k], cy: cy[k], cz: cz[k], r: r[k] }
+        if frustum_contains_sphere(f, s) {
+            expected.push(k.to_u32())
+        }
+    }
+
+    let out: Vec<u32> = Vec.with_capacity(20)
+    let count = cull_zero_alloc(f, cx, cy, cz, r, mut out)
+    assert count == expected.len()
+    for i in 0..count {
+        assert out[i] == expected[i]
+    }
+}

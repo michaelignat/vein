@@ -1,0 +1,144 @@
+namespace core
+
+test "quaternion SNORM16 packing roundtrips within 1e-4" {
+    let q = quat_from_axis_angle(vec3(0.3, 0.8, -0.5), 1.23)
+    let (xy, zw) = pack_quat_snorm16(q)
+    let out = unpack_quat_snorm16(xy, zw)
+    assert std.f32.abs(q.x - out.x) < 1.0e-4
+    assert std.f32.abs(q.y - out.y) < 1.0e-4
+    assert std.f32.abs(q.z - out.z) < 1.0e-4
+    assert std.f32.abs(q.w - out.w) < 1.0e-4
+}
+
+test "normal cone packing conservatively widens cutoff and supports disabled mode" {
+    let packed = pack_normal_cone(vec3(0.0, 1.0, 0.0), 0.25)
+    let (axis, cutoff) = unpack_normal_cone(packed)
+    assert std.f32.abs(axis.y - 1.0) < 0.02
+    assert cutoff >= 0.25
+
+    let disabled = pack_normal_cone(vec3(0.0, 1.0, 0.0), 1.0)
+    assert disabled == NORMAL_CONE_DISABLED
+    let (_, dc) = unpack_normal_cone(disabled)
+    assert dc == 1.0
+}
+
+test "voxel brick 4x4x4 occupancy and popcount attribute indirection" {
+    let b = VoxelBrickHeader {
+        occupancy_lo: 0,
+        occupancy_hi: 0,
+        attribute_offset: 100,
+        flags: 0,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_z: 0.0,
+        voxel_size: 0.25,
+    }
+    let b1 = voxel_brick_set(b, 0, 0, 0)
+    let b2 = voxel_brick_set(b1, 3, 2, 1)
+    let b3 = voxel_brick_set(b2, 1, 1, 2)
+    let b4 = voxel_brick_set(b3, 3, 3, 3)
+
+    assert voxel_brick_occupied_count(b4) == 4
+    assert voxel_brick_attr_index(b4, 0, 0, 0) is .Some(100)
+    assert voxel_brick_attr_index(b4, 3, 2, 1) is .Some(101)
+    assert voxel_brick_attr_index(b4, 1, 1, 2) is .Some(102)
+    assert voxel_brick_attr_index(b4, 3, 3, 3) is .Some(103)
+    assert voxel_brick_attr_index(b4, 1, 0, 0) is .None
+}
+
+test "binary layout writes match exact Metal 3 and Vulkan 1.3 byte offsets" {
+    let a = byte_arena_new(512)
+    let (rxy, rzw) = pack_quat_snorm16(quat_identity())
+    let inst = InstanceGpu {
+        pos_x: 10.0,
+        pos_y: 20.0,
+        pos_z: -30.0,
+        asset_id: 7,
+        rot_xy: rxy,
+        rot_zw: rzw,
+        material_id: 9,
+        flags: 3,
+        scale_x: 1.5,
+        scale_y: 2.0,
+        scale_z: 1.5,
+        variation_seed: 0x1234_5678,
+    }
+    let .Some(off) = write_instance_gpu(mut a, inst) else {
+        assert false
+        return
+    }
+    assert off == 0
+    assert byte_arena_used(a) == INSTANCE_GPU_STRIDE
+    assert byte_arena_get_f32_le(a, 0) == 10.0
+    assert byte_arena_get_u32_le(a, 12) == 7
+    assert byte_arena_get_u32_le(a, 24) == 9
+    assert byte_arena_get_f32_le(a, 36) == 2.0
+    assert byte_arena_get_u32_le(a, 44) == 0x1234_5678
+
+    let ch = ClusterHeader {
+        center_x: 1.0,
+        center_y: 2.0,
+        center_z: 3.0,
+        radius: 4.5,
+        normal_cone: NORMAL_CONE_DISABLED,
+        lod_error: 0.05,
+        parent_error: 0.25,
+        group_id: 11,
+        vertex_offset: 64,
+        triangle_offset: 124,
+        counts: pack_cluster_counts(MESHLET_MAX_VERTS, MESHLET_MAX_TRIS),
+        generating_group_id: 10,
+    }
+    let .Some(coff) = write_cluster_header(mut a, ch) else {
+        assert false
+        return
+    }
+    assert coff == 48
+    assert byte_arena_used(a) == 96
+    assert byte_arena_get_f32_le(a, coff + 12) == 4.5
+    assert byte_arena_get_u32_le(a, coff + 40) == pack_cluster_counts(64, 124)
+    let (vc, tc) = unpack_cluster_counts(byte_arena_get_u32_le(a, coff + 40))
+    assert vc == 64 && tc == 124
+
+    let cg = ClusterGroup {
+        center_x: 0.0,
+        center_y: 0.0,
+        center_z: 0.0,
+        radius: 8.0,
+        lod_error: 0.25,
+        parent_error: 1.0,
+        first_cluster_ref: 0,
+        cluster_count: 4,
+        first_child_ref: 10,
+        child_count: 2,
+        first_parent_ref: 20,
+        parent_count: 1,
+    }
+    let .Some(goff) = write_cluster_group(mut a, cg) else {
+        assert false
+        return
+    }
+    assert goff == 96
+    assert byte_arena_used(a) == 144
+    assert byte_arena_get_u32_le(a, goff + 28) == 4
+    assert byte_arena_get_u32_le(a, goff + 44) == 1
+
+    let vb = VoxelBrickHeader {
+        occupancy_lo: 0x0000_000F,
+        occupancy_hi: 0xF000_0000,
+        attribute_offset: 512,
+        flags: 1,
+        origin_x: -4.0,
+        origin_y: 0.0,
+        origin_z: 8.0,
+        voxel_size: 0.5,
+    }
+    let .Some(voff) = write_voxel_brick_header(mut a, vb) else {
+        assert false
+        return
+    }
+    assert voff == 144
+    assert byte_arena_used(a) == 176
+    assert byte_arena_get_u32_le(a, voff + 8) == 512
+    assert byte_arena_get_f32_le(a, voff + 28) == 0.5
+}

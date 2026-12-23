@@ -1,0 +1,125 @@
+namespace core
+
+@overflow(wrap)
+priv fn xorshift32(state: u32) -> u32 {
+    let x = state ^ (state << 13)
+    let x2 = x ^ (x >> 17)
+    x2 ^ (x2 << 5)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_frustum_zero_alloc(bvh: Bvh, f: Frustum, mut stack: Vec<u32>, mut out: Vec<u32>) -> u64 {
+    bvh_query_frustum(bvh, f, mut stack, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_ray_zero_alloc(
+    bvh: Bvh,
+    origin: Vec3,
+    dir: Vec3,
+    t_max: f32,
+    mut stack: Vec<u32>,
+    mut out: Vec<u32>,
+) -> u64 {
+    bvh_query_ray(bvh, origin, dir, t_max, mut stack, mut out)
+}
+
+test "morton3d encodes corners and preserves bit interleaving" {
+    assert morton3d_encode(0, 0, 0) == 0
+    assert morton3d_encode(1, 0, 0) == 1
+    assert morton3d_encode(0, 1, 0) == 2
+    assert morton3d_encode(0, 0, 1) == 4
+    assert morton3d_encode(1023, 1023, 1023) == 0x3FFF_FFFF
+}
+
+test "bvh aabb, sphere, and frustum queries match brute-force across 32 random scenes" {
+    let view = mat4_look_at_rh(vec3(0.0, 5.0, 20.0), vec3(0.0, 0.0, -30.0), vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 200.0)
+    let frustum = frustum_from_vp_rev_z(mat4_mul(proj, view))
+
+    let rng: u32 = 0x1357_9BDF
+    for seed in 0..32 {
+        rng = xorshift32(rng ^ (seed.to_u32() + 1))
+        let count = (rng % 96 + 1).to_u64()
+        let bounds: Vec<Aabb> = Vec.with_capacity(count)
+        for _ in 0..count {
+            rng = xorshift32(rng)
+            let cx = if seed == 0 { 0.0 } else { (rng % 200).to_f32() - 100.0 }
+            rng = xorshift32(rng)
+            let cy = if seed == 0 { 0.0 } else { (rng % 40).to_f32() - 20.0 }
+            rng = xorshift32(rng)
+            let cz = if seed == 0 { -10.0 } else { (rng % 200).to_f32() - 100.0 }
+            rng = xorshift32(rng)
+            let half = ((rng % 6) + 1).to_f32() * 0.5
+            bounds.push(Aabb {
+                min: vec3(cx - half, cy - half, cz - half),
+                max: vec3(cx + half, cy + half, cz + half),
+            })
+        }
+
+        let bvh = bvh_build(bounds)
+        let stack: Vec<u32> = Vec.with_capacity(128)
+        let got: Vec<u32> = Vec.with_capacity(count)
+        let expected: Vec<u32> = Vec.with_capacity(count)
+
+        // AABB query parity
+        let q = Aabb { min: vec3(-25.0, -10.0, -25.0), max: vec3(25.0, 10.0, 25.0) }
+        let _ = bvh_query_aabb(bvh, q, mut stack, mut got)
+        expected.clear()
+        for i in 0..count {
+            if aabb_intersects_aabb(bounds[i], q) { expected.push(i.to_u32()) }
+        }
+        std.sort.sort_by_key(mut got) { x => x }
+        assert got.len() == expected.len()
+        for i in 0..got.len() { assert got[i] == expected[i] }
+
+        // Sphere query parity
+        let s = Sphere { cx: 10.0, cy: 0.0, cz: -15.0, r: 30.0 }
+        let _ = bvh_query_sphere(bvh, s, mut stack, mut got)
+        expected.clear()
+        for i in 0..count {
+            if aabb_intersects_sphere(bounds[i], s) { expected.push(i.to_u32()) }
+        }
+        std.sort.sort_by_key(mut got) { x => x }
+        assert got.len() == expected.len()
+        for i in 0..got.len() { assert got[i] == expected[i] }
+
+        // Frustum query parity (verifies full-containment fast path matches scalar)
+        let _ = bvh_query_frustum(bvh, frustum, mut stack, mut got)
+        expected.clear()
+        for i in 0..count {
+            if frustum_intersects_aabb(frustum, bounds[i]) { expected.push(i.to_u32()) }
+        }
+        std.sort.sort_by_key(mut got) { x => x }
+        assert got.len() == expected.len()
+        for i in 0..got.len() { assert got[i] == expected[i] }
+    }
+}
+
+test "bvh frustum and ray queries run with zero heap allocations" {
+    let bounds: Vec<Aabb> = Vec.with_capacity(64)
+    for ix in 0..8 {
+        for iz in 0..8 {
+            let x = ix.to_f32() * 6.0 - 21.0
+            let z = -10.0 - iz.to_f32() * 6.0
+            bounds.push(Aabb {
+                min: vec3(x - 1.0, -1.0, z - 1.0),
+                max: vec3(x + 1.0, 5.0, z + 1.0),
+            })
+        }
+    }
+
+    let bvh = bvh_build(bounds)
+    let view = mat4_look_at_rh(vec3(0.0, 2.0, 0.0), vec3(0.0, 2.0, -1.0), vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective_rh_rev_z(std.f32.HALF_PI, 1.0, 0.5, 100.0)
+    let f = frustum_from_vp_rev_z(mat4_mul(proj, view))
+
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let out: Vec<u32> = Vec.with_capacity(64)
+    let visible = bvh_frustum_zero_alloc(bvh, f, mut stack, mut out)
+    assert visible > 0 && visible <= 64
+
+    // Shoot a ray right through the column at x = -3.0 (ix = 3 -> x = -3.0)
+    let ray_hits = bvh_ray_zero_alloc(bvh, vec3(-3.0, 2.0, 0.0), vec3(0.0, 0.0, -1.0), 100.0, mut stack, mut out)
+    assert ray_hits == 8
+}

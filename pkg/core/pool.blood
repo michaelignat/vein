@@ -1,0 +1,110 @@
+namespace core
+
+/// Generational index allocator with dense-to-sparse indirection.
+/// Steady-state alloc/free/lookup does zero heap allocations once capacity is warm.
+pub struct HandlePool {
+    priv generations: Vec<u32>
+    priv alive: Vec<bool>
+    priv free_list: Vec<u32>
+    priv dense_to_slot: Vec<u32>
+    priv slot_to_dense: Vec<u32>
+    priv live_count: u32
+}
+
+pub fn handle_pool_new(capacity: u64) -> HandlePool {
+    HandlePool {
+        generations: Vec.with_capacity(capacity),
+        alive: Vec.with_capacity(capacity),
+        free_list: Vec.with_capacity(capacity),
+        dense_to_slot: Vec.with_capacity(capacity),
+        slot_to_dense: Vec.with_capacity(capacity),
+        live_count: 0,
+    }
+}
+
+pub fn handle_pool_len(p: HandlePool) -> u32 {
+    p.live_count
+}
+
+pub fn handle_pool_is_alive(p: HandlePool, h: Handle) -> bool {
+    if handle_is_null(h) {
+        return false
+    }
+    let idx = handle_index(h).to_u64()
+    if idx >= p.generations.len() {
+        return false
+    }
+    p.alive[idx] && p.generations[idx] == handle_generation(h)
+}
+
+/// Returns the dense packed index (0..len) for a live handle, or None.
+pub fn handle_pool_dense_index(p: HandlePool, h: Handle) -> Option<u32> {
+    if !handle_pool_is_alive(p, h) {
+        return .None
+    }
+    .Some(p.slot_to_dense[handle_index(h).to_u64()])
+}
+
+/// Returns the live handle at dense index `dense`, or handle_null() if out of bounds.
+pub fn handle_pool_handle_at_dense(p: HandlePool, dense: u32) -> Handle {
+    let d = dense.to_u64()
+    if d >= p.dense_to_slot.len() {
+        return handle_null()
+    }
+    let slot = p.dense_to_slot[d]
+    handle_make(slot, p.generations[slot.to_u64()])
+}
+
+/// Allocates a handle and appends it to the dense array. Returns (handle, dense_index).
+pub fn handle_pool_alloc(mut p: HandlePool) -> (Handle, u32) {
+    let dense = p.live_count
+    let slot: u32 = if p.free_list.len() > 0 {
+        let s = p.free_list.pop() ?? 0
+        p.alive[s.to_u64()] = true
+        p.slot_to_dense[s.to_u64()] = dense
+        s
+    } else {
+        let s = p.generations.len().to_u32()
+        p.generations.push(1)
+        p.alive.push(true)
+        p.slot_to_dense.push(dense)
+        s
+    }
+    p.dense_to_slot.push(slot)
+    p.live_count += 1
+    let gen = p.generations[slot.to_u64()]
+    (handle_make(slot, gen), dense)
+}
+
+/// Swap-removes a live handle from the dense array.
+/// Returns `Some(removed_dense)` so callers can swap-remove matching SoA rows; `None` if stale.
+pub fn handle_pool_free(mut p: HandlePool, h: Handle) -> Option<u32> {
+    if !handle_pool_is_alive(p, h) {
+        return .None
+    }
+    let slot = handle_index(h)
+    let slot_i = slot.to_u64()
+    let dense = p.slot_to_dense[slot_i]
+    let last_dense = p.live_count - 1
+
+    if dense != last_dense {
+        let moved_slot = p.dense_to_slot[last_dense.to_u64()]
+        p.dense_to_slot[dense.to_u64()] = moved_slot
+        p.slot_to_dense[moved_slot.to_u64()] = dense
+    }
+    let _ = p.dense_to_slot.pop() ?? 0
+
+    p.alive[slot_i] = false
+    // Skip generation 0 on wrap so live handles can never collide with handle_null().
+    let next_gen = next_generation(p.generations[slot_i])
+    p.generations[slot_i] = next_gen
+    p.free_list.push(slot)
+    p.live_count = last_dense
+    .Some(dense)
+}
+
+@overflow(wrap)
+fn next_generation(gen: u32) -> u32 {
+    let n = gen + 1
+    if n == 0 { 1 } else { n }
+}

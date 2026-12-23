@@ -15,12 +15,13 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) and Clang 16+ (
 ```sh
 blood check
 blood test
-blood build cli.main -o ./vein
-./vein
+blood bench
+blood build --opt 3 cli.main -o ./vein
+./vein sim-forest
 ```
 
 ## Layout
 
-- `pkg/core` — zero-alloc CPU primitives (handles, arenas, SoA storage, math, spatial)
+- `pkg/core` — zero-alloc CPU primitives (handles, pools, byte arena, SIMD8 math/culling, GPU-aligned 48B/32B layouts, SoA world store, 32B-node Morton BVH, fixed clock, JSON telemetry)
 - `cli` — headless `vein` runner, profiler, and viewport
 - `DECISIONS.md` — short list of settled architecture choices

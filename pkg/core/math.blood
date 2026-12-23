@@ -1,0 +1,436 @@
+namespace core
+
+// Coordinate conventions (shared across Metal 3 and Vulkan 1.3):
+// - Right-handed world space, +Y up, -Z forward.
+// - Clip space Z in [0, 1], Reverse-Z (near = 1.0, far = 0.0) for infinite depth precision.
+// - Column-major Mat4 (4 columns of Vec4).
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy, Eq)
+pub struct Vec4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@derive(Copy, Eq)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@derive(Copy, Eq)
+pub struct Mat4 {
+    pub c0: Vec4
+    pub c1: Vec4
+    pub c2: Vec4
+    pub c3: Vec4
+}
+
+@derive(Copy, Eq)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+@derive(Copy, Eq)
+pub struct Sphere {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub r: f32
+}
+
+/// Six normalized frustum planes (nx, ny, nz, d) where dot(n, p) + d >= 0 is inside.
+@derive(Eq)
+pub struct Frustum {
+    pub left: Vec4
+    pub right: Vec4
+    pub bottom: Vec4
+    pub top: Vec4
+    pub near: Vec4
+    pub far: Vec4
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn vec3_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn vec3_scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+    std.f32.fma(a.x, b.x, std.f32.fma(a.y, b.y, a.z * b.z))
+}
+
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn vec3_len_sq(v: Vec3) -> f32 {
+    vec3_dot(v, v)
+}
+
+pub fn vec3_len(v: Vec3) -> f32 {
+    std.f32.sqrt(vec3_len_sq(v))
+}
+
+pub fn vec3_normalize(v: Vec3) -> Vec3 {
+    let l = vec3_len(v)
+    if l <= 1.0e-12 {
+        return vec3_zero()
+    }
+    vec3_scale(v, 1.0 / l)
+}
+
+pub fn vec3_min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.min(a.x, b.x),
+        y: std.f32.min(a.y, b.y),
+        z: std.f32.min(a.z, b.z),
+    }
+}
+
+pub fn vec3_max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.max(a.x, b.x),
+        y: std.f32.max(a.y, b.y),
+        z: std.f32.max(a.z, b.z),
+    }
+}
+
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x: x, y: y, z: z, w: w }
+}
+
+pub fn vec4_dot(a: Vec4, b: Vec4) -> f32 {
+    std.f32.fma(a.x, b.x, std.f32.fma(a.y, b.y, std.f32.fma(a.z, b.z, a.w * b.w)))
+}
+
+pub fn quat_identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub fn quat_from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let n = vec3_normalize(axis)
+    let (s, c) = std.f32.sin_cos(radians * 0.5)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+pub fn quat_normalize(q: Quat) -> Quat {
+    let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l <= 1.0e-12 {
+        return quat_identity()
+    }
+    let inv = 1.0 / l
+    Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let u = vec3(q.x, q.y, q.z)
+    let t = vec3_scale(vec3_cross(u, v), 2.0)
+    vec3_add(v, vec3_add(vec3_scale(t, q.w), vec3_cross(u, t)))
+}
+
+pub fn mat4_identity() -> Mat4 {
+    Mat4 {
+        c0: vec4(1.0, 0.0, 0.0, 0.0),
+        c1: vec4(0.0, 1.0, 0.0, 0.0),
+        c2: vec4(0.0, 0.0, 1.0, 0.0),
+        c3: vec4(0.0, 0.0, 0.0, 1.0),
+    }
+}
+
+pub fn mat4_mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z + m.c3.x * v.w,
+        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z + m.c3.y * v.w,
+        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z + m.c3.z * v.w,
+        w: m.c0.w * v.x + m.c1.w * v.y + m.c2.w * v.z + m.c3.w * v.w,
+    }
+}
+
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        c0: mat4_mul_vec4(a, b.c0),
+        c1: mat4_mul_vec4(a, b.c1),
+        c2: mat4_mul_vec4(a, b.c2),
+        c3: mat4_mul_vec4(a, b.c3),
+    }
+}
+
+/// Right-handed look-at view matrix (+Y up, camera looks down -Z).
+pub fn mat4_look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = vec3_normalize(vec3_sub(target, eye))
+    let r = vec3_normalize(vec3_cross(f, up))
+    let u = vec3_cross(r, f)
+    Mat4 {
+        c0: vec4(r.x, u.x, -f.x, 0.0),
+        c1: vec4(r.y, u.y, -f.y, 0.0),
+        c2: vec4(r.z, u.z, -f.z, 0.0),
+        c3: vec4(-vec3_dot(r, eye), -vec3_dot(u, eye), vec3_dot(f, eye), 1.0),
+    }
+}
+
+/// Right-handed Reverse-Z perspective matrix with Z in [0, 1] (near -> 1.0, far -> 0.0).
+pub fn mat4_perspective_rh_rev_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / std.f32.tan(fov_y_rad * 0.5)
+    let inv_range = 1.0 / (far - near)
+    Mat4 {
+        c0: vec4(f / aspect, 0.0, 0.0, 0.0),
+        c1: vec4(0.0, f, 0.0, 0.0),
+        c2: vec4(0.0, 0.0, near * inv_range, -1.0),
+        c3: vec4(0.0, 0.0, far * near * inv_range, 0.0),
+    }
+}
+
+/// Right-handed infinite Reverse-Z perspective matrix (near -> 1.0, inf -> 0.0).
+pub fn mat4_perspective_rh_inf_rev_z(fov_y_rad: f32, aspect: f32, near: f32) -> Mat4 {
+    let f = 1.0 / std.f32.tan(fov_y_rad * 0.5)
+    Mat4 {
+        c0: vec4(f / aspect, 0.0, 0.0, 0.0),
+        c1: vec4(0.0, f, 0.0, 0.0),
+        c2: vec4(0.0, 0.0, 0.0, -1.0),
+        c3: vec4(0.0, 0.0, near, 0.0),
+    }
+}
+
+fn normalize_plane(p: Vec4) -> Vec4 {
+    let l = std.f32.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+    if l <= 1.0e-12 {
+        return vec4(0.0, 0.0, 0.0, 0.0)
+    }
+    let inv = 1.0 / l
+    vec4(p.x * inv, p.y * inv, p.z * inv, p.w * inv)
+}
+
+/// Extracts six inward-facing normalized planes from a view-projection matrix
+/// using Reverse-Z [0, 1] clip conventions (near: z <= w, far: z >= 0).
+pub fn frustum_from_vp_rev_z(vp: Mat4) -> Frustum {
+    let r0 = vec4(vp.c0.x, vp.c1.x, vp.c2.x, vp.c3.x)
+    let r1 = vec4(vp.c0.y, vp.c1.y, vp.c2.y, vp.c3.y)
+    let r2 = vec4(vp.c0.z, vp.c1.z, vp.c2.z, vp.c3.z)
+    let r3 = vec4(vp.c0.w, vp.c1.w, vp.c2.w, vp.c3.w)
+
+    let left = normalize_plane(vec4(r3.x + r0.x, r3.y + r0.y, r3.z + r0.z, r3.w + r0.w))
+    let right = normalize_plane(vec4(r3.x - r0.x, r3.y - r0.y, r3.z - r0.z, r3.w - r0.w))
+    let bottom = normalize_plane(vec4(r3.x + r1.x, r3.y + r1.y, r3.z + r1.z, r3.w + r1.w))
+    let top = normalize_plane(vec4(r3.x - r1.x, r3.y - r1.y, r3.z - r1.z, r3.w - r1.w))
+    let near = normalize_plane(vec4(r3.x - r2.x, r3.y - r2.y, r3.z - r2.z, r3.w - r2.w))
+    let far = normalize_plane(r2)
+
+    Frustum {
+        left: left,
+        right: right,
+        bottom: bottom,
+        top: top,
+        near: near,
+        far: far,
+    }
+}
+
+pub fn aabb_empty() -> Aabb {
+    Aabb {
+        min: vec3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        max: vec3(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY),
+    }
+}
+
+pub fn aabb_union(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        min: vec3_min(a.min, b.min),
+        max: vec3_max(a.max, b.max),
+    }
+}
+
+pub fn aabb_center(b: Aabb) -> Vec3 {
+    vec3(
+        (b.min.x + b.max.x) * 0.5,
+        (b.min.y + b.max.y) * 0.5,
+        (b.min.z + b.max.z) * 0.5,
+    )
+}
+
+pub fn aabb_intersects_aabb(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x &&
+    a.min.y <= b.max.y && a.max.y >= b.min.y &&
+    a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+pub fn aabb_intersects_sphere(b: Aabb, s: Sphere) -> bool {
+    let cx = std.f32.clamp(s.cx, b.min.x, b.max.x)
+    let cy = std.f32.clamp(s.cy, b.min.y, b.max.y)
+    let cz = std.f32.clamp(s.cz, b.min.z, b.max.z)
+    let dx = cx - s.cx
+    let dy = cy - s.cy
+    let dz = cz - s.cz
+    dx * dx + dy * dy + dz * dz <= s.r * s.r
+}
+
+pub fn frustum_contains_sphere(f: Frustum, s: Sphere) -> bool {
+    let neg_r = -s.r
+    if std.f32.fma(f.left.x, s.cx, std.f32.fma(f.left.y, s.cy, std.f32.fma(f.left.z, s.cz, f.left.w))) < neg_r { return false }
+    if std.f32.fma(f.right.x, s.cx, std.f32.fma(f.right.y, s.cy, std.f32.fma(f.right.z, s.cz, f.right.w))) < neg_r { return false }
+    if std.f32.fma(f.bottom.x, s.cx, std.f32.fma(f.bottom.y, s.cy, std.f32.fma(f.bottom.z, s.cz, f.bottom.w))) < neg_r { return false }
+    if std.f32.fma(f.top.x, s.cx, std.f32.fma(f.top.y, s.cy, std.f32.fma(f.top.z, s.cz, f.top.w))) < neg_r { return false }
+    if std.f32.fma(f.near.x, s.cx, std.f32.fma(f.near.y, s.cy, std.f32.fma(f.near.z, s.cz, f.near.w))) < neg_r { return false }
+    if std.f32.fma(f.far.x, s.cx, std.f32.fma(f.far.y, s.cy, std.f32.fma(f.far.z, s.cz, f.far.w))) < neg_r { return false }
+    true
+}
+
+priv fn plane_accepts_aabb(p: Vec4, b: Aabb) -> bool {
+    let px = if p.x >= 0.0 { b.max.x } else { b.min.x }
+    let py = if p.y >= 0.0 { b.max.y } else { b.min.y }
+    let pz = if p.z >= 0.0 { b.max.z } else { b.min.z }
+    std.f32.fma(p.x, px, std.f32.fma(p.y, py, std.f32.fma(p.z, pz, p.w))) >= 0.0
+}
+
+priv fn plane_contains_aabb(p: Vec4, b: Aabb) -> bool {
+    let nx = if p.x >= 0.0 { b.min.x } else { b.max.x }
+    let ny = if p.y >= 0.0 { b.min.y } else { b.max.y }
+    let nz = if p.z >= 0.0 { b.min.z } else { b.max.z }
+    std.f32.fma(p.x, nx, std.f32.fma(p.y, ny, std.f32.fma(p.z, nz, p.w))) >= 0.0
+}
+
+pub fn frustum_intersects_aabb(f: Frustum, b: Aabb) -> bool {
+    plane_accepts_aabb(f.left, b) &&
+    plane_accepts_aabb(f.right, b) &&
+    plane_accepts_aabb(f.bottom, b) &&
+    plane_accepts_aabb(f.top, b) &&
+    plane_accepts_aabb(f.near, b) &&
+    plane_accepts_aabb(f.far, b)
+}
+
+/// Classifies an AABB against the frustum: 0 = outside, 1 = intersecting, 2 = fully inside.
+pub fn frustum_classify_aabb(f: Frustum, b: Aabb) -> u32 {
+    if !frustum_intersects_aabb(f, b) {
+        return 0
+    }
+    if plane_contains_aabb(f.left, b) &&
+       plane_contains_aabb(f.right, b) &&
+       plane_contains_aabb(f.bottom, b) &&
+       plane_contains_aabb(f.top, b) &&
+       plane_contains_aabb(f.near, b) &&
+       plane_contains_aabb(f.far, b) {
+        return 2
+    }
+    1
+}
+
+/// 8-wide SIMD frustum culling over SoA sphere columns (cx, cy, cz, r).
+/// Writes surviving indices into `out_indices` (caller pre-allocates `out_indices`) and returns count.
+pub fn cull_spheres_frustum_simd8(
+    f: Frustum,
+    cx: [f32],
+    cy: [f32],
+    cz: [f32],
+    r: [f32],
+    mut out_indices: Vec<u32>,
+) -> u64 {
+    let n = cx.len()
+    out_indices.clear()
+
+    let lx = std.simd.f32x8.splat(f.left.x)
+    let ly = std.simd.f32x8.splat(f.left.y)
+    let lz = std.simd.f32x8.splat(f.left.z)
+    let lw = std.simd.f32x8.splat(f.left.w)
+
+    let rx = std.simd.f32x8.splat(f.right.x)
+    let ry = std.simd.f32x8.splat(f.right.y)
+    let rz = std.simd.f32x8.splat(f.right.z)
+    let rw = std.simd.f32x8.splat(f.right.w)
+
+    let bx = std.simd.f32x8.splat(f.bottom.x)
+    let by = std.simd.f32x8.splat(f.bottom.y)
+    let bz = std.simd.f32x8.splat(f.bottom.z)
+    let bw = std.simd.f32x8.splat(f.bottom.w)
+
+    let tx = std.simd.f32x8.splat(f.top.x)
+    let ty = std.simd.f32x8.splat(f.top.y)
+    let tz = std.simd.f32x8.splat(f.top.z)
+    let tw = std.simd.f32x8.splat(f.top.w)
+
+    let nx = std.simd.f32x8.splat(f.near.x)
+    let ny = std.simd.f32x8.splat(f.near.y)
+    let nz = std.simd.f32x8.splat(f.near.z)
+    let nw = std.simd.f32x8.splat(f.near.w)
+
+    let fx = std.simd.f32x8.splat(f.far.x)
+    let fy = std.simd.f32x8.splat(f.far.y)
+    let fz = std.simd.f32x8.splat(f.far.z)
+    let fw = std.simd.f32x8.splat(f.far.w)
+
+    let i: u64 = 0
+    while i + 8 <= n {
+        let vx = std.simd.f32x8.load_slice(cx, i)
+        let vy = std.simd.f32x8.load_slice(cy, i)
+        let vz = std.simd.f32x8.load_slice(cz, i)
+        let neg_vr = std.simd.f32x8.neg(std.simd.f32x8.load_slice(r, i))
+
+        let d0 = std.simd.f32x8.fma(lx, vx, std.simd.f32x8.fma(ly, vy, std.simd.f32x8.fma(lz, vz, lw)))
+        let d1 = std.simd.f32x8.fma(rx, vx, std.simd.f32x8.fma(ry, vy, std.simd.f32x8.fma(rz, vz, rw)))
+        let d2 = std.simd.f32x8.fma(bx, vx, std.simd.f32x8.fma(by, vy, std.simd.f32x8.fma(bz, vz, bw)))
+        let d3 = std.simd.f32x8.fma(tx, vx, std.simd.f32x8.fma(ty, vy, std.simd.f32x8.fma(tz, vz, tw)))
+        let d4 = std.simd.f32x8.fma(nx, vx, std.simd.f32x8.fma(ny, vy, std.simd.f32x8.fma(nz, vz, nw)))
+        let d5 = std.simd.f32x8.fma(fx, vx, std.simd.f32x8.fma(fy, vy, std.simd.f32x8.fma(fz, vz, fw)))
+
+        let min01 = std.simd.f32x8.min(d0, d1)
+        let min23 = std.simd.f32x8.min(d2, d3)
+        let min45 = std.simd.f32x8.min(d4, d5)
+        let min_all = std.simd.f32x8.min(std.simd.f32x8.min(min01, min23), min45)
+
+        let mask = std.simd.boolx8.bitmask(min_all >= neg_vr)
+        let m = mask
+        while m != 0 {
+            let lane = std.u32.trailing_zeros(m)
+            out_indices.push((i + lane.to_u64()).to_u32())
+            m = m & (m - 1)
+        }
+        i += 8
+    }
+
+    while i < n {
+        let s = Sphere { cx: cx[i], cy: cy[i], cz: cz[i], r: r[i] }
+        if frustum_contains_sphere(f, s) {
+            out_indices.push(i.to_u32())
+        }
+        i += 1
+    }
+
+    out_indices.len()
+}
