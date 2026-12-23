@@ -4,5 +4,7 @@ Package {
     caps: [.Env, .Stdio]
     deps: [
         Dep { name: "core" }
+        Dep { name: "gpu" }
+        Dep { name: "geom" }
     ]
 }

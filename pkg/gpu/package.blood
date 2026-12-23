@@ -1,0 +1,7 @@
+Package {
+    name: "gpu"
+    caps: []
+    deps: [
+        Dep { name: "core" }
+    ]
+}

@@ -1,0 +1,76 @@
+namespace geom
+
+test "meshlet builder strictly obeys 64-vert / 124-tri GPU limits and tight cluster bounds" {
+    let tree = gen_pine_tree(42, 16, 8)
+    let cooked = meshlet_build(tree, 0.02, 0.2, 0)
+    assert cooked.clusters.len() >= 2
+    assert cooked.bounds.r > 2.0
+
+    let total_tris: u32 = 0
+    for c_idx in 0..cooked.clusters.len() {
+        let ch = cooked.clusters[c_idx]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0 && tc <= core.MESHLET_MAX_TRIS
+        assert ch.normal_cone == core.NORMAL_CONE_DISABLED
+        total_tris += tc
+
+        // Every cluster vertex must lie inside its bounding sphere.
+        for v_i in 0..vc.to_u64() {
+            let v = cooked.vertices[ch.vertex_offset.to_u64() + v_i]
+            let dx = v.px - ch.center_x
+            let dy = v.py - ch.center_y
+            let dz = v.pz - ch.center_z
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            assert d <= ch.radius + 1.0e-4
+        }
+
+        // Every packed triangle index must stay inside [0..vc).
+        for t_i in 0..tc.to_u64() {
+            let (i0, i1, i2) = core.unpack_triangle_u8x3(cooked.packed_triangles[ch.triangle_offset.to_u64() + t_i])
+            assert i0.to_u32() < vc && i1.to_u32() < vc && i2.to_u32() < vc
+        }
+    }
+    assert total_tris == (tree.indices.len() / 3).to_u32()
+}
+
+test "one-sided planar mesh produces valid non-disabled normal cone" {
+    let mesh = RawMesh {
+        positions: [
+            core.vec3(0.0, 0.0, 0.0),
+            core.vec3(1.0, 0.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+        ],
+        normals: [
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+            core.vec3(0.0, 0.0, 1.0),
+        ],
+        indices: [0, 1, 2],
+        two_sided: false,
+    }
+    let cooked = meshlet_build(mesh, 0.01, 0.1, 0)
+    assert cooked.clusters.len() == 1
+    let ch = cooked.clusters[0]
+    assert ch.normal_cone != core.NORMAL_CONE_DISABLED
+    let (axis, cutoff) = core.unpack_normal_cone(ch.normal_cone)
+    assert axis.z > 0.95
+    assert cutoff >= 0.0 && cutoff < 0.1
+}
+
+test "sparse 4x4x4 foliage voxelizer packs occupied voxels with valid popcount attribute offsets" {
+    let tree = gen_pine_tree(7, 12, 5)
+    let vox = voxelize_mesh_to_bricks(tree, 0.5)
+    assert vox.bricks.len() > 0
+    assert vox.attrs.len() > 0
+
+    let sum_occupied: u32 = 0
+    for i in 0..vox.bricks.len() {
+        let b = vox.bricks[i]
+        let occ = core.voxel_brick_occupied_count(b)
+        assert occ > 0
+        assert b.attribute_offset == sum_occupied
+        sum_occupied += occ
+    }
+    assert sum_occupied.to_u64() == vox.attrs.len()
+}

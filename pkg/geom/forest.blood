@@ -1,0 +1,122 @@
+namespace geom
+
+@overflow(wrap)
+priv fn hash_u32(x: u32) -> u32 {
+    let h = x ^ (x >> 16)
+    let h2 = h * 0x7FEB_352D
+    let h3 = h2 ^ (h2 >> 15)
+    let h4 = h3 * 0x846C_A68B
+    h4 ^ (h4 >> 16)
+}
+
+priv fn hash_f32_01(x: u32) -> f32 {
+    (hash_u32(x) & 0x00FF_FFFF).to_f32() / 16777216.0
+}
+
+/// Procedural conifer pine tree mesh (tapered trunk + multi-tier needle canopy cones).
+/// Pure deterministic Blood function — any agent can parameterize species without external 3D tools.
+pub fn gen_pine_tree(seed: u32, radial_segments: u32, tiers: u32) -> RawMesh {
+    let segs = if radial_segments < 5 { 5 } else { radial_segments }
+    let tier_n = if tiers < 2 { 2 } else { tiers }
+
+    let positions: Vec<core.Vec3> = []
+    let normals: Vec<core.Vec3> = []
+    let indices: Vec<u32> = []
+
+    let trunk_h: f32 = 3.5 + hash_f32_01(seed + 1) * 1.5
+    let r_bot: f32 = 0.28
+    let r_top: f32 = 0.14
+
+    // Trunk cylinder ring bottom (0..segs) and top (segs..2*segs)
+    for ring in 0..2 {
+        let y = if ring == 0 { 0.0 } else { trunk_h }
+        let rad = if ring == 0 { r_bot } else { r_top }
+        for s in 0..segs {
+            let angle = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(angle)
+            positions.push(core.vec3(cs * rad, y, sn * rad))
+            normals.push(core.vec3(cs, 0.0, sn))
+        }
+    }
+    for s in 0..segs {
+        let next = (s + 1) % segs
+        let b0 = s
+        let b1 = next
+        let t0 = segs + s
+        let t1 = segs + next
+        indices.push(b0)
+        indices.push(t0)
+        indices.push(b1)
+        indices.push(b1)
+        indices.push(t0)
+        indices.push(t1)
+    }
+
+    // Layered canopy tiers
+    let base_y = trunk_h * 0.55
+    let total_canopy_h: f32 = 7.5 + hash_f32_01(seed + 2) * 3.0
+    for tier in 0..tier_n {
+        let frac = tier.to_f32() / tier_n.to_f32()
+        let y0 = base_y + frac * total_canopy_h * 0.8
+        let h = (total_canopy_h / tier_n.to_f32()) * 1.35
+        let rad = (2.4 - frac * 1.65) * (0.9 + hash_f32_01(seed + 10 + tier) * 0.2)
+        let twist = hash_f32_01(seed + 50 + tier) * std.f32.TAU
+
+        let apex_idx = positions.len().to_u32()
+        positions.push(core.vec3(0.0, y0 + h, 0.0))
+        normals.push(core.vec3(0.0, 1.0, 0.0))
+
+        let rim_start = positions.len().to_u32()
+        for s in 0..segs {
+            let angle = twist + (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(angle)
+            let droop = hash_f32_01(seed + 100 + tier * 31 + s) * 0.18
+            positions.push(core.vec3(cs * rad, y0 - droop, sn * rad))
+            normals.push(core.vec3_normalize(core.vec3(cs, 0.45, sn)))
+        }
+        for s in 0..segs {
+            let next = (s + 1) % segs
+            indices.push(apex_idx)
+            indices.push(rim_start + next)
+            indices.push(rim_start + s)
+        }
+    }
+
+    RawMesh {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        two_sided: true,
+    }
+}
+
+/// Deterministic forest scatter into `core.InstanceStore` across an `area_size x area_size` patch.
+pub fn populate_procedural_forest(
+    mut store: core.InstanceStore,
+    tree_count: u64,
+    area_size: f32,
+    local_radius: f32,
+    seed: u32,
+) {
+    let half = area_size * 0.5
+    for i in 0..tree_count {
+        let base = seed + i.to_u32() * 7
+        let x = hash_f32_01(base + 1) * area_size - half
+        let z = -hash_f32_01(base + 2) * area_size - 2.0
+        let yaw = hash_f32_01(base + 3) * std.f32.TAU
+        let sy = 0.75 + hash_f32_01(base + 4) * 0.65
+        let sxz = 0.8 + hash_f32_01(base + 5) * 0.45
+        let rot = core.quat_from_axis_angle(core.vec3(0.0, 1.0, 0.0), yaw)
+        let _ = core.instance_store_spawn(
+            mut store,
+            core.vec3(x, 0.0, z),
+            rot,
+            core.vec3(sxz, sy, sxz),
+            local_radius,
+            0,
+            0,
+            0,
+            base,
+        )
+    }
+}

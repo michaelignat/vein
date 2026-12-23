@@ -1,0 +1,140 @@
+namespace geom
+
+/// Compact 8-byte sparse voxel attribute (packed RGBA albedo + extinction + oct normal).
+/// Stored densely per occupied voxel; indexed via `core.voxel_brick_attr_index`.
+@derive(Copy, Eq)
+pub struct VoxelAttr {
+    pub albedo_extinction: u32
+    pub packed_normal: u32
+}
+
+pub struct CookedVoxels {
+    pub bricks: Vec<core.VoxelBrickHeader>
+    pub attrs: Vec<VoxelAttr>
+}
+
+priv fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+/// Voxelizes a mesh into sparse 4x4x4 `VoxelBrickHeader` bricks for mid/far foliage rendering.
+/// Only non-empty bricks and occupied voxels consume memory.
+pub fn voxelize_mesh_to_bricks(mesh: RawMesh, voxel_size: f32) -> CookedVoxels {
+    let n_verts = mesh.positions.len()
+    let n_tris = mesh.indices.len() / 3
+    if n_verts == 0 || n_tris == 0 || voxel_size <= 1.0e-5 {
+        return CookedVoxels { bricks: [], attrs: [] }
+    }
+
+    let box_all = core.aabb_empty()
+    for i in 0..n_verts {
+        let p = mesh.positions[i]
+        box_all = core.aabb_union(box_all, core.Aabb { min: p, max: p })
+    }
+
+    let inv_vs = 1.0 / voxel_size
+    let gx_cells = std.f32.ceil((box_all.max.x - box_all.min.x) * inv_vs).to_u32() + 1
+    let gy_cells = std.f32.ceil((box_all.max.y - box_all.min.y) * inv_vs).to_u32() + 1
+    let gz_cells = std.f32.ceil((box_all.max.z - box_all.min.z) * inv_vs).to_u32() + 1
+
+    let bx_count = (gx_cells + 3) / 4
+    let by_count = (gy_cells + 3) / 4
+    let bz_count = (gz_cells + 3) / 4
+    let total_bricks = (bx_count * by_count * bz_count).to_u64()
+
+    let grid_lo: Vec<u32> = Vec.with_capacity(total_bricks)
+    let grid_hi: Vec<u32> = Vec.with_capacity(total_bricks)
+    for _ in 0..total_bricks {
+        grid_lo.push(0)
+        grid_hi.push(0)
+    }
+
+    // Rasterize each triangle's vertices, edge midpoints, and centroid into the 4x4x4 brick grid.
+    for t in 0..n_tris {
+        let p0 = mesh.positions[mesh.indices[t * 3].to_u64()]
+        let p1 = mesh.positions[mesh.indices[t * 3 + 1].to_u64()]
+        let p2 = mesh.positions[mesh.indices[t * 3 + 2].to_u64()]
+        let c = core.vec3(
+            (p0.x + p1.x + p2.x) * (1.0 / 3.0),
+            (p0.y + p1.y + p2.y) * (1.0 / 3.0),
+            (p0.z + p1.z + p2.z) * (1.0 / 3.0),
+        )
+        let m01 = core.vec3((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5, (p0.z + p1.z) * 0.5)
+        let m12 = core.vec3((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5, (p1.z + p2.z) * 0.5)
+        let m20 = core.vec3((p2.x + p0.x) * 0.5, (p2.y + p0.y) * 0.5, (p2.z + p0.z) * 0.5)
+
+        splat_point(p0, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(p1, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(p2, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(c, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(m01, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(m12, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+        splat_point(m20, box_all.min, inv_vs, bx_count, by_count, mut grid_lo, mut grid_hi)
+    }
+
+    let bricks: Vec<core.VoxelBrickHeader> = []
+    let attrs: Vec<VoxelAttr> = []
+    let brick_span = voxel_size * 4.0
+    let default_attr = VoxelAttr {
+        albedo_extinction: pack_rgba8(46, 89, 38, 220),
+        packed_normal: core.pack_normal_cone(core.vec3(0.0, 1.0, 0.0), 0.0) & 0x00FF_FFFF,
+    }
+
+    for bz in 0..bz_count {
+        for by in 0..by_count {
+            for bx in 0..bx_count {
+                let idx = (bx + by * bx_count + bz * bx_count * by_count).to_u64()
+                let lo = grid_lo[idx]
+                let hi = grid_hi[idx]
+                if lo == 0 && hi == 0 {
+                    continue
+                }
+                let attr_offset = attrs.len().to_u32()
+                let occupied = std.u32.popcount(lo) + std.u32.popcount(hi)
+                for _ in 0..occupied {
+                    attrs.push(default_attr)
+                }
+                bricks.push(core.VoxelBrickHeader {
+                    occupancy_lo: lo,
+                    occupancy_hi: hi,
+                    attribute_offset: attr_offset,
+                    flags: 0,
+                    origin_x: box_all.min.x + bx.to_f32() * brick_span,
+                    origin_y: box_all.min.y + by.to_f32() * brick_span,
+                    origin_z: box_all.min.z + bz.to_f32() * brick_span,
+                    voxel_size: voxel_size,
+                })
+            }
+        }
+    }
+
+    CookedVoxels { bricks: bricks, attrs: attrs }
+}
+
+priv fn splat_point(
+    p: core.Vec3,
+    origin: core.Vec3,
+    inv_vs: f32,
+    bx_count: u32,
+    by_count: u32,
+    mut grid_lo: Vec<u32>,
+    mut grid_hi: Vec<u32>,
+) {
+    let gx = std.f32.floor(std.f32.max(0.0, (p.x - origin.x) * inv_vs)).to_u32()
+    let gy = std.f32.floor(std.f32.max(0.0, (p.y - origin.y) * inv_vs)).to_u32()
+    let gz = std.f32.floor(std.f32.max(0.0, (p.z - origin.z) * inv_vs)).to_u32()
+
+    let bx = gx >> 2
+    let by = gy >> 2
+    let bz = gz >> 2
+    let b_idx = (bx + by * bx_count + bz * bx_count * by_count).to_u64()
+    if b_idx >= grid_lo.len() {
+        return
+    }
+    let bit = core.voxel_bit_index(gx & 3, gy & 3, gz & 3)
+    if bit < 32 {
+        grid_lo[b_idx] = grid_lo[b_idx] | (1 << bit)
+    } else {
+        grid_hi[b_idx] = grid_hi[b_idx] | (1 << (bit - 32))
+    }
+}

@@ -1,0 +1,143 @@
+namespace gpu
+
+@derive(Copy, Eq)
+pub enum BackendKind {
+    Sim
+    Metal3
+    Vulkan13
+}
+
+/// Hardware capabilities queried at device creation (supports 32/64 subgroup lanes
+/// and explicit fallback when mesh shaders are unavailable).
+@derive(Copy, Eq)
+pub struct DeviceCaps {
+    pub backend: BackendKind
+    pub supports_mesh_shaders: bool
+    pub subgroup_width: u32
+    pub max_mesh_verts: u32
+    pub max_mesh_tris: u32
+    pub reverse_z: bool
+}
+
+pub fn device_caps_apple_silicon() -> DeviceCaps {
+    DeviceCaps {
+        backend: .Metal3,
+        supports_mesh_shaders: true,
+        subgroup_width: 32,
+        max_mesh_verts: core.MESHLET_MAX_VERTS,
+        max_mesh_tris: core.MESHLET_MAX_TRIS,
+        reverse_z: true,
+    }
+}
+
+pub fn device_caps_vulkan_rtx() -> DeviceCaps {
+    DeviceCaps {
+        backend: .Vulkan13,
+        supports_mesh_shaders: true,
+        subgroup_width: 32,
+        max_mesh_verts: core.MESHLET_MAX_VERTS,
+        max_mesh_tris: core.MESHLET_MAX_TRIS,
+        reverse_z: true,
+    }
+}
+
+pub fn device_caps_vulkan_rdna_fallback() -> DeviceCaps {
+    DeviceCaps {
+        backend: .Vulkan13,
+        supports_mesh_shaders: false,
+        subgroup_width: 64,
+        max_mesh_verts: core.MESHLET_MAX_VERTS,
+        max_mesh_tris: core.MESHLET_MAX_TRIS,
+        reverse_z: true,
+    }
+}
+
+pub fn device_caps_sim() -> DeviceCaps {
+    DeviceCaps {
+        backend: .Sim,
+        supports_mesh_shaders: true,
+        subgroup_width: 32,
+        max_mesh_verts: core.MESHLET_MAX_VERTS,
+        max_mesh_tris: core.MESHLET_MAX_TRIS,
+        reverse_z: true,
+    }
+}
+
+/// Explicit resource access states used by the frame render graph to emit minimal barriers.
+@derive(Copy, Eq)
+pub enum ResourceState {
+    Undefined
+    CopyDst
+    ComputeRead
+    ComputeWrite
+    IndirectArg
+    MeshRead
+    DepthWrite
+    DepthRead
+    ColorWrite
+}
+
+pub fn resource_state_is_write(s: ResourceState) -> bool {
+    match s {
+        .CopyDst => true
+        .ComputeWrite => true
+        .DepthWrite => true
+        .ColorWrite => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PassKind {
+    Copy
+    ComputeCull
+    MeshVisibility
+    IndexedFallback
+    HiZReduce
+    ShadeVisibility
+}
+
+@derive(Copy, Eq)
+pub struct ResourceUse {
+    pub resource_id: u32
+    pub state: ResourceState
+}
+
+@derive(Copy, Eq)
+pub struct Barrier {
+    pub pass_index: u32
+    pub resource_id: u32
+    pub before: ResourceState
+    pub after: ResourceState
+}
+
+pub struct PassDesc {
+    pub name: str
+    pub kind: PassKind
+    pub uses: Vec<ResourceUse>
+}
+
+pub struct ResourceDesc {
+    pub id: u32
+    pub name: str
+    pub byte_size: u64
+    pub initial_state: ResourceState
+}
+
+@derive(std.Json)
+pub struct PassTelemetry {
+    pub name: str
+    pub gpu_ns: u64
+    pub barriers_before: u32
+}
+
+@derive(std.Json)
+pub struct FrameReport {
+    pub backend: str
+    pub mesh_shader_path: bool
+    pub pass_count: u32
+    pub barrier_count: u32
+    pub work_items: u32
+    pub visible_clusters: u32
+    pub total_gpu_ns: u64
+}

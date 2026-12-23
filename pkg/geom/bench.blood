@@ -1,0 +1,21 @@
+namespace geom
+
+pub fn bench_meshlet_build_pine(mut b: std.perf.Bencher) -> u64 {
+    let tree = gen_pine_tree(42, 16, 10)
+    let acc: u64 = 0
+    while b.step() {
+        let cooked = meshlet_build(tree, 0.01, 0.25, 0)
+        acc = acc.wrapping_add(cooked.clusters.len())
+    }
+    acc
+}
+
+pub fn bench_voxelize_pine(mut b: std.perf.Bencher) -> u64 {
+    let tree = gen_pine_tree(42, 16, 10)
+    let acc: u64 = 0
+    while b.step() {
+        let vox = voxelize_mesh_to_bricks(tree, 0.35)
+        acc = acc.wrapping_add(vox.attrs.len())
+    }
+    acc
+}

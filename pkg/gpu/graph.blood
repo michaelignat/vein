@@ -1,0 +1,138 @@
+namespace gpu
+
+/// Declarative per-frame render graph that tracks resource state transitions
+/// and emits minimal synchronization barriers for Metal 3 and Vulkan 1.3.
+pub struct RenderGraph {
+    pub resources: Vec<ResourceDesc>
+    pub passes: Vec<PassDesc>
+}
+
+pub struct CompiledGraph {
+    pub pass_count: u32
+    pub barriers: Vec<Barrier>
+    pub uses_mesh_shaders: bool
+}
+
+pub fn render_graph_new() -> RenderGraph {
+    RenderGraph {
+        resources: [],
+        passes: [],
+    }
+}
+
+pub fn render_graph_add_resource(
+    mut g: RenderGraph,
+    name: str,
+    byte_size: u64,
+    initial_state: ResourceState,
+) -> u32 {
+    let id = g.resources.len().to_u32()
+    g.resources.push(ResourceDesc {
+        id: id,
+        name: name.clone(),
+        byte_size: byte_size,
+        initial_state: initial_state,
+    })
+    id
+}
+
+pub fn render_graph_add_pass(mut g: RenderGraph, name: str, kind: PassKind, move uses: Vec<ResourceUse>) -> u32 {
+    let idx = g.passes.len().to_u32()
+    g.passes.push(PassDesc {
+        name: name.clone(),
+        kind: kind,
+        uses: move uses,
+    })
+    idx
+}
+
+/// Builds the standard Vein GPU-driven visibility pipeline graph:
+///   1. ComputeCull (writes visible_clusters + indirect_args)
+///   2. MeshVisibility (or IndexedFallback when mesh shaders unavailable)
+///   3. HiZReduce (min-reduction pyramid for Reverse-Z occlusion)
+///   4. ShadeVisibility (deferred material + hybrid GI resolve)
+pub fn build_visibility_frame_graph(caps: DeviceCaps) -> RenderGraph {
+    let g = render_graph_new()
+    let instances = render_graph_add_resource(mut g, "instances", 48 * 100000, .CopyDst)
+    let clusters = render_graph_add_resource(mut g, "clusters", 48 * 100000, .ComputeRead)
+    let visible = render_graph_add_resource(mut g, "visible_clusters", 8 * 100000, .Undefined)
+    let indirect = render_graph_add_resource(mut g, "indirect_args", 20, .Undefined)
+    let vis_buf = render_graph_add_resource(mut g, "visibility_buffer", 4 * 2560 * 1440, .Undefined)
+    let depth = render_graph_add_resource(mut g, "depth_d32f", 4 * 2560 * 1440, .Undefined)
+    let hiz = render_graph_add_resource(mut g, "hiz_pyramid", 4 * 2560 * 1440, .Undefined)
+    let color = render_graph_add_resource(mut g, "hdr_color", 8 * 2560 * 1440, .Undefined)
+
+    let _ = render_graph_add_pass(mut g, "cull_clusters", .ComputeCull, [
+        ResourceUse { resource_id: instances, state: .ComputeRead },
+        ResourceUse { resource_id: clusters, state: .ComputeRead },
+        ResourceUse { resource_id: visible, state: .ComputeWrite },
+        ResourceUse { resource_id: indirect, state: .ComputeWrite },
+    ])
+
+    let geom_kind: PassKind = if caps.supports_mesh_shaders { .MeshVisibility } else { .IndexedFallback }
+    let geom_name = if caps.supports_mesh_shaders { "vis_meshlet" } else { "vis_indexed_fallback" }
+    let _ = render_graph_add_pass(mut g, geom_name, geom_kind, [
+        ResourceUse { resource_id: instances, state: .MeshRead },
+        ResourceUse { resource_id: clusters, state: .MeshRead },
+        ResourceUse { resource_id: visible, state: .MeshRead },
+        ResourceUse { resource_id: indirect, state: .IndirectArg },
+        ResourceUse { resource_id: vis_buf, state: .ColorWrite },
+        ResourceUse { resource_id: depth, state: .DepthWrite },
+    ])
+
+    let _ = render_graph_add_pass(mut g, "hiz_reduce_min", .HiZReduce, [
+        ResourceUse { resource_id: depth, state: .DepthRead },
+        ResourceUse { resource_id: hiz, state: .ComputeWrite },
+    ])
+
+    let _ = render_graph_add_pass(mut g, "shade_visibility", .ShadeVisibility, [
+        ResourceUse { resource_id: vis_buf, state: .ComputeRead },
+        ResourceUse { resource_id: hiz, state: .ComputeRead },
+        ResourceUse { resource_id: color, state: .ColorWrite },
+    ])
+
+    g
+}
+
+/// Compiles the render graph, emitting a barrier whenever a resource changes state
+/// or has a write-after-write hazard.
+pub fn render_graph_compile(g: RenderGraph) -> CompiledGraph {
+    let n_res = g.resources.len()
+    let states: Vec<ResourceState> = Vec.with_capacity(n_res)
+    for i in 0..n_res {
+        states.push(g.resources[i].initial_state)
+    }
+
+    let barriers: Vec<Barrier> = []
+    let uses_mesh = false
+
+    for p_idx in 0..g.passes.len() {
+        if g.passes[p_idx].kind == .MeshVisibility {
+            uses_mesh = true
+        }
+        let u_len = g.passes[p_idx].uses.len()
+        for u_idx in 0..u_len {
+            let u = g.passes[p_idx].uses[u_idx]
+            let r_i = u.resource_id.to_u64()
+            if r_i < states.len() {
+                let prev = states[r_i]
+                let needs_barrier = prev != u.state || (resource_state_is_write(prev) && resource_state_is_write(u.state))
+                if needs_barrier {
+                    barriers.push(Barrier {
+                        pass_index: p_idx.to_u32(),
+                        resource_id: u.resource_id,
+                        before: prev,
+                        after: u.state,
+                    })
+                    states[r_i] = u.state
+                }
+            }
+        }
+    }
+
+    CompiledGraph {
+        pass_count: g.passes.len().to_u32(),
+        barriers: barriers,
+        uses_mesh_shaders: uses_mesh,
+    }
+}

@@ -1,0 +1,92 @@
+namespace gpu
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cull_zero_alloc(
+    f: core.Frustum,
+    cam: core.Vec3,
+    lod_scale: f32,
+    instances: [core.InstanceGpu],
+    clusters: [core.ClusterHeader],
+    items: [CullWorkItem],
+    mut out: Vec<VisibleCluster>,
+) -> u32 {
+    sim_cull_clusters(f, cam, lod_scale, instances, clusters, items, mut out)
+}
+
+test "visibility render graph selects mesh shaders on Apple Silicon/RTX and fallback on RDNA without mesh" {
+    let g_metal = build_visibility_frame_graph(device_caps_apple_silicon())
+    let c_metal = render_graph_compile(g_metal)
+    assert c_metal.pass_count == 4
+    assert c_metal.uses_mesh_shaders
+    assert c_metal.barriers.len() > 0
+
+    let g_fb = build_visibility_frame_graph(device_caps_vulkan_rdna_fallback())
+    let c_fb = render_graph_compile(g_fb)
+    assert c_fb.pass_count == 4
+    assert !c_fb.uses_mesh_shaders
+}
+
+test "sim_cull_clusters enforces frustum, normal cone, two-sided foliage, and CLOD DAG cut with zero allocs" {
+    let view = core.mat4_look_at_rh(core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, -1.0), core.vec3(0.0, 1.0, 0.0))
+    let proj = core.mat4_perspective_rh_rev_z(std.f32.HALF_PI, 1.0, 0.5, 500.0)
+    let frustum = core.frustum_from_vp_rev_z(core.mat4_mul(proj, view))
+    let (rxy, rzw) = core.pack_quat_snorm16(core.quat_identity())
+
+    let instances: Vec<core.InstanceGpu> = [
+        core.InstanceGpu {
+            pos_x: 0.0, pos_y: 0.0, pos_z: -20.0, asset_id: 0,
+            rot_xy: rxy, rot_zw: rzw, material_id: 0, flags: 0,
+            scale_x: 1.0, scale_y: 1.0, scale_z: 1.0, variation_seed: 1,
+        },
+        core.InstanceGpu {
+            pos_x: 0.0, pos_y: 0.0, pos_z: 30.0, asset_id: 0, // behind camera
+            rot_xy: rxy, rot_zw: rzw, material_id: 0, flags: 0,
+            scale_x: 1.0, scale_y: 1.0, scale_z: 1.0, variation_seed: 2,
+        },
+    ]
+
+    // Cluster 0: front-facing, matches LOD cut at dist ~19, lod_scale 100 => threshold ~0.19
+    // Cluster 1: back-facing (normal points -Z away from camera at origin) -> culled by normal cone
+    // Cluster 2: two-sided foliage (NORMAL_CONE_DISABLED) -> survives even facing away
+    // Cluster 3: too coarse (lod_error > threshold) -> culled by CLOD cut
+    let clusters: Vec<core.ClusterHeader> = [
+        core.ClusterHeader {
+            center_x: 0.0, center_y: 0.0, center_z: 0.0, radius: 1.0,
+            normal_cone: core.pack_normal_cone(core.vec3(0.0, 0.0, 1.0), 0.1),
+            lod_error: 0.05, parent_error: 0.5, group_id: 0,
+            vertex_offset: 0, triangle_offset: 0, counts: core.pack_cluster_counts(64, 124), generating_group_id: 0,
+        },
+        core.ClusterHeader {
+            center_x: 0.0, center_y: 0.0, center_z: 0.0, radius: 1.0,
+            normal_cone: core.pack_normal_cone(core.vec3(0.0, 0.0, -1.0), 0.2),
+            lod_error: 0.05, parent_error: 0.5, group_id: 0,
+            vertex_offset: 0, triangle_offset: 0, counts: core.pack_cluster_counts(64, 124), generating_group_id: 0,
+        },
+        core.ClusterHeader {
+            center_x: 0.0, center_y: 0.0, center_z: 0.0, radius: 1.0,
+            normal_cone: core.NORMAL_CONE_DISABLED,
+            lod_error: 0.05, parent_error: 0.5, group_id: 0,
+            vertex_offset: 0, triangle_offset: 0, counts: core.pack_cluster_counts(64, 124), generating_group_id: 0,
+        },
+        core.ClusterHeader {
+            center_x: 0.0, center_y: 0.0, center_z: 0.0, radius: 1.0,
+            normal_cone: core.NORMAL_CONE_DISABLED,
+            lod_error: 0.4, parent_error: 1.0, group_id: 1,
+            vertex_offset: 0, triangle_offset: 0, counts: core.pack_cluster_counts(64, 124), generating_group_id: 0,
+        },
+    ]
+
+    let work: Vec<CullWorkItem> = [
+        CullWorkItem { instance_index: 0, cluster_index: 0 },
+        CullWorkItem { instance_index: 0, cluster_index: 1 },
+        CullWorkItem { instance_index: 0, cluster_index: 2 },
+        CullWorkItem { instance_index: 0, cluster_index: 3 },
+        CullWorkItem { instance_index: 1, cluster_index: 0 },
+    ]
+
+    let out: Vec<VisibleCluster> = Vec.with_capacity(8)
+    let count = sim_cull_zero_alloc(frustum, core.vec3_zero(), 100.0, instances, clusters, work, mut out)
+    assert count == 2
+    assert out[0].cluster_index == 0
+    assert out[1].cluster_index == 2
+}

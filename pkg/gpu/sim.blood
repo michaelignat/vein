@@ -1,0 +1,112 @@
+namespace gpu
+
+/// Mirrors shaders/cull_clusters.slang exactly on CPU for headless deterministic testing.
+@derive(Copy, Eq)
+pub struct CullWorkItem {
+    pub instance_index: u32
+    pub cluster_index: u32
+}
+
+@derive(Copy, Eq)
+pub struct VisibleCluster {
+    pub instance_index: u32
+    pub cluster_index: u32
+}
+
+/// Executes the exact same frustum + normal-cone + CLOD DAG cut predicate as
+/// `shaders/cull_clusters.slang` over packed `InstanceGpu` + `ClusterHeader` arrays.
+pub fn sim_cull_clusters(
+    frustum: core.Frustum,
+    camera_pos: core.Vec3,
+    lod_scale: f32,
+    instances: [core.InstanceGpu],
+    clusters: [core.ClusterHeader],
+    work_items: [CullWorkItem],
+    mut out_visible: Vec<VisibleCluster>,
+) -> u32 {
+    out_visible.clear()
+    let safe_lod_scale = std.f32.max(lod_scale, 1.0e-4)
+
+    for i in 0..work_items.len() {
+        let item = work_items[i]
+        let inst = instances[item.instance_index.to_u64()]
+        let cl = clusters[item.cluster_index.to_u64()]
+
+        let q = core.unpack_quat_snorm16(inst.rot_xy, inst.rot_zw)
+        let scaled_center = core.vec3(
+            cl.center_x * inst.scale_x,
+            cl.center_y * inst.scale_y,
+            cl.center_z * inst.scale_z,
+        )
+        let world_center = core.vec3_add(
+            core.quat_rotate_vec3(q, scaled_center),
+            core.vec3(inst.pos_x, inst.pos_y, inst.pos_z),
+        )
+        let max_scale = std.f32.max(
+            std.f32.abs(inst.scale_x),
+            std.f32.max(std.f32.abs(inst.scale_y), std.f32.abs(inst.scale_z)),
+        )
+        let world_radius = cl.radius * max_scale
+
+        let sphere = core.Sphere {
+            cx: world_center.x,
+            cy: world_center.y,
+            cz: world_center.z,
+            r: world_radius,
+        }
+        if !core.frustum_contains_sphere(frustum, sphere) {
+            continue
+        }
+
+        // Normal cone backface cull (skipped for two-sided foliage).
+        if cl.normal_cone != core.NORMAL_CONE_DISABLED {
+            let (axis, cutoff) = core.unpack_normal_cone(cl.normal_cone)
+            if cutoff < 0.999 {
+                let world_axis = core.vec3_normalize(core.quat_rotate_vec3(q, axis))
+                let view_vec = core.vec3_sub(world_center, camera_pos)
+                let dist = std.f32.max(core.vec3_len(view_vec), 1.0e-5)
+                if core.vec3_dot(view_vec, world_axis) >= cutoff * dist + world_radius {
+                    continue
+                }
+            }
+        }
+
+        // CLOD DAG cut test: render iff scaledLodError <= threshold < scaledParentError.
+        let dist_to_cam = std.f32.max(core.vec3_len(core.vec3_sub(world_center, camera_pos)) - world_radius, 0.1)
+        let threshold = dist_to_cam / safe_lod_scale
+        let scaled_lod_err = cl.lod_error * max_scale
+        let scaled_parent_err = cl.parent_error * max_scale
+        if !(scaled_lod_err <= threshold && threshold < scaled_parent_err) {
+            continue
+        }
+
+        out_visible.push(VisibleCluster {
+            instance_index: item.instance_index,
+            cluster_index: item.cluster_index,
+        })
+    }
+
+    out_visible.len().to_u32()
+}
+
+pub fn sim_execute_frame_report(
+    caps: DeviceCaps,
+    compiled: CompiledGraph,
+    work_items: u32,
+    visible_clusters: u32,
+) -> FrameReport {
+    let backend_name = match caps.backend {
+        .Sim => "sim"
+        .Metal3 => "metal3"
+        .Vulkan13 => "vulkan13"
+    }
+    FrameReport {
+        backend: backend_name,
+        mesh_shader_path: compiled.uses_mesh_shaders,
+        pass_count: compiled.pass_count,
+        barrier_count: compiled.barriers.len().to_u32(),
+        work_items: work_items,
+        visible_clusters: visible_clusters,
+        total_gpu_ns: 0,
+    }
+}

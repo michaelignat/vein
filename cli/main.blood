@@ -1,23 +1,22 @@
 namespace cli
 
+@derive(std.Json)
+priv struct BakeReport {
+    asset: str
+    raw_triangles: u64
+    cluster_count: u64
+    cluster_vertices: u64
+    voxel_bricks: u64
+    occupied_voxels: u64
+    cluster_gpu_bytes: u64
+    voxel_gpu_bytes: u64
+    bake_ns: u64
+}
+
 priv fn run_sim_forest() -> str {
     let n: u64 = 100000
     let s = core.instance_store_new(n)
-    for i in 0..n {
-        let gx = (i % 400).to_f32() * 2.5 - 500.0
-        let gz = -((i / 400).to_f32() * 2.5) - 2.0
-        let _ = core.instance_store_spawn(
-            mut s,
-            core.vec3(gx, 0.0, gz),
-            core.quat_identity(),
-            core.vec3(1.0, 1.0, 1.0),
-            2.0,
-            (i & 7).to_u32(),
-            (i & 3).to_u32(),
-            0,
-            i.to_u32(),
-        )
-    }
+    geom.populate_procedural_forest(mut s, n, 1000.0, 2.5, 1337)
 
     let view = core.mat4_look_at_rh(
         core.vec3(0.0, 10.0, 0.0),
@@ -55,13 +54,93 @@ priv fn run_sim_forest() -> str {
     core.frame_metrics_to_json(m)
 }
 
+priv fn run_bake_forest() -> str {
+    let t0 = std.perf.now_ns()
+    let tree = geom.gen_pine_tree(42, 16, 10)
+    let raw_tris = tree.indices.len() / 3
+    let cooked = geom.meshlet_build(tree, 0.01, 0.25, 0)
+    let vox = geom.voxelize_mesh_to_bricks(tree, 0.35)
+    let t1 = std.perf.now_ns()
+
+    let cluster_bytes = cooked.clusters.len() * core.CLUSTER_HEADER_STRIDE +
+        cooked.vertices.len() * 16 +
+        cooked.packed_triangles.len() * 4
+    let voxel_bytes = vox.bricks.len() * core.VOXEL_BRICK_HEADER_STRIDE +
+        vox.attrs.len() * 8
+
+    let r = BakeReport {
+        asset: "pine-conifer-lod0",
+        raw_triangles: raw_tris,
+        cluster_count: cooked.clusters.len(),
+        cluster_vertices: cooked.vertices.len(),
+        voxel_bricks: vox.bricks.len(),
+        occupied_voxels: vox.attrs.len(),
+        cluster_gpu_bytes: cluster_bytes,
+        voxel_gpu_bytes: voxel_bytes,
+        bake_ns: t1 - t0,
+    }
+    std.json.encode(r)
+}
+
+priv fn run_sim_frame() -> str {
+    let caps = gpu.device_caps_apple_silicon()
+    let graph = gpu.build_visibility_frame_graph(caps)
+    let compiled = gpu.render_graph_compile(graph)
+
+    let tree = geom.gen_pine_tree(42, 12, 6)
+    let cooked = geom.meshlet_build(tree, 0.01, 100.0, 0)
+
+    let n_trees: u64 = 1000
+    let store = core.instance_store_new(n_trees)
+    geom.populate_procedural_forest(mut store, n_trees, 250.0, cooked.bounds.r, 99)
+
+    let instances: Vec<core.InstanceGpu> = Vec.with_capacity(n_trees)
+    let work: Vec<gpu.CullWorkItem> = Vec.with_capacity(n_trees * cooked.clusters.len())
+    for i in 0..n_trees {
+        instances.push(core.InstanceGpu {
+            pos_x: store.rows.pos_x[i],
+            pos_y: store.rows.pos_y[i],
+            pos_z: store.rows.pos_z[i],
+            asset_id: store.rows.asset_id[i],
+            rot_xy: store.rows.rot_xy[i],
+            rot_zw: store.rows.rot_zw[i],
+            material_id: store.rows.material_id[i],
+            flags: store.rows.flags[i],
+            scale_x: store.rows.scale_x[i],
+            scale_y: store.rows.scale_y[i],
+            scale_z: store.rows.scale_z[i],
+            variation_seed: store.rows.variation_seed[i],
+        })
+        for c in 0..cooked.clusters.len() {
+            work.push(gpu.CullWorkItem {
+                instance_index: i.to_u32(),
+                cluster_index: c.to_u32(),
+            })
+        }
+    }
+
+    let cam = core.vec3(0.0, 8.0, 0.0)
+    let view = core.mat4_look_at_rh(cam, core.vec3(0.0, 6.0, -10.0), core.vec3(0.0, 1.0, 0.0))
+    let proj = core.mat4_perspective_rh_rev_z(std.f32.HALF_PI, 16.0 / 9.0, 0.5, 400.0)
+    let frustum = core.frustum_from_vp_rev_z(core.mat4_mul(proj, view))
+
+    let visible: Vec<gpu.VisibleCluster> = Vec.with_capacity(work.len())
+    let vis_count = gpu.sim_cull_clusters(frustum, cam, 500.0, instances, cooked.clusters, work, mut visible)
+    let report = gpu.sim_execute_frame_report(caps, compiled, work.len().to_u32(), vis_count)
+    std.json.encode(report)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let out = if args.len() > 0 && args[0] == "sim-forest" {
             "${run_sim_forest()}\n"
+        } else if args.len() > 0 && args[0] == "bake-forest" {
+            "${run_bake_forest()}\n"
+        } else if args.len() > 0 && args[0] == "sim-frame" {
+            "${run_sim_frame()}\n"
         } else {
-            "vein 0.1.0\n"
+            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame)\n"
         }
         try {
             std.sys.Stdio.write_out(out)?
