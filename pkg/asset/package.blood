@@ -1,0 +1,8 @@
+Package {
+    name: "asset"
+    caps: []
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "geom" }
+    ]
+}

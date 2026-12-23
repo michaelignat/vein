@@ -10,7 +10,7 @@ struct HiZUniforms {
 
 [[vk::binding(0, 0)]] ConstantBuffer<HiZUniforms> uHiZ;
 [[vk::binding(1, 0)]] Texture2D<float> gSrcDepth;
-[[vk::binding(2, 0)]] RWTexture2D<float> gDstDepth;
+[[vk::binding(2, 0)]] [format("r32f")] RWTexture2D<float> gDstDepth;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]

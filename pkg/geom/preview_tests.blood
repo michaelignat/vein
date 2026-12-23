@@ -405,6 +405,111 @@ test "shadow map guards NaN bounds, clips oversized terrain focus, and attenuate
     assert preview_f_schlick_roughness(0.02, 0.030, 0.90) < 0.12
 }
 
+test "AgX tonemapping preserves monotonic luminance and keeps pine greens emerald without yellow shift" {
+    // Monotonicity on neutral HDR ramp from 0.0 to 20.0.
+    let samples: [f32; 11] = [0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 20.0]
+    let prev_l: f32 = -1.0
+    for i in 0u64..11u64 {
+        let v = samples[i]
+        let mapped = preview_agx_tonemap(core.vec3(v, v, v))
+        let lum = 0.2126 * mapped.x + 0.7152 * mapped.y + 0.0722 * mapped.z
+        assert lum >= prev_l
+        assert mapped.x >= 0.0 && mapped.x <= 1.0
+        assert mapped.y >= 0.0 && mapped.y <= 1.0
+        assert mapped.z >= 0.0 && mapped.z <= 1.0
+        // Neutral greys must remain achromatic (no channel tinting).
+        assert std.f32.abs(mapped.x - mapped.y) < 0.01
+        assert std.f32.abs(mapped.y - mapped.z) < 0.01
+        prev_l = lum
+    }
+    let black = preview_agx_tonemap(core.vec3(0.0, 0.0, 0.0))
+    assert black.x < 0.002 && black.y < 0.002 && black.z < 0.002
+    let mid = preview_agx_tonemap(core.vec3(0.18, 0.18, 0.18))
+    assert mid.y > 0.15 && mid.y < 0.30
+    let high = preview_agx_tonemap(core.vec3(16.0, 16.0, 16.0))
+    assert high.y > 0.90 && high.y <= 1.0
+
+    // Saturated sunlit pine green must remain natural emerald (G dominant, no red-heavy yellow inversion).
+    let pine_mid = preview_agx_tonemap(core.vec3(0.08, 0.65, 0.06))
+    let pine_bright = preview_agx_tonemap(core.vec3(0.24, 2.40, 0.18))
+    let pine_hot = preview_agx_tonemap(core.vec3(0.55, 5.50, 0.42))
+    assert pine_mid.y > pine_mid.x * 2.5
+    assert pine_bright.y > pine_bright.x * 2.0
+    assert pine_hot.y > pine_hot.x * 1.35
+    // Red should stay close to blue rather than surging ahead into yellow.
+    assert pine_bright.x - pine_bright.z < 0.12
+    assert pine_hot.x - pine_hot.z < 0.15
+}
+
+test "micro-normal bump perturbation adds tactile surface relief across bark, rock, moss, and duff" {
+    let base_n = core.vec3(0.0, 1.0, 0.0)
+    // Tangential projection + slope clamp keeps perturbed normals unit-length and upper-hemisphere.
+    let bumped = preview_perturb_normal(base_n, core.vec3(12.0, 50.0, -8.0), 0.025)
+    assert std.f32.abs(core.vec3_len(bumped) - 1.0) < 1.0e-4
+    assert bumped.y > 0.65
+    assert bumped.x < -0.15 && bumped.z > 0.10
+
+    // Extreme seam gradient is safely clamped (never NaN or inverted).
+    let extreme = preview_perturb_normal(base_n, core.vec3(1.0e5, 0.0, -1.0e5), 0.05)
+    assert std.f32.abs(core.vec3_len(extreme) - 1.0) < 1.0e-4
+    assert extreme.y > 0.70
+
+    // Flat moss and duff quads lit from a low raking angle must exhibit crisp micro-normal relief.
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.0, 2.6),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.8,
+    }
+    let raking = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.88, 0.22, 0.42)),
+        sun_color: core.vec3(3.0, 2.7, 2.3),
+        sky_color: core.vec3(0.35, 0.55, 0.85),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+    let moss_img = render_raw_mesh_preview(preview_test_tinted_quad(core.MAT_MOSS, 72u8, 108u8, 48u8, 240u8), cam, raking, w, h)
+    let duff_img = render_raw_mesh_preview(preview_test_tinted_quad(core.MAT_TERRAIN, 88u8, 72u8, 52u8, 240u8), cam, raking, w, h)
+    assert preview_test_center_luma_span(moss_img, w) >= 12u8
+    assert preview_test_center_luma_span(duff_img, w) >= 8u8
+}
+
+test "negative-scale instance preserves front-facing winding and NaN triangle is rejected safely" {
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let quad = preview_test_quad_mesh(core.MAT_ROCK, false)
+    let meshes: Vec<RawMesh> = [quad]
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 0.0, 3.0),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.8,
+    }
+    let light = preview_test_light()
+    let fog = core.vec3(0.32, 0.42, 0.54)
+
+    let empty_inst: Vec<PreviewInstance> = []
+    let bg = render_scene_preview(meshes, empty_inst, cam, light, fog, -2.0, w, h)
+    let flipped: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(-1.0, 1.0, 1.0) },
+    ]
+    let flipped_img = render_scene_preview(meshes, flipped, cam, light, fog, -2.0, w, h)
+    assert preview_test_count_diff_pixels(flipped_img, bg) > 200u64
+
+    // A triangle containing NaN coordinates must be cleanly rejected without panicking.
+    let nan_val = 0.0 / 0.0
+    let nan_mesh = RawMesh {
+        positions: [core.vec3(nan_val, 0.0, 0.0), core.vec3(1.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0)],
+        normals: [core.vec3(0.0, 0.0, 1.0), core.vec3(0.0, 0.0, 1.0), core.vec3(0.0, 0.0, 1.0)],
+        tint_ao: [core.pack_tint_ao(128u8, 128u8, 128u8, 255u8), core.pack_tint_ao(128u8, 128u8, 128u8, 255u8), core.pack_tint_ao(128u8, 128u8, 128u8, 255u8)],
+        material_wind: [core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8)],
+        indices: [0u32, 1u32, 2u32],
+        two_sided: false,
+    }
+    let nan_img = render_raw_mesh_preview(nan_mesh, cam, light, w, h)
+    assert nan_img.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(nan_img)
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

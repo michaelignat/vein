@@ -1,0 +1,267 @@
+namespace gpu_native
+
+// C23 FFI bridge to native/gpu/vein_metal.m (macOS Metal 3) and
+// native/gpu/vein_vulkan.c (Linux Vulkan 1.3), matching native/gpu/vein_gpu_abi.h.
+
+pub const NATIVE_BACKEND_SIM: u32 = 0u32
+pub const NATIVE_BACKEND_METAL3: u32 = 1u32
+pub const NATIVE_BACKEND_VULKAN13: u32 = 2u32
+
+pub const NATIVE_DEBUG_SHADED: u32 = 0u32
+pub const NATIVE_DEBUG_CLUSTER_ID: u32 = 1u32
+pub const NATIVE_DEBUG_LOD_LEVEL: u32 = 2u32
+pub const NATIVE_DEBUG_DEPTH: u32 = 3u32
+pub const NATIVE_DEBUG_NORMALS: u32 = 4u32
+pub const NATIVE_DEBUG_VERTEX_AO: u32 = 5u32
+
+/// Opaque native GPU device handle (`VeinGpuDevice *`).
+@repr(C)
+@derive(Copy)
+pub struct NativeGpuDevice {
+    _opaque: u8
+}
+
+/// Opaque uploaded GPU scene handle (`VeinGpuScene *`).
+@repr(C)
+@derive(Copy)
+pub struct NativeGpuScene {
+    _opaque: u8
+}
+
+/// Matches `VeinDeviceCaps` in `native/gpu/vein_gpu_abi.h` (152 bytes).
+@repr(C)
+@derive(Eq)
+pub struct NativeDeviceCaps {
+    pub backend: u32
+    pub supports_mesh_shaders: u32
+    pub subgroup_width: u32
+    pub max_mesh_verts: u32
+    pub max_mesh_tris: u32
+    pub reverse_z: u32
+    pub device_name: [u8; 128]
+}
+
+/// Matches `VeinFrameTimings` in `native/gpu/vein_gpu_abi.h` (40 bytes).
+@repr(C)
+@derive(Copy, Eq)
+pub struct NativeFrameTimings {
+    pub cull_gpu_ns: u64
+    pub vis_gpu_ns: u64
+    pub hiz_gpu_ns: u64
+    pub shade_gpu_ns: u64
+    pub visible_clusters: u32
+    pub pad0: u32
+}
+
+/// Matches `VeinCamera` in `native/gpu/vein_gpu_abi.h` (336 bytes).
+@repr(C)
+@derive(Eq)
+pub struct NativeCamera {
+    pub view: [f32; 16]
+    pub view_proj: [f32; 16]
+    pub frustum_planes: [f32; 24]
+    pub camera_pos_and_lod_scale: [f32; 4]
+    pub proj_params: [f32; 4]
+    pub sun_dir_and_intensity: [f32; 4]
+    pub sky_color_and_ambient: [f32; 4]
+    pub enable_hiz: u32
+    pub time_sec: f32
+    pub pad0: u32
+    pub pad1: u32
+    pub wind_dir: [f32; 3]
+    pub wind_strength: f32
+    pub fog_color: [f32; 3]
+    pub ground_y: f32
+}
+
+/// Matches `VeinShaderBlob` in `native/gpu/vein_gpu_abi.h` (16 bytes).
+@repr(C)
+@derive(Copy)
+pub struct NativeShaderBlob {
+    pub data: std.ffi.Ptr<u8>
+    pub size: std.ffi.CSize
+}
+
+/// Matches `VeinShaderBundleDesc` in `native/gpu/vein_gpu_abi.h` (112 bytes).
+@repr(C)
+pub struct NativeShaderBundleDesc {
+    pub cull_clusters: NativeShaderBlob
+    pub vis_mesh: NativeShaderBlob
+    pub vis_frag: NativeShaderBlob
+    pub hiz_reduce: NativeShaderBlob
+    pub shade_visibility: NativeShaderBlob
+    pub synth_pbr_compute: NativeShaderBlob
+    pub shadow_mesh: NativeShaderBlob
+}
+
+/// Matches `VeinSceneUploadDesc` in `native/gpu/vein_gpu_abi.h` (80 bytes).
+@repr(C)
+pub struct NativeSceneUploadDesc {
+    pub instances: std.ffi.Ptr<u8>
+    pub instance_count: u32
+    pub clusters: std.ffi.Ptr<u8>
+    pub cluster_count: u32
+    pub work_items: std.ffi.Ptr<u8>
+    pub work_item_count: u32
+    pub vertices: std.ffi.Ptr<u8>
+    pub vertex_count: u32
+    pub triangles: std.ffi.Ptr<u32>
+    pub triangle_count: u32
+    pub max_visible_clusters: u32
+}
+
+pub extern service VeinGpuFfi {
+    fn create(mut out_caps: NativeDeviceCaps) -> Option<std.ffi.MutPtr<NativeGpuDevice>> = "vein_gpu_create";
+    fn destroy(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>) = "vein_gpu_destroy";
+    fn query_caps(dev: Option<std.ffi.Ptr<NativeGpuDevice>>, mut out_caps: NativeDeviceCaps) -> i32 = "vein_gpu_query_caps";
+    fn load_shaders(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, bundle: NativeShaderBundleDesc) -> i32 = "vein_gpu_load_shaders";
+    fn upload_scene(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, desc: NativeSceneUploadDesc) -> Option<std.ffi.MutPtr<NativeGpuScene>> = "vein_gpu_upload_scene";
+    fn destroy_scene(dev: Option<std.ffi.MutPtr<NativeGpuDevice>>, scene: Option<std.ffi.MutPtr<NativeGpuScene>>) = "vein_gpu_destroy_scene";
+    fn render_headless(
+        dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+        scene: Option<std.ffi.Ptr<NativeGpuScene>>,
+        camera: NativeCamera,
+        width: u32,
+        height: u32,
+        debug_view: u32,
+        @ptr mut out_rgba8: [u8],
+        mut out_timings: NativeFrameTimings,
+    ) -> i32 = "vein_gpu_render_headless";
+}
+
+pub fn native_device_caps_empty() -> NativeDeviceCaps {
+    NativeDeviceCaps {
+        backend: NATIVE_BACKEND_SIM,
+        supports_mesh_shaders: 0u32,
+        subgroup_width: 0u32,
+        max_mesh_verts: 0u32,
+        max_mesh_tris: 0u32,
+        reverse_z: 0u32,
+        device_name: [0u8; 128],
+    }
+}
+
+pub fn native_frame_timings_empty() -> NativeFrameTimings {
+    NativeFrameTimings {
+        cull_gpu_ns: 0u64,
+        vis_gpu_ns: 0u64,
+        hiz_gpu_ns: 0u64,
+        shade_gpu_ns: 0u64,
+        visible_clusters: 0u32,
+        pad0: 0u32,
+    }
+}
+
+pub fn native_camera_empty() -> NativeCamera {
+    NativeCamera {
+        view: [0.0; 16],
+        view_proj: [0.0; 16],
+        frustum_planes: [0.0; 24],
+        camera_pos_and_lod_scale: [0.0; 4],
+        proj_params: [0.0; 4],
+        sun_dir_and_intensity: [0.0; 4],
+        sky_color_and_ambient: [0.0; 4],
+        enable_hiz: 0u32,
+        time_sec: 0.0,
+        pad0: 0u32,
+        pad1: 0u32,
+        wind_dir: [0.0; 3],
+        wind_strength: 0.0,
+        fog_color: [0.0; 3],
+        ground_y: 0.0,
+    }
+}
+
+pub fn native_shader_blob_empty() -> NativeShaderBlob {
+    NativeShaderBlob {
+        data: std.ffi.Ptr.null(),
+        size: std.ffi.CSize.from_u64(0u64),
+    }
+}
+
+pub fn native_shader_bundle_empty() -> NativeShaderBundleDesc {
+    let empty = native_shader_blob_empty()
+    NativeShaderBundleDesc {
+        cull_clusters: empty,
+        vis_mesh: empty,
+        vis_frag: empty,
+        hiz_reduce: empty,
+        shade_visibility: empty,
+        synth_pbr_compute: empty,
+        shadow_mesh: empty,
+    }
+}
+
+pub fn native_scene_upload_empty() -> NativeSceneUploadDesc {
+    NativeSceneUploadDesc {
+        instances: std.ffi.Ptr.null(),
+        instance_count: 0u32,
+        clusters: std.ffi.Ptr.null(),
+        cluster_count: 0u32,
+        work_items: std.ffi.Ptr.null(),
+        work_item_count: 0u32,
+        vertices: std.ffi.Ptr.null(),
+        vertex_count: 0u32,
+        triangles: std.ffi.Ptr.null(),
+        triangle_count: 0u32,
+        max_visible_clusters: 0u32,
+    }
+}
+
+/// Bounds-checked wrapper around `VeinGpuFfi.render_headless` that rejects zero/overflowing
+/// dimensions or undersized `out_rgba8` slices with `-1i32` before calling into C.
+pub fn render_headless_checked(
+    dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+    scene: Option<std.ffi.Ptr<NativeGpuScene>>,
+    camera: NativeCamera,
+    width: u32,
+    height: u32,
+    debug_view: u32,
+    mut out_rgba8: [u8],
+    mut out_timings: NativeFrameTimings,
+) -> i32 needs { VeinGpuFfi } {
+    let pixels = width.to_u64() * height.to_u64()
+    if width == 0u32 || height == 0u32 || pixels > (0xFFFF_FFFF_FFFF_FFFFu64 / 4u64) {
+        return -1i32
+    }
+    if out_rgba8.len() < pixels * 4u64 {
+        return -1i32
+    }
+    VeinGpuFfi.render_headless(dev, scene, camera, width, height, debug_view, mut out_rgba8, mut out_timings)
+}
+
+/// Probes the host for a live Metal 3 (macOS) or Vulkan 1.3 (Linux) GPU device,
+/// returning its reported capabilities or `.None` when no hardware GPU is available.
+pub fn probe_hardware_gpu() -> Option<NativeDeviceCaps> needs { VeinGpuFfi } {
+    let caps = native_device_caps_empty()
+    let .Some(dev) = VeinGpuFfi.create(mut caps) else {
+        return .None
+    }
+    let queried = native_device_caps_empty()
+    let rc = VeinGpuFfi.query_caps(.Some(std.ffi.Ptr.as_const(dev)), mut queried)
+    VeinGpuFfi.destroy(.Some(dev))
+    if rc == 0i32 {
+        .Some(move queried)
+    } else {
+        .Some(move caps)
+    }
+}
+
+/// Maps `NativeDeviceCaps.backend` to Vein's canonical backend identifier.
+pub fn native_gpu_backend_name(caps: NativeDeviceCaps) -> str {
+    if caps.backend == NATIVE_BACKEND_METAL3 {
+        "metal3"
+    } else if caps.backend == NATIVE_BACKEND_VULKAN13 {
+        "vulkan13"
+    } else if caps.backend == NATIVE_BACKEND_SIM {
+        "sim"
+    } else {
+        "unknown"
+    }
+}
+
+/// Decodes the NUL-terminated ASCII/UTF-8 `device_name` reported by the native GPU backend.
+pub fn native_gpu_device_name(caps: NativeDeviceCaps) -> str {
+    let end = std.bytes.find_byte(caps.device_name, 0u64, 128u64, 0u8)
+    std.text.from_utf8_lossy(caps.device_name[0u64..end])
+}

@@ -1,24 +1,28 @@
 import abi;
 
 // Visibility buffer deferred shading with analytical perspective-correct barycentrics,
-// GPU wind sync, multi-material forest micro-detail, energy-conserving GGX BRDF,
+// GPU wind sync, 2-fetch dominant-axis GPU-synthesized PBR texture arrays (layers 0..5),
+// energy-conserving GGX BRDF, 3-cascade Reverse-Z CSM with 8-tap rotated Poisson PCF,
 // 6-step Reverse-Z screen-space contact shadows, backlit foliage SSS,
-// Reverse-Z SSAO x baked vertex AO, hemispherical sky + forest bounce,
+// Reverse-Z SSAO x baked vertex AO x micro-AO, hemispherical sky + forest bounce,
 // seamless Henyey-Greenstein Mie scattering + analytic height-fog integral,
-// ACES filmic tonemapping + sRGB output, and 6 agent diagnostic views
+// AgX filmic tonemapping + sRGB output, and 6 agent diagnostic views
 // (0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO).
 
 struct ShadeUniforms {
-    column_major float4x4 viewProj;
-    float4 sunDirAndIntensity;
-    float4 skyColorAndAmbient;
-    float4 cameraPosAndTime;   // xyz = camera world pos, w = timeSec
-    float4 windDirAndStrength; // xyz = unit horizontal wind dir, w = wind strength 0..1.5
-    float4 fogColorAndGroundY; // rgb = linear fog color, w = ground elevation Y
-    uint screenWidth;
-    uint screenHeight;
-    uint debugView; // 0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO
-    float nearPlane;
+    column_major float4x4 viewProj;           //   0 (64B)
+    float4 sunDirAndIntensity;                //  64 (16B)
+    float4 skyColorAndAmbient;                //  80 (16B)
+    float4 cameraPosAndTime;                  //  96 (16B) xyz = camera world pos, w = timeSec
+    float4 windDirAndStrength;                // 112 (16B) xyz = unit horizontal wind dir, w = wind strength 0..1.5
+    float4 fogColorAndGroundY;                // 128 (16B) rgb = linear fog color, w = ground elevation Y
+    uint screenWidth;                         // 144 (4B)
+    uint screenHeight;                        // 148 (4B)
+    uint debugView;                           // 152 (4B) 0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO
+    float nearPlane;                          // 156 (4B)
+    column_major float4x4 lightVP[3];         // 160 (192B) 3 x Reverse-Z ortho cascade view-projection
+    float4 cascadeSplits;                     // 352 (16B) xyz = 20, 90, 400; w = enableCSM (0 or 1)
+    float4 cascadeTexelDepthScale;            // 368 (16B) xyz = texelWorld / depthRange; w = shadowMapSize
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<ShadeUniforms> uShade;
@@ -29,7 +33,12 @@ struct ShadeUniforms {
 [[vk::binding(5, 0)]] StructuredBuffer<VisibleCluster> gVisibleClusters;
 [[vk::binding(6, 0)]] StructuredBuffer<ClusterVertex> gVertices;
 [[vk::binding(7, 0)]] StructuredBuffer<uint> gTriangles;
-[[vk::binding(8, 0)]] RWTexture2D<float4> gOutHdr;
+[[vk::binding(8, 0)]] [format("rgba8")] RWTexture2D<float4> gOutHdr;
+[[vk::binding(9, 0)]] Texture2DArray<float> gShadowMap;
+[[vk::binding(10, 0)]] SamplerComparisonState gShadowCmp;
+[[vk::binding(11, 0)]] Texture2DArray<float4> gAlbedoAO;
+[[vk::binding(12, 0)]] Texture2DArray<float4> gNormalRH;
+[[vk::binding(13, 0)]] SamplerState gMaterialSampler;
 
 float3 hashColor(uint id) {
     uint h = id * 0x27D4EB2Du;
@@ -51,12 +60,6 @@ float hash21(float2 p) {
     return frac((p3.x + p3.y) * p3.z);
 }
 
-float hash31(float3 p) {
-    float3 p3 = frac(p * 0.1031);
-    p3 += dot(p3, p3.zyx + 31.32);
-    return frac((p3.x + p3.y) * p3.z);
-}
-
 float valueNoise2D(float2 p) {
     float2 i = floor(p);
     float2 f = frac(p);
@@ -66,25 +69,6 @@ float valueNoise2D(float2 p) {
     float c = hash21(i + float2(0.0, 1.0));
     float d = hash21(i + float2(1.0, 1.0));
     return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
-
-float valueNoise3D(float3 p) {
-    float3 i = floor(p);
-    float3 f = frac(p);
-    float3 u = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + float3(0.0, 0.0, 0.0));
-    float n100 = hash31(i + float3(1.0, 0.0, 0.0));
-    float n010 = hash31(i + float3(0.0, 1.0, 0.0));
-    float n110 = hash31(i + float3(1.0, 1.0, 0.0));
-    float n001 = hash31(i + float3(0.0, 0.0, 1.0));
-    float n101 = hash31(i + float3(1.0, 0.0, 1.0));
-    float n011 = hash31(i + float3(0.0, 1.0, 1.0));
-    float n111 = hash31(i + float3(1.0, 1.0, 1.0));
-    float nx00 = lerp(n000, n100, u.x);
-    float nx10 = lerp(n010, n110, u.x);
-    float nx01 = lerp(n001, n101, u.x);
-    float nx11 = lerp(n011, n111, u.x);
-    return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z);
 }
 
 float fbm2D(float2 p) {
@@ -108,16 +92,17 @@ float computeScreenSpaceAO(uint2 px, float centerDepth) {
     return 1.0 - occ * 0.65;
 }
 
-// Six-step Reverse-Z screen-space contact shadows reusing gDepth (zero new bindings).
-float computeContactShadow(uint2 px, float3 P, float3 N, float3 L, float dist, float nL) {
-    if (dist > 30.0 || nL <= 0.0) {
+// Six-step Reverse-Z screen-space contact shadows reusing gDepth (biased along geometric normal).
+float computeContactShadow(uint2 px, float3 P, float3 geomN, float3 L, float dist) {
+    float geomNL = saturate(dot(geomN, L));
+    if (dist > 30.0 || geomNL <= 0.0) {
         return 1.0;
     }
 
     float nearZ = max(uShade.nearPlane, 1e-4);
     float j = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
 
-    float4 C = mul(uShade.viewProj, float4(P + N * 0.008, 1.0));
+    float4 C = mul(uShade.viewProj, float4(P + geomN * 0.008, 1.0));
     float4 S = mul(uShade.viewProj, float4(L * 0.10, 0.0));
     float maxDz = max(0.085, abs(S.w) * 1.35);
     float2 res = float2(float(uShade.screenWidth), float(uShade.screenHeight));
@@ -146,6 +131,89 @@ float computeContactShadow(uint2 px, float3 P, float3 N, float3 L, float dist, f
         }
     }
     return 1.0 - 0.85 * occ * (1.0 - smoothstep(18.0, 30.0, dist));
+}
+
+// 8-tap rotated Poisson PCF lookup into Reverse-Z CSM cascade c.
+float sampleCascadePcf(uint2 px, float3 P, float nL, int c) {
+    float4 lc = mul(uShade.lightVP[c], float4(P, 1.0));
+    float3 lndc = lc.xyz / max(abs(lc.w), 1e-6);
+    float2 uv = lndc.xy * float2(0.5, -0.5) + 0.5;
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || lndc.z <= 0.0 || lndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    float texelDepthScale = (c == 0)
+        ? uShade.cascadeTexelDepthScale.x
+        : ((c == 1) ? uShade.cascadeTexelDepthScale.y : uShade.cascadeTexelDepthScale.z);
+    float slopeBias = clamp(sqrt(saturate(1.0 - nL * nL)) / max(nL, 0.15), 0.0, 3.0);
+    float bias = texelDepthScale * (1.25 + 1.5 * slopeBias);
+    float zCmp = saturate(lndc.z + bias);
+
+    float angle = 6.2831853 * frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
+    float sa = sin(angle);
+    float ca = cos(angle);
+    float invMapSize = 1.0 / max(uShade.cascadeTexelDepthScale.w, 1.0);
+    float filterRadius = ((c == 0) ? 1.8 : ((c == 1) ? 2.0 : 2.2)) * invMapSize;
+
+    static const float2 POISSON_8[8] = {
+        float2(-0.7071,  0.7071),
+        float2( 0.0000, -0.8750),
+        float2( 0.5303,  0.5303),
+        float2(-0.6250,  0.0000),
+        float2( 0.3536, -0.3536),
+        float2( 0.0000,  0.3750),
+        float2(-0.1768, -0.1768),
+        float2( 0.8660, -0.5000),
+    };
+
+    float vis = 0.0;
+    [unroll]
+    for (int i = 0; i < 8; ++i) {
+        float2 o = POISSON_8[i];
+        float2 rotOffset = float2(ca * o.x - sa * o.y, sa * o.x + ca * o.y) * filterRadius;
+        vis += gShadowMap.SampleCmpLevelZero(gShadowCmp, float3(uv + rotOffset, float(c)), zCmp);
+    }
+    return vis * 0.125;
+}
+
+// 3-cascade Reverse-Z CSM with smooth 0.9*split..split overlap blending and far fade to 1.0.
+// Slope-scale depth bias uses the unperturbed geometric normal so normal-map ripples never cause acne.
+float computeCsmShadow(uint2 px, float3 P, float3 geomN, float3 L, float depth) {
+    if (uShade.cascadeSplits.w < 0.5) {
+        return 1.0;
+    }
+
+    float d = max(uShade.nearPlane, 1e-4) / max(depth, 1e-8);
+    float s0 = uShade.cascadeSplits.x;
+    float s1 = uShade.cascadeSplits.y;
+    float s2 = uShade.cascadeSplits.z;
+    if (d >= s2) {
+        return 1.0;
+    }
+
+    float geomNL = saturate(dot(geomN, L));
+    int c = (d < s0) ? 0 : ((d < s1) ? 1 : 2);
+    float shadow = sampleCascadePcf(px, P, geomNL, c);
+
+    if (c == 0 && d > s0 * 0.9) {
+        float nextShadow = sampleCascadePcf(px, P, geomNL, 1);
+        shadow = lerp(shadow, nextShadow, smoothstep(s0 * 0.9, s0, d));
+    } else if (c == 1 && d > s1 * 0.9) {
+        float nextShadow = sampleCascadePcf(px, P, geomNL, 2);
+        shadow = lerp(shadow, nextShadow, smoothstep(s1 * 0.9, s1, d));
+    } else if (c == 2 && d > s2 * 0.9) {
+        shadow = lerp(shadow, 1.0, smoothstep(s2 * 0.9, s2, d));
+    }
+    return shadow;
+}
+
+float materialUvScale(uint matId) {
+    if (matId == MAT_TERRAIN) return 0.35;
+    if (matId == MAT_BARK) return 0.75;
+    if (matId == MAT_FOLIAGE) return 1.10;
+    if (matId == MAT_ROCK) return 0.45;
+    if (matId == MAT_MOSS) return 1.20;
+    return 1.35; // MAT_FERN
 }
 
 // Reconstruct unit world-space camera ray from viewProj for sky pixels.
@@ -196,7 +264,7 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
 }
 
 float4 encodeDisplayColor(float3 hdr) {
-    return float4(linearToSrgb(acesTonemap(hdr * 1.15)), 1.0);
+    return float4(linearToSrgb(agxTonemap(hdr * 1.15)), 1.0);
 }
 
 [shader("compute")]
@@ -267,16 +335,20 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         computeWindPhase(inst.variationSeed, timeSec, phi, bendWave);
     }
 
+    float3 lp0 = float3(v0.px, v0.py, v0.pz) * rawScale;
+    float3 lp1 = float3(v1.px, v1.py, v1.pz) * rawScale;
+    float3 lp2 = float3(v2.px, v2.py, v2.pz) * rawScale;
+
     float3 w0 = applyWindWithBendPhase(
-        rotateByQuat(q, float3(v0.px, v0.py, v0.pz) * rawScale) + instPos,
+        rotateByQuat(q, lp0) + instPos,
         v0.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
     );
     float3 w1 = applyWindWithBendPhase(
-        rotateByQuat(q, float3(v1.px, v1.py, v1.pz) * rawScale) + instPos,
+        rotateByQuat(q, lp1) + instPos,
         v1.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
     );
     float3 w2 = applyWindWithBendPhase(
-        rotateByQuat(q, float3(v2.px, v2.py, v2.pz) * rawScale) + instPos,
+        rotateByQuat(q, lp2) + instPos,
         v2.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
     );
 
@@ -303,8 +375,9 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Perspective-correct interpolation of world position, octahedral normal, and tint/AO.
+    // Perspective-correct interpolation of world/local position, octahedral normal, and tint/AO.
     float3 worldPos = beta.x * w0 + beta.y * w1 + beta.z * w2;
+    float3 localPos = beta.x * lp0 + beta.y * lp1 + beta.z * lp2;
 
     float3 n0 = decodeNormalOct16(v0.packedNormal);
     float3 n1 = decodeNormalOct16(v1.packedNormal);
@@ -340,17 +413,14 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     if (isTwoSidedFoliage && dot(worldN, V) < 0.0) {
         worldN = -worldN;
     }
+    float3 geomN = worldN;
 
-    if (uShade.debugView == 4u) {
-        gOutHdr[tid.xy] = float4(worldN * 0.5 + 0.5, 1.0);
-        return;
-    }
     if (uShade.debugView == 5u) {
         gOutHdr[tid.xy] = float4(vertexAO, vertexAO, vertexAO, 1.0);
         return;
     }
 
-    // Multi-material procedural micro-detail and calibrated GGX parameters.
+    // 2-fetch dominant-axis PBR texture sampling for layers 0..5 (bypassing MAT_CHARACTER = 6).
     float3 albedo = vertexTint;
     float rough = 0.55;
     float F0 = 0.040;
@@ -358,87 +428,117 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 mossSheen = float3(0.0, 0.0, 0.0);
     float instVar = float(inst.variationSeed & 0xFFu) / 255.0;
 
-    if (matId == MAT_TERRAIN) {
-        // Rich forest floor variation: damp moss patches, pine-needle loam, and fine litter grain.
-        float macroPatch = fbm2D(worldPos.xz * 0.28);
-        float fineLitter = valueNoise2D(worldPos.xz * 2.4 + float2(3.7, 11.2));
-        float slopeSoil = smoothstep(0.65, 0.92, worldN.y);
-        float3 patchTint = lerp(float3(1.08, 0.95, 0.84), float3(0.84, 1.06, 0.84), macroPatch * slopeSoil);
-        albedo *= patchTint * lerp(0.86, 1.14, fineLitter);
-        microAO = lerp(0.88, 1.0, fineLitter);
-        rough = 0.90;
-        F0 = 0.030;
-    } else if (matId == MAT_BARK) {
-        // Single-octave 3D noise for bark furrow or shelf mushroom surface modulation (distance-gated).
-        float ridge = 0.5;
-        if (dist < 45.0) {
-            float furrow = valueNoise3D(float3(worldPos.x * 8.5, worldPos.y * 1.35, worldPos.z * 8.5));
-            ridge = lerp(0.5, smoothstep(0.20, 0.80, furrow), 1.0 - smoothstep(32.0, 45.0, dist));
+    if (matId < MAT_CHARACTER) {
+        float uvScale = materialUvScale(matId);
+        bool useWorldSpace = (matId == MAT_TERRAIN);
+        float3 texPos = useWorldSpace ? worldPos : localPos;
+        float3 axisN = useWorldSpace ? worldN : unitLocalN;
+        float3 absN = abs(axisN);
+
+        float2 texUv;
+        float3 rawT;
+        float3 rawB;
+        if (absN.x >= absN.y && absN.x >= absN.z) {
+            // YZ plane: u = z (horizontal), v = y (vertical) keeps bark fissures upright.
+            texUv = float2(texPos.z, texPos.y) * uvScale;
+            rawT = float3(0.0, 0.0, 1.0);
+            rawB = float3(0.0, 1.0, 0.0);
+        } else if (absN.y >= absN.z) {
+            // ZX plane
+            texUv = float2(texPos.x, texPos.z) * uvScale;
+            rawT = float3(1.0, 0.0, 0.0);
+            rawB = float3(0.0, 0.0, 1.0);
+        } else {
+            // XY plane
+            texUv = float2(texPos.x, texPos.y) * uvScale;
+            rawT = float3(1.0, 0.0, 0.0);
+            rawB = float3(0.0, 1.0, 0.0);
         }
-        if (subMat == 1u) {
-            albedo *= lerp(0.86, 1.12, ridge) * lerp(0.94, 1.06, instVar);
-            microAO = lerp(0.82, 1.0, ridge);
-            rough = 0.72;
+
+        uint texW = 1u, texH = 1u, texLayers = 1u, texMips = 1u;
+        gAlbedoAO.GetDimensions(0u, texW, texH, texLayers, texMips);
+        float worldPixelFootprint = dist / max(float(uShade.screenHeight) * 0.85, 1.0);
+        float texelsPerPixel = worldPixelFootprint * uvScale * float(texW);
+        float mipLevel = clamp(log2(max(texelsPerPixel, 1.0)), 0.0, float(max(texMips, 1u) - 1u));
+
+        float4 texAlbedoAO = gAlbedoAO.SampleLevel(gMaterialSampler, float3(texUv, float(matId)), mipLevel);
+        float4 texNormalRH = gNormalRH.SampleLevel(gMaterialSampler, float3(texUv, float(matId)), mipLevel);
+
+        float3 texAlbedoMod = texAlbedoAO.rgb * 2.0;
+        float texMicroAO = texAlbedoAO.a;
+        float3 tn = decodeTangentNormalXY(texNormalRH.rg);
+        float texRough = texNormalRH.b;
+        float texHeight = texNormalRH.a;
+
+        // Perturb world normal using an orthonormal tangent frame derived from geomN and dominant axis.
+        float3 worldRawT = useWorldSpace ? rawT : rotateByQuat(q, rawT);
+        float3 worldRawB = useWorldSpace ? rawB : rotateByQuat(q, rawB);
+        float3 T = normalize(worldRawT - geomN * dot(worldRawT, geomN));
+        float3 crossB = cross(geomN, T);
+        float3 B = crossB * (dot(crossB, worldRawB) < 0.0 ? -1.0 : 1.0);
+        worldN = normalize(T * tn.x + B * tn.y + geomN * tn.z);
+
+        albedo *= texAlbedoMod;
+        microAO = texMicroAO;
+        rough = texRough;
+
+        // Height-based crevice moss/wetness and per-material macro accents.
+        float crevice = 1.0 - smoothstep(0.14, 0.54, texHeight);
+        if (matId == MAT_TERRAIN) {
+            float macroPatch = fbm2D(worldPos.xz * 0.28);
+            float slopeSoil = smoothstep(0.65, 0.92, worldN.y);
+            float3 patchTint = lerp(float3(1.06, 0.96, 0.86), float3(0.84, 1.06, 0.84), macroPatch * slopeSoil);
+            albedo *= patchTint * lerp(1.0, 0.84, crevice * 0.5);
+            rough = lerp(texRough, max(texRough - 0.18, 0.45), crevice * 0.45);
+            F0 = 0.030;
+        } else if (matId == MAT_BARK) {
+            float upMoss = crevice * smoothstep(0.42, 0.85, worldN.y);
+            if (subMat == 1u) {
+                albedo *= lerp(0.94, 1.06, instVar);
+                rough = max(texRough, 0.58);
+                F0 = 0.035;
+            } else {
+                albedo *= lerp(0.92, 1.08, instVar);
+                albedo = lerp(albedo, float3(0.045, 0.095, 0.024), upMoss * 0.45);
+                // Damp rain-forest bark crevices get tighter wet specular.
+                rough = lerp(texRough, max(texRough * 0.65, 0.18), crevice * 0.55);
+                F0 = 0.025;
+            }
+        } else if (isTwoSidedFoliage) {
+            bool isFern = (matId == MAT_FERN);
+            float3 tintLo = isFern ? float3(0.92, 0.98, 0.88) : float3(0.91, 0.97, 0.92);
+            float3 tintHi = isFern ? float3(1.08, 1.04, 0.92) : float3(1.09, 1.03, 0.90);
+            albedo *= lerp(tintLo, tintHi, instVar);
+            if (!isFern && subMat == 1u) {
+                rough = saturate(texRough + 0.06);
+            }
             F0 = 0.035;
-        } else {
-            albedo *= lerp(0.52, 1.20, ridge) * lerp(0.92, 1.08, instVar);
-            microAO = lerp(0.66, 1.0, ridge);
-            rough = 0.35;
-            F0 = 0.020;
+        } else if (matId == MAT_ROCK) {
+            float lichenWave = 0.5 + 0.5 * sin(worldPos.x * 2.1 + 1.3) * cos(worldPos.z * 1.9 + worldPos.y * 1.1);
+            float mossMask = smoothstep(0.48, 0.85, worldN.y) * saturate(crevice * 0.75 + lichenWave * 0.35);
+            float rockLuma = max(dot(albedo, float3(0.299, 0.587, 0.114)), 0.03);
+            float3 mossAlbedo = float3(0.042, 0.088, 0.022) * clamp(rockLuma * 5.0, 0.65, 1.35);
+            albedo = lerp(albedo, mossAlbedo, mossMask * 0.52);
+            // Damp rock fractures darken slightly and sharpen specular; mossy tops stay matte.
+            rough = lerp(texRough, max(texRough * 0.68, 0.24), crevice * 0.45);
+            rough = lerp(rough, 0.90, mossMask * 0.52);
+            F0 = 0.040;
+        } else if (matId == MAT_MOSS) {
+            float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0) * lerp(0.65, 1.25, texHeight);
+            mossSheen = (saturate(albedo) * 0.45 + float3(0.014, 0.036, 0.007)) * velvet;
+            F0 = 0.030;
         }
-    } else if (isTwoSidedFoliage) {
-        // Canopy dapple (foliage) or frond micro-vein (fern) + waxy needle cuticle (distance-gated).
-        bool isFern = (matId == MAT_FERN);
-        float pattern = 0.5;
-        if (dist < 45.0) {
-            float n = valueNoise3D(worldPos * (isFern ? 6.5 : 3.4));
-            pattern = lerp(0.5, n, 1.0 - smoothstep(32.0, 45.0, dist));
-        }
-        float3 tintLo = isFern ? float3(0.92, 0.98, 0.88) : float3(0.91, 0.97, 0.92);
-        float3 tintHi = isFern ? float3(1.08, 1.04, 0.92) : float3(1.09, 1.03, 0.90);
-        albedo *= lerp(tintLo, tintHi, instVar) * lerp(0.84, 1.16, pattern);
-        if (isFern) {
-            rough = 0.40;
-        } else {
-            rough = (subMat == 1u) ? 0.48 : 0.42;
-        }
-        F0 = 0.035;
-    } else if (matId == MAT_ROCK) {
-        // Single-octave granite grain + trig micro-grain + upward-facing lichen (3D noise distance-gated).
-        float grain = 0.5;
-        float microGrain = 0.5;
-        if (dist < 45.0) {
-            float detailFade = 1.0 - smoothstep(32.0, 45.0, dist);
-            grain = lerp(0.5, valueNoise3D(worldPos * 3.4), detailFade);
-            float rawMicro = 0.5 + 0.5 * sin(worldPos.x * 23.0 + sin(worldPos.z * 19.0)) * cos(worldPos.y * 21.0 + worldPos.x * 7.0);
-            microGrain = lerp(0.5, rawMicro, detailFade);
-        }
-        float lichenWave = 0.5 + 0.5 * sin(worldPos.x * 2.1 + 1.3) * cos(worldPos.z * 1.9 + worldPos.y * 1.1);
-        float lichenMask = smoothstep(0.52, 0.86, worldN.y) * smoothstep(0.35, 0.75, 0.6 * grain + 0.4 * lichenWave);
-        albedo *= lerp(0.58, 1.00, grain) * lerp(0.84, 1.12, microGrain);
-        float rockLuma = max(dot(albedo, float3(0.299, 0.587, 0.114)), 0.03);
-        float3 lichenAlbedo = float3(0.042, 0.082, 0.020) * clamp(rockLuma * 5.0, 0.65, 1.35);
-        albedo = lerp(albedo, lichenAlbedo, lichenMask * 0.42);
-        microAO = lerp(0.76, 1.0, grain);
-        rough = 0.72;
-        F0 = 0.040;
-    } else if (matId == MAT_MOSS) {
-        // Single-octave clump variation + plush velvet grazing diffuse sheen (distance-gated).
-        float clump = 0.5;
-        if (dist < 45.0) {
-            clump = lerp(0.5, valueNoise3D(worldPos * 5.2), 1.0 - smoothstep(32.0, 45.0, dist));
-        }
-        albedo *= lerp(0.58, 1.06, clump);
-        microAO = lerp(0.74, 1.0, clump);
-        float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0);
-        mossSheen = (saturate(albedo) * 0.45 + float3(0.014, 0.036, 0.007)) * velvet;
-        rough = 0.92;
-        F0 = 0.030;
+    }
+
+    if (uShade.debugView == 4u) {
+        gOutHdr[tid.xy] = float4(worldN * 0.5 + 0.5, 1.0);
+        return;
     }
 
     albedo = saturate(albedo);
+    rough = clamp(rough, 0.08, 0.98);
 
-    // Energy-conserving GGX microfacet BRDF + Reverse-Z screen-space contact shadows.
+    // Energy-conserving GGX microfacet BRDF + 3-cascade CSM x Reverse-Z contact shadows.
     float nL = saturate(dot(worldN, L));
     float nV = max(dot(worldN, V), 1e-4);
 
@@ -457,7 +557,9 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
     float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
 
-    float contactShadow = computeContactShadow(tid.xy, worldPos, worldN, L, dist, nL);
+    float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist);
+    float csmShadow = computeCsmShadow(tid.xy, worldPos, geomN, L, depth);
+    float shadow = contactShadow * csmShadow;
 
     float ssao = computeScreenSpaceAO(tid.xy, depth);
     float ao = saturate(ssao * vertexAO * microAO);
@@ -469,18 +571,18 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         sss = leafTint * sunLight * sssTerm * lerp(0.45, 1.0, vertexAO);
     }
 
-    // Hemispherical sky + forest-green ground bounce modulated by SSAO x baked vertex AO.
+    // Hemispherical sky + forest-green ground bounce modulated by SSAO x baked vertex AO x micro-AO.
     float skyFactor = saturate(worldN.y * 0.5 + 0.5);
     float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
     float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
     float3 ambient = albedo * (skyBounce + groundBounce) * ao;
-    float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * contactShadow)) * ao;
+    float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * shadow)) * ao;
 
-    float3 litColor = (direct + sss) * contactShadow + ambient + sheen;
+    float3 litColor = (direct + sss) * shadow + ambient + sheen;
 
     // Seamless Henyey-Greenstein Mie scattering + analytic height-fog integral.
     float3 hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
 
-    // Exposure + ACES filmic tonemapping + sRGB output.
+    // Exposure + AgX filmic tonemapping + sRGB output.
     gOutHdr[tid.xy] = encodeDisplayColor(hdrColor);
 }

@@ -22,7 +22,7 @@ struct VoxelPassUniforms {
 [[vk::binding(1, 0)]] StructuredBuffer<VoxelBrickHeader> gBricks;
 [[vk::binding(2, 0)]] StructuredBuffer<VoxelAttrGpu> gVoxelAttrs;
 [[vk::binding(3, 0)]] Texture2D<float> gDepth;
-[[vk::binding(4, 0)]] RWTexture2D<float4> gOutColor;
+[[vk::binding(4, 0)]] [format("rgba8")] RWTexture2D<float4> gOutColor;
 
 float2 intersectRayAabb(float3 ro, float3 invDir, float3 bmin, float3 bmax) {
     float3 t0 = (bmin - ro) * invDir;
@@ -112,7 +112,7 @@ void voxRaymarchMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     // Composite premultiplied linear HDR voxel radiance over linear HDR background.
-    // Final ACES tonemapping + sRGB encoding belongs to the output pass.
+    // Final AgX tonemapping + sRGB encoding belongs to the output pass.
     float4 prev = gOutColor[tid.xy];
     gOutColor[tid.xy] = float4(accum.rgb + prev.rgb * accum.a, 1.0);
 }

@@ -109,7 +109,7 @@ typedef struct VeinCullUniforms {
     uint32_t hiz_mip_count;
     uint32_t enable_hiz;
     uint32_t emit_indexed_fallback;
-    uint32_t pad0;
+    uint32_t disable_normal_cone;
 } VeinCullUniforms;
 
 typedef struct VeinViewUniforms {
@@ -132,6 +132,13 @@ typedef struct VeinHiZUniforms {
     uint32_t dst_height;
 } VeinHiZUniforms;
 
+typedef struct VeinSynthPbrUniforms {
+    uint32_t tex_size;
+    uint32_t layer_count;
+    uint32_t pad0;
+    uint32_t pad1;
+} VeinSynthPbrUniforms;
+
 typedef struct VeinShadeUniforms {
     float view_proj[16];
     float sun_dir_and_intensity[4];
@@ -143,6 +150,9 @@ typedef struct VeinShadeUniforms {
     uint32_t screen_height;
     uint32_t debug_view;
     float near_plane;
+    float light_vp[3][16];             // 3 x column-major Reverse-Z ortho cascade view-projection
+    float cascade_splits[4];           // xyz = cascade far splits (20, 90, 400), w = enableCSM (0 or 1)
+    float cascade_texel_depth_scale[4]; // xyz = worldTexelSize / depthRange per cascade, w = shadowMapSize
 } VeinShadeUniforms;
 
 _Static_assert(sizeof(VeinInstanceGpu) == 48, "InstanceGpu stride must be 48B");
@@ -184,7 +194,7 @@ _Static_assert(offsetof(VeinCullUniforms, hiz_height) == 204, "CullUniforms.hiz_
 _Static_assert(offsetof(VeinCullUniforms, hiz_mip_count) == 208, "CullUniforms.hiz_mip_count offset");
 _Static_assert(offsetof(VeinCullUniforms, enable_hiz) == 212, "CullUniforms.enable_hiz offset");
 _Static_assert(offsetof(VeinCullUniforms, emit_indexed_fallback) == 216, "CullUniforms.emit_indexed_fallback offset");
-_Static_assert(offsetof(VeinCullUniforms, pad0) == 220, "CullUniforms.pad0 offset");
+_Static_assert(offsetof(VeinCullUniforms, disable_normal_cone) == 220, "CullUniforms.disable_normal_cone offset");
 
 _Static_assert(sizeof(VeinViewUniforms) == 112, "ViewUniforms size must be 112B");
 _Static_assert(offsetof(VeinViewUniforms, view_proj) == 0, "ViewUniforms.view_proj offset");
@@ -202,7 +212,13 @@ _Static_assert(offsetof(VeinHiZUniforms, src_height) == 4, "HiZUniforms.src_heig
 _Static_assert(offsetof(VeinHiZUniforms, dst_width) == 8, "HiZUniforms.dst_width offset");
 _Static_assert(offsetof(VeinHiZUniforms, dst_height) == 12, "HiZUniforms.dst_height offset");
 
-_Static_assert(sizeof(VeinShadeUniforms) == 160, "ShadeUniforms size must be 160B");
+_Static_assert(sizeof(VeinSynthPbrUniforms) == 16, "SynthPbrUniforms size must be 16B");
+_Static_assert(offsetof(VeinSynthPbrUniforms, tex_size) == 0, "SynthPbrUniforms.tex_size offset");
+_Static_assert(offsetof(VeinSynthPbrUniforms, layer_count) == 4, "SynthPbrUniforms.layer_count offset");
+_Static_assert(offsetof(VeinSynthPbrUniforms, pad0) == 8, "SynthPbrUniforms.pad0 offset");
+_Static_assert(offsetof(VeinSynthPbrUniforms, pad1) == 12, "SynthPbrUniforms.pad1 offset");
+
+_Static_assert(sizeof(VeinShadeUniforms) == 384, "ShadeUniforms size must be 384B");
 _Static_assert(offsetof(VeinShadeUniforms, view_proj) == 0, "ShadeUniforms.view_proj offset");
 _Static_assert(offsetof(VeinShadeUniforms, sun_dir_and_intensity) == 64, "ShadeUniforms.sun_dir_and_intensity offset");
 _Static_assert(offsetof(VeinShadeUniforms, sky_color_and_ambient) == 80, "ShadeUniforms.sky_color_and_ambient offset");
@@ -213,6 +229,9 @@ _Static_assert(offsetof(VeinShadeUniforms, screen_width) == 144, "ShadeUniforms.
 _Static_assert(offsetof(VeinShadeUniforms, screen_height) == 148, "ShadeUniforms.screen_height offset");
 _Static_assert(offsetof(VeinShadeUniforms, debug_view) == 152, "ShadeUniforms.debug_view offset");
 _Static_assert(offsetof(VeinShadeUniforms, near_plane) == 156, "ShadeUniforms.near_plane offset");
+_Static_assert(offsetof(VeinShadeUniforms, light_vp) == 160, "ShadeUniforms.light_vp offset");
+_Static_assert(offsetof(VeinShadeUniforms, cascade_splits) == 352, "ShadeUniforms.cascade_splits offset");
+_Static_assert(offsetof(VeinShadeUniforms, cascade_texel_depth_scale) == 368, "ShadeUniforms.cascade_texel_depth_scale offset");
 
 typedef enum VeinBackendKind {
     VEIN_BACKEND_SIM = 0,
@@ -288,11 +307,13 @@ typedef struct VeinShaderBlob {
 } VeinShaderBlob;
 
 typedef struct VeinShaderBundleDesc {
-    VeinShaderBlob cull_clusters;    // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob vis_mesh;         // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob vis_frag;         // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob hiz_reduce;       // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
-    VeinShaderBlob shade_visibility; // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob cull_clusters;     // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_mesh;          // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob vis_frag;          // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob hiz_reduce;        // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob shade_visibility;  // SPIR-V (Vulkan 1.3) or MSL source / metallib (Metal 3)
+    VeinShaderBlob synth_pbr_compute; // Optional: GPU-synthesized 6-layer PBR texture compute shader
+    VeinShaderBlob shadow_mesh;       // Optional: Depth-only 3-cascade CSM mesh shader
 } VeinShaderBundleDesc;
 
 typedef struct VeinSceneUploadDesc {

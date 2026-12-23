@@ -1,0 +1,153 @@
+namespace gpu_native
+
+test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
+    assert std.mem.size_of<NativeDeviceCaps>() == 152u64
+    assert std.mem.align_of<NativeDeviceCaps>() == 4u64
+    assert std.mem.size_of<NativeFrameTimings>() == 40u64
+    assert std.mem.align_of<NativeFrameTimings>() == 8u64
+    assert std.mem.size_of<NativeCamera>() == 336u64
+    assert std.mem.align_of<NativeCamera>() == 4u64
+    assert std.mem.size_of<NativeShaderBlob>() == 16u64
+    assert std.mem.align_of<NativeShaderBlob>() == 8u64
+    assert std.mem.size_of<NativeShaderBundleDesc>() == 112u64
+    assert std.mem.align_of<NativeShaderBundleDesc>() == 8u64
+    assert std.mem.size_of<NativeSceneUploadDesc>() == 80u64
+    assert std.mem.align_of<NativeSceneUploadDesc>() == 8u64
+}
+
+test "VeinGpuFfi links all C ABI symbols and handles null handles without crashing" {
+    provide { VeinGpuFfi } {
+        let caps = native_device_caps_empty()
+        let bundle = native_shader_bundle_empty()
+        let upload = native_scene_upload_empty()
+        let cam = native_camera_empty()
+        let timings = native_frame_timings_empty()
+        let px: Vec<u8> = Vec.filled(16u64, 0u8)
+
+        VeinGpuFfi.destroy(.None)
+        VeinGpuFfi.destroy_scene(.None, .None)
+        assert VeinGpuFfi.query_caps(.None, mut caps) != 0i32
+        assert VeinGpuFfi.load_shaders(.None, bundle) != 0i32
+        let uploaded = VeinGpuFfi.upload_scene(.None, upload)
+        assert match uploaded {
+            .None => true
+            .Some(_) => false
+        }
+        assert VeinGpuFfi.render_headless(
+            .None,
+            .None,
+            cam,
+            2u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut px,
+            mut timings,
+        ) != 0i32
+        assert render_headless_checked(
+            .None,
+            .None,
+            cam,
+            2u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut px,
+            mut timings,
+        ) != 0i32
+
+        // Undersized out_rgba8, zero dimensions, and overflowing dimensions fail closed with -1.
+        let small: Vec<u8> = Vec.filled(12u64, 0u8)
+        assert render_headless_checked(
+            .None,
+            .None,
+            cam,
+            2u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut small,
+            mut timings,
+        ) == -1i32
+        assert render_headless_checked(
+            .None,
+            .None,
+            cam,
+            0u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut px,
+            mut timings,
+        ) == -1i32
+        assert render_headless_checked(
+            .None,
+            .None,
+            cam,
+            0xFFFF_FFFFu32,
+            0xFFFF_FFFFu32,
+            NATIVE_DEBUG_SHADED,
+            mut px,
+            mut timings,
+        ) == -1i32
+    }
+}
+
+test "probe_hardware_gpu returns clean None on headless hosts or valid caps on GPU hosts" {
+    provide { VeinGpuFfi } {
+        match probe_hardware_gpu() {
+            .None => {
+                assert true
+            }
+            .Some(caps) => {
+                let backend_name = native_gpu_backend_name(caps)
+                assert backend_name == "metal3" || backend_name == "vulkan13"
+                assert caps.subgroup_width >= 4u32
+                if caps.supports_mesh_shaders != 0u32 {
+                    assert caps.max_mesh_verts >= 64u32
+                    assert caps.max_mesh_tris >= 124u32
+                }
+                assert caps.reverse_z == 1u32
+                assert native_gpu_device_name(caps).len() > 0u64
+            }
+        }
+    }
+}
+
+test "native_gpu_backend_name and native_gpu_device_name decode capabilities accurately" {
+    let sim = native_device_caps_empty()
+    assert native_gpu_backend_name(sim) == "sim"
+    assert native_gpu_device_name(sim) == ""
+
+    let metal = NativeDeviceCaps {
+        backend: NATIVE_BACKEND_METAL3,
+        supports_mesh_shaders: 1u32,
+        subgroup_width: 32u32,
+        max_mesh_verts: 64u32,
+        max_mesh_tris: 124u32,
+        reverse_z: 1u32,
+        device_name: [0u8; 128],
+    }
+    metal.device_name[0] = 'M'
+    metal.device_name[1] = '4'
+    assert native_gpu_backend_name(metal) == "metal3"
+    assert native_gpu_device_name(metal) == "M4"
+
+    let vk = NativeDeviceCaps {
+        backend: NATIVE_BACKEND_VULKAN13,
+        supports_mesh_shaders: 1u32,
+        subgroup_width: 32u32,
+        max_mesh_verts: 64u32,
+        max_mesh_tris: 124u32,
+        reverse_z: 1u32,
+        device_name: [0u8; 128],
+    }
+    assert native_gpu_backend_name(vk) == "vulkan13"
+
+    let unk = NativeDeviceCaps {
+        backend: 99u32,
+        supports_mesh_shaders: 0u32,
+        subgroup_width: 0u32,
+        max_mesh_verts: 0u32,
+        max_mesh_tris: 0u32,
+        reverse_z: 0u32,
+        device_name: [0u8; 128],
+    }
+    assert native_gpu_backend_name(unk) == "unknown"
+}

@@ -1,0 +1,25 @@
+Package {
+    name: "gpu_native"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "vein_gpu_create",
+            "vein_gpu_destroy",
+            "vein_gpu_query_caps",
+            "vein_gpu_load_shaders",
+            "vein_gpu_upload_scene",
+            "vein_gpu_destroy_scene",
+            "vein_gpu_render_headless",
+        ]
+        macos: Link {
+            c_sources: ["vein_metal_bridge.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["Metal", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["vein_vulkan_bridge.c"]
+            c_flags: ["-std=c23"]
+            libs: ["dl", "m"]
+        }
+    }
+}

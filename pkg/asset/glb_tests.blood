@@ -1,0 +1,349 @@
+namespace asset
+
+test "glb roundtrip preserves gen_douglas_fir(42) and feeds CLOD + voxelizer cleanly" {
+    let orig = geom.gen_douglas_fir(42u32)
+    let glb = glb_export_raw_mesh(orig)
+    assert glb.len() > 28u64
+    assert (glb.len() & 3u64) == 0u64
+
+    let imported = glb_import_raw_mesh(glb, core.MAT_FOLIAGE)?
+    assert imported.positions.len() == orig.positions.len()
+    assert imported.normals.len() == orig.normals.len()
+    assert imported.tint_ao.len() == orig.tint_ao.len()
+    assert imported.indices.len() == orig.indices.len()
+    assert imported.two_sided == orig.two_sided
+
+    for i in 0u64..orig.positions.len() {
+        assert std.f32.abs(imported.positions[i].x - orig.positions[i].x) < 1.0e-6
+        assert std.f32.abs(imported.positions[i].y - orig.positions[i].y) < 1.0e-6
+        assert std.f32.abs(imported.positions[i].z - orig.positions[i].z) < 1.0e-6
+        assert imported.tint_ao[i] == orig.tint_ao[i]
+        let (mat, _, _, _) = core.unpack_material_wind(imported.material_wind[i])
+        assert mat == core.MAT_FOLIAGE
+    }
+    for i in 0u64..orig.indices.len() {
+        assert imported.indices[i] == orig.indices[i]
+    }
+
+    let dag = geom.clod_build(imported, 6u32)
+    assert dag.clusters.len() > 0u64
+    assert dag.groups.len() > 0u64
+    assert dag.level_count >= 2u32
+
+    let vox = geom.voxelize_mesh_to_bricks(imported, 0.35)
+    assert vox.bricks.len() > 0u64
+    assert vox.attrs.len() > 0u64
+}
+
+test "glb roundtrip preserves gen_mossy_boulder(123, 1.4) and feeds CLOD + voxelizer cleanly" {
+    let orig = geom.gen_mossy_boulder(123u32, 1.4)
+    let glb = glb_export_raw_mesh(orig)
+    assert (glb.len() & 3u64) == 0u64
+
+    let imported = glb_import_raw_mesh(glb, core.MAT_ROCK)?
+    assert imported.positions.len() == orig.positions.len()
+    assert imported.indices.len() == orig.indices.len()
+    assert imported.two_sided == false
+
+    for i in 0u64..orig.positions.len() {
+        assert std.f32.abs(imported.positions[i].x - orig.positions[i].x) < 1.0e-6
+        assert std.f32.abs(imported.positions[i].y - orig.positions[i].y) < 1.0e-6
+        assert std.f32.abs(imported.positions[i].z - orig.positions[i].z) < 1.0e-6
+        assert imported.tint_ao[i] == orig.tint_ao[i]
+        let (mat, _, _, _) = core.unpack_material_wind(imported.material_wind[i])
+        assert mat == core.MAT_ROCK
+    }
+    for i in 0u64..orig.indices.len() {
+        assert imported.indices[i] == orig.indices[i]
+    }
+
+    let dag = geom.clod_build(imported, 5u32)
+    assert dag.clusters.len() > 0u64
+    let vox = geom.voxelize_mesh_to_bricks(imported, 0.25)
+    assert vox.bricks.len() > 0u64
+    assert vox.attrs.len() > 0u64
+}
+
+test "glb import auto-generates smooth normals when NORMAL attribute is omitted" {
+    let bin = std.bytes.Bytes.new()
+    // 3 vertices forming a CCW triangle in XY plane (normal should be +Z).
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(2.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 2.0, 0.0))
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let glb = build_custom_glb(std.bytes.of_str(json), bin_vec)
+
+    let mesh = glb_import_raw_mesh(glb, core.MAT_ROCK)?
+    assert mesh.positions.len() == 3u64
+    assert mesh.indices.len() == 3u64
+    assert mesh.indices[0] == 0u32 && mesh.indices[1] == 1u32 && mesh.indices[2] == 2u32
+    for i in 0u64..3u64 {
+        assert std.f32.abs(mesh.normals[i].x) < 1.0e-5
+        assert std.f32.abs(mesh.normals[i].y) < 1.0e-5
+        assert std.f32.abs(mesh.normals[i].z - 1.0) < 1.0e-5
+    }
+}
+
+test "glb import supports u8, u16, and u32 index buffers plus baseColorFactor and doubleSided" {
+    // Positions: 3 verts (36 bytes), followed by u8 indices (3 bytes + 1 pad = 4),
+    // u16 indices (6 bytes + 2 pad = 8), u32 indices (12 bytes).
+    let bin = std.bytes.Bytes.new()
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(1.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 1.0, 0.0))
+    // offset 36: u8 indices [0, 1, 2]
+    bin.push_byte(0u8); bin.push_byte(1u8); bin.push_byte(2u8); bin.push_byte(0u8)
+    // offset 40: u16 indices [2, 0, 1]
+    bin.push_u16_le(2u16); bin.push_u16_le(0u16); bin.push_u16_le(1u16); bin.push_u16_le(0u16)
+    // offset 48: u32 indices [1, 2, 0]
+    bin.push_u32_le(1u32); bin.push_u32_le(2u32); bin.push_u32_le(0u32)
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":60}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":3},{\"buffer\":0,\"byteOffset\":40,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":3,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,0.25,1.0,0.8]},\"doubleSided\":true}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0},{\"attributes\":{\"POSITION\":0},\"indices\":2,\"material\":0},{\"attributes\":{\"POSITION\":0},\"indices\":3,\"material\":0}]}]}"
+    let glb = build_custom_glb(std.bytes.of_str(json), bin_vec)
+
+    let mesh = glb_import_raw_mesh(glb, core.MAT_FERN)?
+    assert mesh.two_sided == true
+    assert mesh.positions.len() == 9u64
+    assert mesh.indices.len() == 9u64
+    // Prim 0 (u8): 0,1,2; Prim 1 (u16): 5,3,4; Prim 2 (u32): 7,8,6.
+    assert mesh.indices[0] == 0u32 && mesh.indices[1] == 1u32 && mesh.indices[2] == 2u32
+    assert mesh.indices[3] == 5u32 && mesh.indices[4] == 3u32 && mesh.indices[5] == 4u32
+    assert mesh.indices[6] == 7u32 && mesh.indices[7] == 8u32 && mesh.indices[8] == 6u32
+
+    let (r, g, b, ao) = core.unpack_tint_ao(mesh.tint_ao[0])
+    assert r == 128u8
+    assert g == 64u8
+    assert b == 255u8
+    assert ao == 204u8
+}
+
+test "glb import flattens parent-child TRS hierarchy transforms onto positions and normals" {
+    let bin = std.bytes.Bytes.new()
+    // Single triangle at local (1,0,0), (1,1,0), (0,0,0) with local normal (0,0,1).
+    push_vec3_le(mut bin, core.vec3(1.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(1.0, 1.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    // Parent node 0: translate (10, 0, 0), rotate +90 deg around +Y (sin 45 = cos 45 = 0.70710678), scale (2, 2, 2).
+    // Child node 1: translate (0, 3, 0), mesh 0.
+    // Local (1, 0, 0) -> child (1, 3, 0) -> scale (2, 6, 0) -> rot +90Y (0, 6, -2) -> trans (10, 6, -2).
+    // Local normal (0, 0, 1) -> rot +90Y -> (1, 0, 0).
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"translation\":[10,0,0],\"rotation\":[0,0.70710678,0,0.70710678],\"scale\":[2,2,2],\"children\":[1]},{\"translation\":[0,3,0],\"mesh\":0}],\"buffers\":[{\"byteLength\":72}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}]}"
+    let glb = build_custom_glb(std.bytes.of_str(json), bin_vec)
+
+    let mesh = glb_import_raw_mesh(glb, core.MAT_BARK)?
+    assert mesh.positions.len() == 3u64
+    assert std.f32.abs(mesh.positions[0].x - 10.0) < 1.0e-4
+    assert std.f32.abs(mesh.positions[0].y - 6.0) < 1.0e-4
+    assert std.f32.abs(mesh.positions[0].z - (-2.0)) < 1.0e-4
+    assert std.f32.abs(mesh.normals[0].x - 1.0) < 1.0e-4
+    assert std.f32.abs(mesh.normals[0].y) < 1.0e-4
+    assert std.f32.abs(mesh.normals[0].z) < 1.0e-4
+}
+
+test "glb import fails closed on truncated, corrupt header, corrupt chunk, bad JSON, and OOB buffers" {
+    let valid = glb_export_raw_mesh(geom.gen_mossy_boulder(7u32, 1.0))
+
+    // Truncated header.
+    let err_short = import_expect_err(valid[0u64..8u64])
+    assert err_short == .BadHeader
+
+    // Wrong magic.
+    let bad_magic = clone_bytes(valid)
+    bad_magic[0] = 0x00u8
+    assert import_expect_err(bad_magic) == .BadHeader
+
+    // Wrong version (1 instead of 2).
+    let bad_ver = clone_bytes(valid)
+    bad_ver[4] = 1u8
+    assert import_expect_err(bad_ver) == .BadHeader
+
+    // Truncated payload (total_len > bytes.len()).
+    assert import_expect_err(valid[0u64..valid.len() - 4u64]) == .BadHeader
+
+    // Corrupt chunk 0 type (not JSON).
+    let bad_chunk = clone_bytes(valid)
+    bad_chunk[16] = 0x58u8
+    assert import_expect_err(bad_chunk) == .BadChunk
+
+    // Corrupt JSON payload.
+    let bad_json = build_custom_glb(std.bytes.of_str("{not valid json"), [])
+    assert import_expect_err(bad_json) == .BadJson
+
+    // Empty mesh (valid glTF JSON with no meshes).
+    let empty_mesh = build_custom_glb(std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"}}"), [])
+    assert import_expect_err(empty_mesh) == .EmptyMesh
+
+    // Accessor byteLength exceeds BIN chunk.
+    let oob_json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":9999}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":9999}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let oob_glb = build_custom_glb(std.bytes.of_str(oob_json), [0u8, 0u8, 0u8, 0u8])
+    assert import_expect_err(oob_glb) == .OutOfBounds
+
+    // Cyclic node graph fails closed with BadJson.
+    let cyc_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"
+    let cyc_glb = build_custom_glb(std.bytes.of_str(cyc_json), [])
+    assert import_expect_err(cyc_glb) == .BadJson
+}
+
+test "glb import respects interleaved byteStride, accessor byteOffset, and COLOR_0 f32/u16 formats" {
+    // Interleaved vertex buffer with stride = 28 bytes:
+    //   0..12: POSITION (VEC3 f32)
+    //  12..24: COLOR_0  (VEC3 f32)
+    //  24..28: padding
+    // Plus a second bufferView with COLOR_0 (VEC4 u16) at offset 84.
+    let bin = std.bytes.Bytes.new()
+    // Vertex 0: pos=(0,0,0), col=(1.0, 0.5, 0.0)
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(1.0, 0.5, 0.0))
+    bin.push_u32_le(0u32)
+    // Vertex 1: pos=(1,0,0), col=(0.5, 1.0, 0.5)
+    push_vec3_le(mut bin, core.vec3(1.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.5, 1.0, 0.5))
+    bin.push_u32_le(0u32)
+    // Vertex 2: pos=(0,1,0), col=(0.0, 0.25, 1.0)
+    push_vec3_le(mut bin, core.vec3(0.0, 1.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.25, 1.0))
+    bin.push_u32_le(0u32)
+    // Offset 84: 3 x VEC4 u16 colors (24 bytes): [65535, 32768, 0, 16384] each.
+    for _ in 0u64..3u64 {
+        bin.push_u16_le(65535u16)
+        bin.push_u16_le(32768u16)
+        bin.push_u16_le(0u16)
+        bin.push_u16_le(16384u16)
+    }
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":108}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":84,\"byteStride\":28},{\"buffer\":0,\"byteOffset\":84,\"byteLength\":24}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"byteOffset\":0,\"componentType\":5123,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,1.0,1.0,1.0]}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"COLOR_0\":1},\"material\":0},{\"attributes\":{\"POSITION\":0,\"COLOR_0\":2}}]}]}"
+    let glb = build_custom_glb(std.bytes.of_str(json), bin_vec)
+
+    let mesh = glb_import_raw_mesh(glb, core.MAT_MOSS)?
+    assert mesh.positions.len() == 6u64
+    // Prim 0 vertex 0: f32 (1.0, 0.5, 0.0, 1.0) * baseColorFactor (0.5, 1.0, 1.0, 1.0) -> (128, 128, 0, 255).
+    let (r0, g0, b0, a0) = core.unpack_tint_ao(mesh.tint_ao[0])
+    assert r0 == 128u8 && g0 == 128u8 && b0 == 0u8 && a0 == 255u8
+    // Prim 1 vertex 3: u16 (65535, 32768, 0, 16384) -> (255, 128, 0, 64).
+    let (r3, g3, b3, a3) = core.unpack_tint_ao(mesh.tint_ao[3])
+    assert r3 == 255u8 && g3 == 128u8 && b3 == 0u8 && a3 == 64u8
+}
+
+test "glb import preserves exact normals on millimetre-scale (0.001) nodes" {
+    let bin = std.bytes.Bytes.new()
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(1000.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 1000.0, 0.0))
+    // Local normals pointing along +Z (not +Y) so collapsing to (0, 1, 0) fails immediately.
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 1.0))
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"scale\":[0.001,0.001,0.001],\"mesh\":0}],\"buffers\":[{\"byteLength\":72}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}]}"
+    let glb = build_custom_glb(std.bytes.of_str(json), bin_vec)
+
+    let mesh = glb_import_raw_mesh(glb, core.MAT_ROCK)?
+    assert mesh.positions.len() == 3u64
+    assert std.f32.abs(mesh.positions[1].x - 1.0) < 1.0e-5
+    for i in 0u64..3u64 {
+        assert std.f32.abs(mesh.normals[i].x) < 1.0e-5
+        assert std.f32.abs(mesh.normals[i].y) < 1.0e-5
+        assert std.f32.abs(mesh.normals[i].z - 1.0) < 1.0e-5
+    }
+}
+
+test "glb import rejects sparse accessors, non-empty extensionsRequired, and diamond DAGs; sanitizes NaN" {
+    let bin = std.bytes.Bytes.new()
+    push_vec3_le(mut bin, core.vec3(0.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(1.0, 0.0, 0.0))
+    push_vec3_le(mut bin, core.vec3(0.0, 1.0, 0.0))
+    let bin_vec = std.bytes.Bytes.into_vec(move bin)
+
+    // Sparse accessor must fail closed with UnsupportedAccessor.
+    let sparse_json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"sparse\":{\"count\":1}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    assert import_expect_err(build_custom_glb(std.bytes.of_str(sparse_json), bin_vec)) == .UnsupportedAccessor
+
+    // Non-empty extensionsRequired must fail closed with UnsupportedAccessor.
+    let ext_req_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    assert import_expect_err(build_custom_glb(std.bytes.of_str(ext_req_json), bin_vec)) == .UnsupportedAccessor
+
+    // Empty extensionsRequired array is valid.
+    let ext_empty_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let ok_mesh = glb_import_raw_mesh(build_custom_glb(std.bytes.of_str(ext_empty_json), bin_vec), core.MAT_ROCK)?
+    assert ok_mesh.positions.len() == 3u64
+
+    // Diamond DAG (node 1 referenced twice) fails closed with BadJson instead of exponential traversal.
+    let dag_json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1,1]},{\"mesh\":0}],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    assert import_expect_err(build_custom_glb(std.bytes.of_str(dag_json), bin_vec)) == .BadJson
+
+    // NaN/Inf floats in exported RawMesh are sanitized to 0.0 in BIN and roundtrip cleanly.
+    let nan_val = 0.0 / 0.0
+    let dirty = geom.RawMesh {
+        positions: [core.vec3(nan_val, 0.0, 0.0), core.vec3(1.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0)],
+        normals: [core.vec3(0.0, nan_val, 1.0), core.vec3(0.0, 0.0, 1.0), core.vec3(0.0, 0.0, 1.0)],
+        tint_ao: [core.pack_tint_ao(255u8, 255u8, 255u8, 255u8), core.pack_tint_ao(255u8, 255u8, 255u8, 255u8), core.pack_tint_ao(255u8, 255u8, 255u8, 255u8)],
+        material_wind: [core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8), core.pack_material_wind(core.MAT_ROCK, 0u32, 0u8, 0u8)],
+        indices: [0u32, 1u32, 2u32],
+        two_sided: false,
+    }
+    let clean_rt = glb_import_raw_mesh(glb_export_raw_mesh(dirty), core.MAT_ROCK)?
+    assert std.f32.is_finite(clean_rt.positions[0].x) && clean_rt.positions[0].x == 0.0
+    assert std.f32.is_finite(clean_rt.normals[0].y)
+    assert f32_to_u8_norm(nan_val) == 0u8
+}
+
+priv fn push_vec3_le(mut b: std.bytes.Bytes, v: core.Vec3) {
+    b.push_u32_le(std.f32.to_bits(v.x))
+    b.push_u32_le(std.f32.to_bits(v.y))
+    b.push_u32_le(std.f32.to_bits(v.z))
+}
+
+priv fn build_custom_glb(json_raw: [u8], bin_raw: [u8]) -> Vec<u8> {
+    let json_pad = (4u64 - (json_raw.len() & 3u64)) & 3u64
+    let json_len = json_raw.len() + json_pad
+    let bin_pad = (4u64 - (bin_raw.len() & 3u64)) & 3u64
+    let bin_len = bin_raw.len() + bin_pad
+    let has_bin = bin_raw.len() > 0u64
+    let total = 12u64 + 8u64 + json_len + (if has_bin { 8u64 + bin_len } else { 0u64 })
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(0x4654_6C67u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(json_len.to_u32())
+    out.push_u32_le(0x4E4F_534Au32)
+    out.push_bytes(json_raw)
+    for _ in 0u64..json_pad { out.push_byte(0x20u8) }
+    if has_bin {
+        out.push_u32_le(bin_len.to_u32())
+        out.push_u32_le(0x004E_4942u32)
+        out.push_bytes(bin_raw)
+        for _ in 0u64..bin_pad { out.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn import_expect_err(bytes: [u8]) -> GlbError {
+    try {
+        let _ = glb_import_raw_mesh(bytes, core.MAT_ROCK)?
+        fail_unreachable_glb()
+    } catch {
+        e => e
+    }
+}
+
+priv fn fail_unreachable_glb() -> GlbError {
+    assert false
+    .EmptyMesh
+}

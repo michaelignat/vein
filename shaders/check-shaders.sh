@@ -26,11 +26,13 @@ compile_pair() {
     -o "$OUT/${tag}.metal"
 }
 
-echo "Compiling all Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
+echo "Compiling all 8 Vein Slang shaders -> Vulkan 1.3 SPIR-V + Metal 3 MSL..."
 compile_pair "hiz_reduce.slang" "hizReduceMinMain" "compute" "hiz"
 compile_pair "cull_clusters.slang" "cullClustersMain" "compute" "cull"
 compile_pair "vis_meshlet.slang" "visMeshletMain" "mesh" "vis_mesh"
 compile_pair "vis_meshlet.slang" "visFragmentMain" "fragment" "vis_frag"
+compile_pair "shadow_meshlet.slang" "shadowMeshletMain" "mesh" "shadow_mesh"
+compile_pair "synth_pbr_textures.slang" "synthPbrMain" "compute" "synth_pbr"
 compile_pair "vox_raymarch.slang" "voxRaymarchMain" "compute" "vox"
 compile_pair "shade_visibility.slang" "shadeVisibilityMain" "compute" "shade"
 
@@ -83,16 +85,24 @@ expected_uniforms = {
     "cull": ("uCull", 224, {
         "view": 0, "frustumPlanes": 64, "cameraPosAndLodScale": 160, "projParams": 176,
         "workItemCount": 192, "maxVisibleClusters": 196, "hizWidth": 200, "hizHeight": 204,
-        "hizMipCount": 208, "enableHiZ": 212, "emitIndexedFallback": 216, "pad0": 220,
+        "hizMipCount": 208, "enableHiZ": 212, "emitIndexedFallback": 216, "disableNormalCone": 220,
     }),
     "vis_mesh": ("uView", 112, {
         "viewProj": 0, "visibleClusterCount": 64, "visPad0": 68, "visPad1": 72, "visPad2": 76,
         "windDirAndStrength": 80, "timeSec": 96, "pad0": 100, "pad1": 104, "pad2": 108,
     }),
-    "shade": ("uShade", 160, {
+    "shadow_mesh": ("uView", 112, {
+        "viewProj": 0, "visibleClusterCount": 64, "visPad0": 68, "visPad1": 72, "visPad2": 76,
+        "windDirAndStrength": 80, "timeSec": 96, "pad0": 100, "pad1": 104, "pad2": 108,
+    }),
+    "synth_pbr": ("uSynth", 16, {
+        "texSize": 0, "layerCount": 4, "pad0": 8, "pad1": 12,
+    }),
+    "shade": ("uShade", 384, {
         "viewProj": 0, "sunDirAndIntensity": 64, "skyColorAndAmbient": 80,
         "cameraPosAndTime": 96, "windDirAndStrength": 112, "fogColorAndGroundY": 128,
         "screenWidth": 144, "screenHeight": 148, "debugView": 152, "nearPlane": 156,
+        "lightVP": 160, "cascadeSplits": 352, "cascadeTexelDepthScale": 368,
     }),
     "vox": ("uVox", 112, {
         "invViewProj": 0, "cameraPos": 64, "sunDir": 80,
@@ -126,6 +136,19 @@ expected_spv_bindings = {
         "gVertices": ("descriptorTableSlot", 4),
         "gTriangles": ("descriptorTableSlot", 5),
     },
+    "shadow_mesh": {
+        "uView": ("descriptorTableSlot", 0),
+        "gInstances": ("descriptorTableSlot", 1),
+        "gClusters": ("descriptorTableSlot", 2),
+        "gVisibleClusters": ("descriptorTableSlot", 3),
+        "gVertices": ("descriptorTableSlot", 4),
+        "gTriangles": ("descriptorTableSlot", 5),
+    },
+    "synth_pbr": {
+        "uSynth": ("descriptorTableSlot", 0),
+        "gAlbedoAOOut": ("descriptorTableSlot", 1),
+        "gNormalRHOut": ("descriptorTableSlot", 2),
+    },
     "shade": {
         "uShade": ("descriptorTableSlot", 0),
         "gVisBuffer": ("descriptorTableSlot", 1),
@@ -136,6 +159,11 @@ expected_spv_bindings = {
         "gVertices": ("descriptorTableSlot", 6),
         "gTriangles": ("descriptorTableSlot", 7),
         "gOutHdr": ("descriptorTableSlot", 8),
+        "gShadowMap": ("descriptorTableSlot", 9),
+        "gShadowCmp": ("descriptorTableSlot", 10),
+        "gAlbedoAO": ("descriptorTableSlot", 11),
+        "gNormalRH": ("descriptorTableSlot", 12),
+        "gMaterialSampler": ("descriptorTableSlot", 13),
     },
     "vox": {
         "uVox": ("descriptorTableSlot", 0),
@@ -146,8 +174,9 @@ expected_spv_bindings = {
     },
 }
 
-# Exact Metal 3 buffer/texture slots (matching native/gpu/vein_metal.m):
-# Slang reflects Metal [[buffer(N)]] as kind="constantBuffer" and [[texture(N)]] as kind="shaderResource".
+# Exact Metal 3 buffer/texture/sampler slots (matching native/gpu/vein_metal.m):
+# Slang reflects Metal [[buffer(N)]] as kind="constantBuffer", [[texture(N)]] as kind="shaderResource",
+# and [[sampler(N)]] as kind="samplerState".
 expected_metal_bindings = {
     "hiz": {
         "uHiZ": ("constantBuffer", 0),
@@ -173,6 +202,19 @@ expected_metal_bindings = {
         "gVertices": ("constantBuffer", 4),
         "gTriangles": ("constantBuffer", 5),
     },
+    "shadow_mesh": {
+        "uView": ("constantBuffer", 0),
+        "gInstances": ("constantBuffer", 1),
+        "gClusters": ("constantBuffer", 2),
+        "gVisibleClusters": ("constantBuffer", 3),
+        "gVertices": ("constantBuffer", 4),
+        "gTriangles": ("constantBuffer", 5),
+    },
+    "synth_pbr": {
+        "uSynth": ("constantBuffer", 0),
+        "gAlbedoAOOut": ("shaderResource", 0),
+        "gNormalRHOut": ("shaderResource", 1),
+    },
     "shade": {
         "uShade": ("constantBuffer", 0),
         "gVisBuffer": ("shaderResource", 0),
@@ -183,6 +225,11 @@ expected_metal_bindings = {
         "gVertices": ("constantBuffer", 4),
         "gTriangles": ("constantBuffer", 5),
         "gOutHdr": ("shaderResource", 2),
+        "gShadowMap": ("shaderResource", 3),
+        "gShadowCmp": ("samplerState", 0),
+        "gAlbedoAO": ("shaderResource", 4),
+        "gNormalRH": ("shaderResource", 5),
+        "gMaterialSampler": ("samplerState", 1),
     },
     "vox": {
         "uVox": ("constantBuffer", 0),
@@ -234,6 +281,8 @@ verify_struct_buffers(os.path.join(out, "cull.spv.reflect.json"), expected_cull)
 verify_struct_buffers(os.path.join(out, "cull.metal.reflect.json"), expected_cull)
 verify_struct_buffers(os.path.join(out, "vis_mesh.spv.reflect.json"), expected_vertices)
 verify_struct_buffers(os.path.join(out, "vis_mesh.metal.reflect.json"), expected_vertices)
+verify_struct_buffers(os.path.join(out, "shadow_mesh.spv.reflect.json"), expected_vertices)
+verify_struct_buffers(os.path.join(out, "shadow_mesh.metal.reflect.json"), expected_vertices)
 verify_struct_buffers(os.path.join(out, "shade.spv.reflect.json"), expected_vertices)
 verify_struct_buffers(os.path.join(out, "shade.metal.reflect.json"), expected_vertices)
 verify_struct_buffers(os.path.join(out, "vox.spv.reflect.json"), expected_vox)
@@ -243,16 +292,16 @@ for tag, (uname, sz, fields) in expected_uniforms.items():
     verify_uniform(os.path.join(out, f"{tag}.spv.reflect.json"), uname, sz, fields)
     verify_uniform(os.path.join(out, f"{tag}.metal.reflect.json"), uname, sz, fields)
 
-for tag in ("hiz", "cull", "vis_mesh", "shade", "vox"):
+for tag in ("hiz", "cull", "vis_mesh", "shadow_mesh", "synth_pbr", "shade", "vox"):
     verify_bindings(os.path.join(out, f"{tag}.spv.reflect.json"), expected_spv_bindings[tag])
     verify_bindings(os.path.join(out, f"{tag}.metal.reflect.json"), expected_metal_bindings[tag])
 
 # Assert explicit column-major matrix storage in Metal 3 output (never row-major default).
-for tag in ("cull", "vis_mesh", "shade", "vox"):
+for tag in ("cull", "vis_mesh", "shadow_mesh", "shade", "vox"):
     msl = open(os.path.join(out, f"{tag}.metal")).read()
     assert "_MatrixStorage_float4x4_ColMajor" in msl, f"{tag}.metal: expected column_major float4x4 storage"
     assert "_MatrixStorage_float4x4_RowMajor" not in msl, f"{tag}.metal: unexpected row_major float4x4 storage"
-print("Column-major matrix layout verified for cull.metal, vis_mesh.metal, shade.metal, and vox.metal.")
+print("Column-major matrix layout verified for cull.metal, vis_mesh.metal, shadow_mesh.metal, shade.metal, and vox.metal.")
 PY
 
-echo "All 6 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."
+echo "All 8 Slang entrypoints compiled cleanly to Vulkan 1.3 SPIR-V and Metal 3 MSL."

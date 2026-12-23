@@ -12,7 +12,7 @@ struct CullUniforms {
     uint hizMipCount;
     uint enableHiZ;
     uint emitIndexedFallback;
-    uint pad0;
+    uint disableNormalCone;
 };
 
 struct CullWorkItem {
@@ -121,8 +121,9 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
 
         bool visible = frustumContainsSphere(worldCenter, worldRadius);
 
-        // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise).
-        if (visible) {
+        // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise),
+        // and disabled during shadow cascade passes where back-facing-to-camera clusters still cast shadows.
+        if (visible && uCull.disableNormalCone == 0u) {
             bool uniformPosScale = (scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0) &&
                 (minScale >= maxScale * 0.99);
             if (uniformPosScale && cl.normalCone != NORMAL_CONE_DISABLED) {

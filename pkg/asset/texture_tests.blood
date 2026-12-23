@@ -1,0 +1,344 @@
+namespace asset
+
+test "png_decode_rgba8 roundtrips core.png_encode_rgba8 byte-for-byte including multi-block IDAT" {
+    let sizes: [u32; 3] = [1u32, 19u32, 180u32]
+    for k in 0u64..3u64 {
+        let w = sizes[k]
+        let h = if k == 1u64 { 11u32 } else { sizes[k] }
+        let rgba = core.image_fill_test_pattern(w, h)
+        let png = core.png_encode_rgba8(w, h, rgba)
+        let (dw, dh, decoded) = png_decode_rgba8(png)?
+        assert dw == w
+        assert dh == h
+        assert decoded.len() == rgba.len()
+        for i in 0u64..rgba.len() {
+            assert decoded[i] == rgba[i]
+        }
+    }
+}
+
+test "png_decode_rgba8 unfilters PNG scanlines for filter modes 0, 1, 2, 3, and 4" {
+    // 4x5 RGBA8 image where row y uses PNG filter type y (0=None, 1=Sub, 2=Up, 3=Avg, 4=Paeth).
+    let w: u32 = 4u32
+    let h: u32 = 5u32
+    let row_bytes = w.to_u64() * 4u64
+    let pixels = core.image_fill_test_pattern(w, h)
+    let raw = std.bytes.Bytes.with_capacity(h.to_u64() * (1u64 + row_bytes))
+
+    for y in 0u64..h.to_u64() {
+        let ftype = y.to_u8()
+        raw.push_byte(ftype)
+        for x in 0u64..row_bytes {
+            let cur = pixels[y * row_bytes + x]
+            let a: u8 = if x >= 4u64 { pixels[y * row_bytes + x - 4u64] } else { 0u8 }
+            let b: u8 = if y > 0u64 { pixels[(y - 1u64) * row_bytes + x] } else { 0u8 }
+            let c: u8 = if x >= 4u64 && y > 0u64 { pixels[(y - 1u64) * row_bytes + x - 4u64] } else { 0u8 }
+            let pred: u8 = if ftype == 0u8 {
+                0u8
+            } else if ftype == 1u8 {
+                a
+            } else if ftype == 2u8 {
+                b
+            } else if ftype == 3u8 {
+                ((a.to_u32() + b.to_u32()) >> 1u32).to_u8()
+            } else {
+                paeth_ref(a, b, c)
+            }
+            raw.push_byte(sub_u8_wrap(cur, pred))
+        }
+    }
+
+    let png = encode_raw_scanlines_png(w, h, raw.view_of())
+    let (dw, dh, decoded) = png_decode_rgba8(png)?
+    assert dw == w && dh == h
+    assert decoded.len() == pixels.len()
+    for i in 0u64..pixels.len() {
+        assert decoded[i] == pixels[i]
+    }
+}
+
+test "png_decode_rgba8 rejects corrupt signature, CRC, Adler-32, zlib framing, and truncation" {
+    let rgba = core.image_fill_test_pattern(8u32, 8u32)
+    let png = core.png_encode_rgba8(8u32, 8u32, rgba)
+
+    // Corrupt signature.
+    let bad_sig = copy_bytes(png)
+    bad_sig[0] = 0x00u8
+    assert decode_expect_err(bad_sig) == .BadSignature
+
+    // Truncated mid-file.
+    assert decode_expect_err(png[0u64..20u64]) == .Truncated
+
+    // Corrupt IHDR CRC-32.
+    let bad_crc = copy_bytes(png)
+    bad_crc[29] = bad_crc[29] ^ 0x01u8
+    assert decode_expect_err(bad_crc) == .BadCrc
+
+    // Corrupt Adler-32 trailer inside IDAT (recomputing IDAT CRC so CRC check passes and Adler fails!).
+    let bad_adler = copy_bytes(png)
+    let idat_pos: u64 = 8u64 + 25u64
+    let idat_len = std.bytes.load_u32_be(bad_adler, idat_pos).to_u64()
+    let adler_byte = idat_pos + 8u64 + idat_len - 1u64
+    bad_adler[adler_byte] = bad_adler[adler_byte] ^ 0xFFu8
+    let new_crc = core.crc32_ieee(bad_adler[idat_pos + 4u64..idat_pos + 8u64 + idat_len])
+    put_u32_be_vec(mut bad_adler, idat_pos + 8u64 + idat_len, new_crc)
+    assert decode_expect_err(bad_adler) == .BadAdler
+
+    // Corrupt zlib FLG check byte (recomputing IDAT CRC so zlib validation triggers).
+    let bad_zlib = copy_bytes(png)
+    bad_zlib[idat_pos + 9u64] = bad_zlib[idat_pos + 9u64] ^ 0x01u8
+    let new_crc2 = core.crc32_ieee(bad_zlib[idat_pos + 4u64..idat_pos + 8u64 + idat_len])
+    put_u32_be_vec(mut bad_zlib, idat_pos + 8u64 + idat_len, new_crc2)
+    assert decode_expect_err(bad_zlib) == .BadZlib
+}
+
+test "pack_pbr_texture_layer packs albedo+AO and normalXY+roughness+height cleanly" {
+    let w: u32 = 2u32
+    let h: u32 = 2u32
+    let albedo: Vec<u8> = [
+        10u8, 20u8, 30u8, 200u8,
+        40u8, 50u8, 60u8, 210u8,
+        70u8, 80u8, 90u8, 220u8,
+        100u8, 110u8, 120u8, 230u8,
+    ]
+    let normal: Vec<u8> = [
+        120u8, 136u8, 255u8, 255u8,
+        124u8, 132u8, 255u8, 255u8,
+        128u8, 128u8, 255u8, 255u8,
+        132u8, 124u8, 255u8, 255u8,
+    ]
+    let rough_r: Vec<u8> = [150u8, 160u8, 170u8, 180u8]
+    let height_r: Vec<u8> = [10u8, 64u8, 128u8, 240u8]
+
+    let layer = pack_pbr_texture_layer(w, h, albedo, normal, rough_r, height_r)
+    assert layer.width == 2u32 && layer.height == 2u32
+    assert layer.albedo_ao.len() == 16u64
+    assert layer.normal_rh.len() == 16u64
+
+    for p in 0u64..4u64 {
+        assert layer.albedo_ao[p * 4u64] == albedo[p * 4u64]
+        assert layer.albedo_ao[p * 4u64 + 1u64] == albedo[p * 4u64 + 1u64]
+        assert layer.albedo_ao[p * 4u64 + 2u64] == albedo[p * 4u64 + 2u64]
+        assert layer.albedo_ao[p * 4u64 + 3u64] == albedo[p * 4u64 + 3u64]
+        assert layer.normal_rh[p * 4u64] == normal[p * 4u64]
+        assert layer.normal_rh[p * 4u64 + 1u64] == normal[p * 4u64 + 1u64]
+        assert layer.normal_rh[p * 4u64 + 2u64] == rough_r[p]
+        assert layer.normal_rh[p * 4u64 + 3u64] == height_r[p]
+    }
+
+    // Also verify RGBA8 decoded maps (4-byte stride reading R channel) and empty fallback defaults.
+    let rough_rgba: Vec<u8> = [
+        150u8, 0u8, 0u8, 255u8,
+        160u8, 0u8, 0u8, 255u8,
+        170u8, 0u8, 0u8, 255u8,
+        180u8, 0u8, 0u8, 255u8,
+    ]
+    let empty: Vec<u8> = []
+    let layer2 = pack_pbr_texture_layer(w, h, empty, empty, rough_rgba, empty)
+    assert layer2.albedo_ao[0] == 128u8 && layer2.albedo_ao[1] == 128u8 && layer2.albedo_ao[2] == 128u8 && layer2.albedo_ao[3] == 255u8
+    assert layer2.normal_rh[0] == 128u8 && layer2.normal_rh[1] == 128u8
+    assert layer2.normal_rh[2] == 150u8 && layer2.normal_rh[3] == 128u8
+    assert layer2.normal_rh[14] == 180u8
+}
+
+test "png_decode_rgba8 decodes real RFC 1951 fixed Huffman (btype=1) RGBA8 and dynamic Huffman (btype=2) RGB8+PLTE PNGs" {
+    // 1) Real zlib fixed-Huffman (btype == 1) 8x4 RGBA8 PNG with alternating 2-pixel stripes.
+    let fixed_png: [u8; 80] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 4u8,
+        8u8, 6u8, 0u8, 0u8, 0u8, 179u8, 205u8, 126u8,
+        240u8, 0u8, 0u8, 0u8, 23u8, 73u8, 68u8, 65u8,
+        84u8, 120u8, 1u8, 99u8, 208u8, 106u8, 184u8, 244u8,
+        63u8, 121u8, 139u8, 195u8, 9u8, 92u8, 52u8, 3u8,
+        237u8, 21u8, 0u8, 0u8, 235u8, 242u8, 73u8, 161u8,
+        220u8, 137u8, 194u8, 32u8, 0u8, 0u8, 0u8, 0u8,
+        73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let (fw, fh, fpx) = png_decode_rgba8(fixed_png)?
+    assert fw == 8u32 && fh == 4u32 && fpx.len() == 128u64
+    for y in 0u64..4u64 {
+        for x in 0u64..8u64 {
+            let off = (y * 8u64 + x) * 4u64
+            if (x & 1u64) == 0u64 {
+                assert fpx[off] == 42u8 && fpx[off + 1u64] == 128u8 && fpx[off + 2u64] == 210u8 && fpx[off + 3u64] == 255u8
+            } else {
+                assert fpx[off] == 99u8 && fpx[off + 1u64] == 180u8 && fpx[off + 2u64] == 64u8 && fpx[off + 3u64] == 200u8
+            }
+        }
+    }
+
+    // 2) Real zlib dynamic-Huffman (btype == 2) 16x16 RGB8 (color_type=2) PNG with optional PLTE chunk
+    // and alternating None/Sub scanline filters, expanded cleanly to RGBA8 (alpha = 255).
+    let dyn_rgb_png: [u8; 278] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 16u8,
+        8u8, 2u8, 0u8, 0u8, 0u8, 144u8, 145u8, 104u8,
+        54u8, 0u8, 0u8, 0u8, 6u8, 80u8, 76u8, 84u8,
+        69u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 213u8,
+        27u8, 180u8, 233u8, 0u8, 0u8, 0u8, 203u8, 73u8,
+        68u8, 65u8, 84u8, 120u8, 218u8, 149u8, 207u8, 161u8,
+        110u8, 131u8, 49u8, 12u8, 4u8, 224u8, 191u8, 96u8,
+        120u8, 164u8, 100u8, 100u8, 164u8, 196u8, 100u8, 120u8,
+        36u8, 164u8, 196u8, 164u8, 36u8, 184u8, 248u8, 30u8,
+        194u8, 248u8, 176u8, 113u8, 176u8, 81u8, 65u8, 176u8,
+        113u8, 158u8, 109u8, 173u8, 170u8, 145u8, 170u8, 127u8,
+        164u8, 88u8, 6u8, 39u8, 89u8, 242u8, 233u8, 219u8,
+        196u8, 100u8, 111u8, 139u8, 105u8, 53u8, 192u8, 104u8,
+        38u8, 110u8, 26u8, 134u8, 52u8, 30u8, 238u8, 135u8,
+        237u8, 237u8, 124u8, 124u8, 31u8, 183u8, 231u8, 222u8,
+        254u8, 195u8, 35u8, 111u8, 187u8, 13u8, 68u8, 33u8,
+        43u8, 5u8, 84u8, 35u8, 156u8, 12u8, 74u8, 82u8,
+        247u8, 27u8, 62u8, 175u8, 47u8, 191u8, 159u8, 97u8,
+        191u8, 193u8, 165u8, 184u8, 86u8, 199u8, 253u8, 185u8,
+        185u8, 184u8, 107u8, 56u8, 210u8, 39u8, 134u8, 175u8,
+        85u8, 67u8, 67u8, 105u8, 172u8, 77u8, 208u8, 212u8,
+        26u8, 188u8, 49u8, 154u8, 100u8, 155u8, 24u8, 78u8,
+        171u8, 134u8, 144u8, 18u8, 90u8, 3u8, 8u8, 90u8,
+        136u8, 135u8, 70u8, 32u8, 99u8, 98u8, 248u8, 89u8,
+        53u8, 116u8, 148u8, 206u8, 218u8, 5u8, 93u8, 173u8,
+        195u8, 59u8, 163u8, 75u8, 246u8, 137u8, 225u8, 119u8,
+        213u8, 144u8, 82u8, 82u8, 107u8, 2u8, 73u8, 75u8,
+        241u8, 212u8, 72u8, 100u8, 78u8, 12u8, 231u8, 85u8,
+        195u8, 64u8, 25u8, 172u8, 67u8, 48u8, 212u8, 6u8,
+        124u8, 48u8, 134u8, 228u8, 152u8, 24u8, 46u8, 239u8,
+        13u8, 127u8, 191u8, 136u8, 166u8, 89u8, 239u8, 197u8,
+        202u8, 137u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8,
+        78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let (dw, dh, dpx) = png_decode_rgba8(dyn_rgb_png)?
+    assert dw == 16u32 && dh == 16u32 && dpx.len() == 1024u64
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let off = (y * 16u64 + x) * 4u64
+            let exp_r: u8 = if x < 8u64 { 40u8 } else { ((40u64 + (x - 8u64) * 20u64) & 255u64).to_u8() }
+            let exp_g: u8 = if x < 8u64 { 120u8 } else { ((120u64 + y * 5u64) & 255u64).to_u8() }
+            let exp_b: u8 = if x < 8u64 { 40u8 } else { ((40u64 + ((x + y) & 3u64) * 30u64) & 255u64).to_u8() }
+            assert dpx[off] == exp_r && dpx[off + 1u64] == exp_g && dpx[off + 2u64] == exp_b && dpx[off + 3u64] == 255u8
+        }
+    }
+}
+
+test "png_decode_rgba8 guards OOM dimension bombs and rejects non-consecutive IDAT chunks" {
+    // 1) Dimension > 16384 rejected in IHDR before any allocation.
+    let bomb_dim = make_ihdr_only_png(16385u32, 1u32, 6u8)
+    assert decode_expect_err(bomb_dim) == .UnsupportedFormat
+
+    // 2) Dimensions within 16384 but raw > 64 MiB (8192x4096 RGBA8 = 128 MiB) rejected before allocation.
+    let bomb_raw = make_ihdr_only_png(8192u32, 4096u32, 6u8)
+    assert decode_expect_err(bomb_raw) == .UnsupportedFormat
+
+    // 3) Non-consecutive IDAT chunks (IDAT -> ancillary tEXt -> IDAT) rejected with BadChunk.
+    let non_contig = std.bytes.Bytes.new()
+    non_contig.push_u32_be(0x8950_4E47u32)
+    non_contig.push_u32_be(0x0D0A_1A0Au32)
+    push_png_chunk(mut non_contig, 0x4948_4452u32, [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 6u8, 0u8, 0u8, 0u8])
+    push_png_chunk(mut non_contig, 0x4944_4154u32, [0x78u8, 0x01u8])
+    push_png_chunk(mut non_contig, 0x7445_5874u32, [65u8, 0u8, 66u8])
+    push_png_chunk(mut non_contig, 0x4944_4154u32, [0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8])
+    push_png_chunk(mut non_contig, 0x4945_4E44u32, [])
+    assert decode_expect_err(non_contig.view_of()) == .BadChunk
+}
+
+@overflow(wrap)
+priv fn sub_u8_wrap(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+priv fn paeth_ref(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = std.i32.abs(p - ai)
+    let pb = std.i32.abs(p - bi)
+    let pc = std.i32.abs(p - ci)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn encode_raw_scanlines_png(width: u32, height: u32, raw_scanlines: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x8950_4E47u32)
+    out.push_u32_be(0x0D0A_1A0Au32)
+
+    // IHDR
+    out.push_u32_be(13u32)
+    let ihdr_s = out.len()
+    out.push_u32_be(0x4948_4452u32)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_byte(8u8); out.push_byte(6u8); out.push_byte(0u8); out.push_byte(0u8); out.push_byte(0u8)
+    let ihdr_crc = core.crc32_ieee(out.view_of()[ihdr_s..out.len()])
+    out.push_u32_be(ihdr_crc)
+
+    // Single stored-block IDAT (< 65535 bytes for test images).
+    let blen = raw_scanlines.len().to_u16()
+    let zlib_len = 2u64 + 5u64 + raw_scanlines.len() + 4u64
+    out.push_u32_be(zlib_len.to_u32())
+    let idat_s = out.len()
+    out.push_u32_be(0x4944_4154u32)
+    out.push_byte(0x78u8); out.push_byte(0x01u8)
+    out.push_byte(1u8)
+    out.push_u16_le(blen)
+    out.push_u16_le(blen ^ 0xFFFFu16)
+    out.push_bytes(raw_scanlines)
+    out.push_u32_be(core.adler32(raw_scanlines))
+    let idat_crc = core.crc32_ieee(out.view_of()[idat_s..out.len()])
+    out.push_u32_be(idat_crc)
+
+    // IEND
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x4945_4E44u32)
+    out.push_u32_be(0xAE42_6082u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn put_u32_be_vec(mut v: Vec<u8>, at: u64, val: u32) {
+    v[at] = ((val >> 24u32) & 0xFFu32).to_u8()
+    v[at + 1u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[at + 3u64] = (val & 0xFFu32).to_u8()
+}
+
+priv fn decode_expect_err(bytes: [u8]) -> PngDecodeError {
+    try {
+        let (_, _, _) = png_decode_rgba8(bytes)?
+        fail_unreachable_png()
+    } catch {
+        e => e
+    }
+}
+
+priv fn fail_unreachable_png() -> PngDecodeError {
+    assert false
+    .Truncated
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: u32, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let s = out.len()
+    out.push_u32_be(chunk_type)
+    out.push_bytes(payload)
+    let crc = core.crc32_ieee(out.view_of()[s..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn make_ihdr_only_png(width: u32, height: u32, color_type: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x8950_4E47u32)
+    out.push_u32_be(0x0D0A_1A0Au32)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8); ihdr.push_byte(color_type); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+    push_png_chunk(mut out, 0x4948_4452u32, ihdr.view_of())
+    push_png_chunk(mut out, 0x4945_4E44u32, [])
+    std.bytes.Bytes.into_vec(move out)
+}

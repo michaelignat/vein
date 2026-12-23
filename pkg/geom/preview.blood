@@ -121,9 +121,46 @@ priv fn preview_bary_vec3(b0: f32, b1: f32, b2: f32, a: core.Vec3, b: core.Vec3,
 }
 
 @inline(always)
-priv fn preview_aces(x: f32) -> f32 {
-    let c = std.f32.max(0.0, x)
-    preview_sat((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14))
+priv fn preview_agx_contrast_poly(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+}
+
+/// Minimal AgX filmic tonemapping (Troy Sobotka's Rec.709 inset matrix `M`, log2
+/// contrast domain `[-12.47393, 4.026069]`, 6th-order polynomial S-curve, precomputed
+/// inverse `invM`, and `pow(max(invM * y, 0), 2.2)` back to linear display RGB before
+/// IEC sRGB encoding). Preserves natural emerald pine greens without ACES yellow shift.
+@inline(always)
+priv fn preview_agx_tonemap(hdr: core.Vec3) -> core.Vec3 {
+    let r = std.f32.max(hdr.x, 0.0)
+    let g = std.f32.max(hdr.y, 0.0)
+    let b = std.f32.max(hdr.z, 0.0)
+
+    let mr = 0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b
+    let mg = 0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b
+    let mb = 0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b
+
+    let min_ev: f32 = -12.47393
+    let max_ev: f32 = 4.026069
+    let inv_span: f32 = 1.0 / (max_ev - min_ev)
+    let lx = (std.f32.clamp(std.f32.log2(std.f32.max(mr, 1.0e-10)), min_ev, max_ev) - min_ev) * inv_span
+    let ly = (std.f32.clamp(std.f32.log2(std.f32.max(mg, 1.0e-10)), min_ev, max_ev) - min_ev) * inv_span
+    let lz = (std.f32.clamp(std.f32.log2(std.f32.max(mb, 1.0e-10)), min_ev, max_ev) - min_ev) * inv_span
+
+    let yr = preview_agx_contrast_poly(lx)
+    let yg = preview_agx_contrast_poly(ly)
+    let yb = preview_agx_contrast_poly(lz)
+
+    let or = std.f32.max(1.19687900512017 * yr - 0.0980208811401368 * yg - 0.0990297440797205 * yb, 0.0)
+    let og = std.f32.max(-0.0528968517574562 * yr + 1.15190312990417 * yg - 0.0989611768448433 * yb, 0.0)
+    let ob = std.f32.max(-0.0529716355144438 * yr - 0.0980434501171241 * yg + 1.15107367264116 * yb, 0.0)
+
+    core.vec3(
+        preview_sat(std.f32.pow(or, 2.2)),
+        preview_sat(std.f32.pow(og, 2.2)),
+        preview_sat(std.f32.pow(ob, 2.2)),
+    )
 }
 
 /// Exact IEC 61966-2-1 sRGB -> linear reflectance transfer function.
@@ -188,9 +225,10 @@ priv fn preview_fbm_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
 
 @inline(always)
 priv fn preview_write_rgba(lin: core.Vec3, mut out: Vec<u8>, off: u64) {
-    out[off] = preview_linear_to_srgb_u8(preview_aces(lin.x * PREVIEW_EXPOSURE))
-    out[off + 1u64] = preview_linear_to_srgb_u8(preview_aces(lin.y * PREVIEW_EXPOSURE))
-    out[off + 2u64] = preview_linear_to_srgb_u8(preview_aces(lin.z * PREVIEW_EXPOSURE))
+    let mapped = preview_agx_tonemap(core.vec3_scale(lin, PREVIEW_EXPOSURE))
+    out[off] = preview_linear_to_srgb_u8(mapped.x)
+    out[off + 1u64] = preview_linear_to_srgb_u8(mapped.y)
+    out[off + 2u64] = preview_linear_to_srgb_u8(mapped.z)
     out[off + 3u64] = 255u8
 }
 
@@ -328,7 +366,7 @@ priv fn preview_shadow_rasterize_projected_tri(p0_in: core.Vec3, p1_in: core.Vec
         let tz = z1; z1 = z2; z2 = tz
         area = -area
     }
-    if area <= 1.0e-5 { return }
+    if !(area > 1.0e-5) { return }
 
     let size_f = sm.size.to_f32()
     let min_xf = std.f32.min(x0, std.f32.min(x1, x2)); let max_xf = std.f32.max(x0, std.f32.max(x1, x2))
@@ -591,11 +629,60 @@ priv fn preview_f_schlick_roughness(ndv: f32, f0: f32, roughness: f32) -> f32 {
     f0 + std.f32.max(1.0 - roughness - f0, 0.0) * (om2 * om2 * om)
 }
 
-/// Shades a surface point using Vein's M6 visibility-buffer lighting model:
-/// world-space material micro-detail, material + sub-material GGX microfacet BRDF
-/// (`D_GGX * Vis_SmithJointApprox * F_Schlick`), PCF 3x3 directional shadows,
-/// backlit foliage SSS, hemisphere bounce * baked AO, moss velvet sheen, and
-/// analytic exponential height fog with Henyey-Greenstein Mie sun in-scattering.
+/// Tangential world-space surface-gradient bump perturbation (`n - proj_T(grad) * height_m`),
+/// clamped to prevent normal inversion across high-gradient seams.
+@inline(always)
+priv fn preview_perturb_normal(n: core.Vec3, grad: core.Vec3, height_m: f32) -> core.Vec3 {
+    let d = core.vec3_dot(grad, n)
+    let gx = (grad.x - n.x * d) * height_m
+    let gy = (grad.y - n.y * d) * height_m
+    let gz = (grad.z - n.z * d) * height_m
+    let g_len_sq = gx * gx + gy * gy + gz * gz
+    let max_slope: f32 = 0.78
+    let scale = if g_len_sq > max_slope * max_slope {
+        max_slope / std.f32.sqrt(g_len_sq)
+    } else {
+        1.0
+    }
+    safe_normalize_up(core.vec3(n.x - gx * scale, n.y - gy * scale, n.z - gz * scale))
+}
+
+@inline(always)
+priv fn preview_bark_height(p: core.Vec3, blend_h: f32) -> f32 {
+    let n_warp = value_noise_3d(p.x * 3.8, p.y * 1.6, p.z * 3.8, 107u32)
+    let n_fiber = value_noise_3d(p.x * 18.0, p.y * 4.5, p.z * 18.0, 223u32)
+    let v_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(p.z, p.x) * 14.0 + n_warp * 5.2 + p.y * 0.45)
+    let h_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(p.z, p.y - 0.28) * 14.0 + n_warp * 4.8 + p.x * 0.55)
+    let furrow = std.f32.lerp(v_furrow, h_furrow, blend_h)
+    geom_smoothstep(0.18, 0.82, furrow * 0.68 + n_fiber * 0.32)
+}
+
+@inline(always)
+priv fn preview_rock_height(p: core.Vec3) -> f32 {
+    let macro_grain = preview_fbm_3d(p.x * 3.4, p.y * 3.4, p.z * 3.4, 307u32)
+    let fine_speckle = value_noise_3d(p.x * 18.0, p.y * 18.0, p.z * 18.0, 409u32)
+    macro_grain * 0.65 + fine_speckle * 0.35
+}
+
+@inline(always)
+priv fn preview_moss_height(p: core.Vec3) -> f32 {
+    let clump = preview_fbm_3d(p.x * 5.2, p.y * 5.2, p.z * 5.2, 881u32)
+    let tuft = value_noise_3d(p.x * 16.0, p.y * 16.0, p.z * 16.0, 887u32)
+    clump * 0.60 + tuft * 0.40
+}
+
+@inline(always)
+priv fn preview_duff_height(x: f32, z: f32) -> f32 {
+    let fine_litter = value_noise_3d(x * 1.8 + 3.7, 0.0, z * 1.8 + 11.2, 809u32)
+    let needle_grain = value_noise_3d(x * 5.2 - 7.1, 0.0, z * 5.2 + 2.3, 863u32)
+    fine_litter * 0.55 + needle_grain * 0.45
+}
+
+/// Shades a surface point using Vein's M7 visibility-buffer lighting model:
+/// world-space material micro-detail + analytical micro-normal bump perturbation,
+/// material + sub-material GGX microfacet BRDF (`D_GGX * Vis_SmithJointApprox * F_Schlick`),
+/// PCF 3x3 directional shadows, backlit foliage SSS, hemisphere bounce * baked AO,
+/// moss velvet sheen, and analytic exponential height fog with Henyey-Greenstein Mie sun in-scattering.
 priv fn preview_shade_surface(
     world_pos: core.Vec3,
     normal: core.Vec3,
@@ -607,15 +694,19 @@ priv fn preview_shade_surface(
     cluster_mode: bool,
     ctx: PreviewRenderContext,
 ) -> core.Vec3 {
-    let v = safe_normalize_up(core.vec3_sub(ctx.basis.eye, world_pos))
+    let delta = core.vec3_sub(world_pos, ctx.basis.eye)
+    let dist = core.vec3_len(delta)
+    let v = if dist > 1.0e-4 { core.vec3_scale(delta, -1.0 / dist) } else { core.vec3(0.0, 1.0, 0.0) }
     let is_foliage = preview_is_foliage_mat(mat_id)
-    let n = if (is_foliage || two_sided) && core.vec3_dot(normal, v) < 0.0 { core.vec3_scale(normal, -1.0) } else { normal }
+    let geo_n = if (is_foliage || two_sided) && core.vec3_dot(normal, v) < 0.0 { core.vec3_scale(normal, -1.0) } else { normal }
 
     if cluster_mode {
-        let ndl_c = preview_sat(core.vec3_dot(n, ctx.sun_dir))
-        return core.vec3_scale(base_albedo, (0.42 + 0.58 * (ndl_c * 0.72 + preview_sat(n.y * 0.5 + 0.5) * 0.28)) * 1.25)
+        let ndl_c = preview_sat(core.vec3_dot(geo_n, ctx.sun_dir))
+        return core.vec3_scale(base_albedo, (0.42 + 0.58 * (ndl_c * 0.72 + preview_sat(geo_n.y * 0.5 + 0.5) * 0.28)) * 1.25)
     }
 
+    let n = geo_n
+    let bump_fade = 1.0 - geom_smoothstep(24.0, 45.0, dist)
     let albedo = base_albedo
     let micro_ao: f32 = 1.0
     let roughness: f32 = 0.55
@@ -628,12 +719,17 @@ priv fn preview_shade_surface(
             roughness = 0.72
             f0 = 0.035
         } else {
-            let n_warp = value_noise_3d(world_pos.x * 3.8, world_pos.y * 1.6, world_pos.z * 3.8, 107u32)
-            let n_fiber = value_noise_3d(world_pos.x * 18.0, world_pos.y * 4.5, world_pos.z * 18.0, 223u32)
-            let v_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.x) * 14.0 + n_warp * 5.2 + world_pos.y * 0.45)
-            let h_furrow = 0.5 + 0.5 * std.f32.sin(std.f32.atan2(world_pos.z, world_pos.y - 0.28) * 14.0 + n_warp * 4.8 + world_pos.x * 0.55)
-            let furrow = std.f32.lerp(v_furrow, h_furrow, geom_smoothstep(0.45, 0.70, std.f32.abs(n.y)))
-            let ridge = geom_smoothstep(0.18, 0.82, furrow * 0.68 + n_fiber * 0.32)
+            let blend_h = geom_smoothstep(0.45, 0.70, std.f32.abs(geo_n.y))
+            let ridge = preview_bark_height(world_pos, blend_h)
+            if bump_fade > 1.0e-3 {
+                let eps: f32 = 0.015
+                let inv_eps: f32 = 1.0 / eps
+                let hx = preview_bark_height(core.vec3(world_pos.x + eps, world_pos.y, world_pos.z), blend_h)
+                let hy = preview_bark_height(core.vec3(world_pos.x, world_pos.y + eps, world_pos.z), blend_h)
+                let hz = preview_bark_height(core.vec3(world_pos.x, world_pos.y, world_pos.z + eps), blend_h)
+                let grad = core.vec3((hx - ridge) * inv_eps, (hy - ridge) * inv_eps, (hz - ridge) * inv_eps)
+                n = preview_perturb_normal(geo_n, grad, 0.018 * bump_fade)
+            }
             albedo = core.vec3_scale(albedo, std.f32.lerp(0.46, 1.24, ridge))
             micro_ao = std.f32.lerp(0.62, 1.0, ridge)
             roughness = 0.35
@@ -645,8 +741,18 @@ priv fn preview_shade_surface(
         let rock_mica = value_noise_3d(world_pos.x * 36.0, world_pos.y * 36.0, world_pos.z * 36.0, 503u32)
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.52, 0.96, macro_grain) * std.f32.lerp(0.72, 1.16, fine_speckle))
         let lichen_n = preview_fbm_3d(world_pos.x * 1.4 + 5.2, world_pos.y * 1.4, world_pos.z * 1.4 + 9.4, 601u32)
-        let rock_lichen = geom_smoothstep(0.55, 0.88, n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
+        let rock_lichen = geom_smoothstep(0.55, 0.88, geo_n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
         albedo = preview_vec3_lerp(albedo, core.vec3(0.042, 0.082, 0.020), rock_lichen * 0.38)
+        if bump_fade > 1.0e-3 {
+            let h0 = macro_grain * 0.65 + fine_speckle * 0.35
+            let eps: f32 = 0.020
+            let inv_eps: f32 = 1.0 / eps
+            let hx = preview_rock_height(core.vec3(world_pos.x + eps, world_pos.y, world_pos.z))
+            let hy = preview_rock_height(core.vec3(world_pos.x, world_pos.y + eps, world_pos.z))
+            let hz = preview_rock_height(core.vec3(world_pos.x, world_pos.y, world_pos.z + eps))
+            let grad = core.vec3((hx - h0) * inv_eps, (hy - h0) * inv_eps, (hz - h0) * inv_eps)
+            n = preview_perturb_normal(geo_n, grad, 0.026 * (1.0 - rock_lichen * 0.55) * bump_fade)
+        }
         micro_ao = std.f32.lerp(0.76, 1.0, macro_grain)
         roughness = std.f32.lerp(std.f32.lerp(0.76, 0.66, rock_mica), 0.90, rock_lichen)
         f0 = std.f32.lerp(0.040, 0.030, rock_lichen)
@@ -654,8 +760,17 @@ priv fn preview_shade_surface(
         let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
         let fine_litter = value_noise_3d(world_pos.x * 1.8 + 3.7, 0.0, world_pos.z * 1.8 + 11.2, 809u32)
         let needle_grain = value_noise_3d(world_pos.x * 5.2 - 7.1, 0.0, world_pos.z * 5.2 + 2.3, 863u32)
-        let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, n.y))
+        let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, geo_n.y))
         albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
+        if bump_fade > 1.0e-3 {
+            let h0 = fine_litter * 0.55 + needle_grain * 0.45
+            let eps: f32 = 0.040
+            let inv_eps: f32 = 1.0 / eps
+            let hx = preview_duff_height(world_pos.x + eps, world_pos.z)
+            let hz = preview_duff_height(world_pos.x, world_pos.z + eps)
+            let grad = core.vec3((hx - h0) * inv_eps, 0.0, (hz - h0) * inv_eps)
+            n = preview_perturb_normal(geo_n, grad, 0.045 * bump_fade)
+        }
         micro_ao = std.f32.lerp(0.84, 1.0, fine_litter)
         roughness = 0.90
         f0 = 0.030
@@ -663,6 +778,16 @@ priv fn preview_shade_surface(
         let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
         let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.56, 0.96, clump) * std.f32.lerp(0.86, 1.12, tuft))
+        if bump_fade > 1.0e-3 {
+            let h0 = clump * 0.60 + tuft * 0.40
+            let eps: f32 = 0.015
+            let inv_eps: f32 = 1.0 / eps
+            let hx = preview_moss_height(core.vec3(world_pos.x + eps, world_pos.y, world_pos.z))
+            let hy = preview_moss_height(core.vec3(world_pos.x, world_pos.y + eps, world_pos.z))
+            let hz = preview_moss_height(core.vec3(world_pos.x, world_pos.y, world_pos.z + eps))
+            let grad = core.vec3((hx - h0) * inv_eps, (hy - h0) * inv_eps, (hz - h0) * inv_eps)
+            n = preview_perturb_normal(geo_n, grad, 0.022 * bump_fade)
+        }
         micro_ao = std.f32.lerp(0.74, 1.0, clump)
         roughness = 0.92
         f0 = 0.030
@@ -680,8 +805,9 @@ priv fn preview_shade_surface(
     let ndv = std.f32.max(core.vec3_dot(n, v), 1.0e-4)
     let ndl_raw = core.vec3_dot(n, ctx.sun_dir)
     let ndl = preview_sat(ndl_raw)
+    let geo_ndl = preview_sat(core.vec3_dot(geo_n, ctx.sun_dir))
     let shadow = if ndl > 1.0e-4 {
-        preview_sample_shadow_pcf(ctx.shadow, world_pos, n, ndl)
+        preview_sample_shadow_pcf(ctx.shadow, world_pos, geo_n, geo_ndl)
     } else {
         0.0
     }
@@ -743,8 +869,6 @@ priv fn preview_shade_surface(
         direct_diff.y + direct_spec.y + sss.y + ambient.y + env_spec.y + sheen.y,
         direct_diff.z + direct_spec.z + sss.z + ambient.z + env_spec.z + sheen.z,
     )
-    let delta = core.vec3_sub(world_pos, ctx.basis.eye)
-    let dist = core.vec3_len(delta)
     if dist > 1.0e-4 {
         preview_apply_atmosphere(lit, core.vec3_scale(delta, 1.0 / dist), dist, ctx)
     } else {
@@ -798,7 +922,7 @@ priv fn preview_rasterize_clipped_tri(
         let ty = y1; y1 = y2; y2 = ty
         area = -area
     }
-    if area <= 1.0e-5 { return }
+    if !(area > 1.0e-5) { return }
 
     let min_xf = std.f32.min(x0, std.f32.min(x1, x2)); let max_xf = std.f32.max(x0, std.f32.max(x1, x2))
     let min_yf = std.f32.min(y0, std.f32.min(y1, y2)); let max_yf = std.f32.max(y0, std.f32.max(y1, y2))
@@ -988,12 +1112,17 @@ priv fn preview_rasterize_mesh_instance(
         })
     }
 
+    let flip_winding = inst.scale.x * inst.scale.y * inst.scale.z < 0.0
     for t in 0..(mesh.indices.len() / 3u64) {
         let i0 = mesh.indices[t * 3u64].to_u64()
         let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
         if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
-        preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut out, mut zbuf)
+        if flip_winding {
+            preview_submit_triangle(verts[i0], verts[i2], verts[i1], mesh.two_sided, false, ctx, mut out, mut zbuf)
+        } else {
+            preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut out, mut zbuf)
+        }
     }
 }
 
@@ -1183,13 +1312,30 @@ pub fn render_scene_preview(
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
 
     let frustum = core.frustum_from_vp_rev_z(ctx.basis.vp)
+    let draw_indices: Vec<u64> = Vec.with_capacity(n_inst)
+    let draw_dists: Vec<f32> = Vec.with_capacity(n_inst)
     for i in 0..n_inst {
         let mi = instances[i].mesh_index.to_u64()
         if mi >= n_meshes { continue }
         let wb = inst_bounds[i]
         if wb.min.x <= wb.max.x && core.frustum_intersects_aabb(frustum, wb) {
-            preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut out, mut zbuf)
+            let d2 = core.vec3_len_sq(core.vec3_sub(core.aabb_center(wb), ctx.basis.eye))
+            let j = draw_indices.len()
+            draw_indices.push(i)
+            draw_dists.push(d2)
+            while j > 0u64 && draw_dists[j - 1u64] > d2 {
+                draw_indices[j] = draw_indices[j - 1u64]
+                draw_dists[j] = draw_dists[j - 1u64]
+                j -= 1u64
+            }
+            draw_indices[j] = i
+            draw_dists[j] = d2
         }
+    }
+    for di in 0..draw_indices.len() {
+        let i = draw_indices[di]
+        let mi = instances[i].mesh_index.to_u64()
+        preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut out, mut zbuf)
     }
     preview_fill_background(ctx, no_disc, zbuf, mut out)
     out
@@ -1388,7 +1534,7 @@ priv fn preview_march_brick_dda(
 
 /// Raymarches sparse 4x4x4 `VoxelBrickHeader` bricks using exact `core.voxel_brick_is_occupied`
 /// and `core.voxel_brick_attr_index` popcount indirection, shaded with directional sun + sky bounce,
-/// exact IEC sRGB8 albedo decode, and ACES tonemapping for direct visual comparison against LOD0 meshes.
+/// exact IEC sRGB8 albedo decode, and AgX filmic tonemapping for direct visual comparison against LOD0 meshes.
 pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: PreviewLight, width: u32, height: u32) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let pixel_count = width.to_u64() * height.to_u64()

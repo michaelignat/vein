@@ -5,7 +5,9 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "gpu" }
+        Dep { name: "gpu_native", allow_ffi: true }
         Dep { name: "geom" }
+        Dep { name: "asset" }
         Dep { name: "agent" }
     ]
 }

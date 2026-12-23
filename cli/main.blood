@@ -47,6 +47,38 @@ priv struct PngWriteReport {
     bytes: u64
 }
 
+@derive(std.Json)
+priv struct GpuInfoReport {
+    hardware_available: bool
+    backend: str
+    device_name: str
+    supports_mesh_shaders: bool
+    subgroup_width: u32
+    max_mesh_verts: u32
+    max_mesh_tris: u32
+    reverse_z: bool
+}
+
+@derive(std.Json)
+priv struct GlbImportReport {
+    path: str
+    raw_vertices: u64
+    raw_triangles: u64
+    clod_levels: u32
+    cluster_count: u64
+    voxel_bricks: u64
+    occupied_voxels: u64
+    cook_ns: u64
+    preview_path: str
+}
+
+@derive(std.Json)
+priv struct GlbExportReport {
+    asset: str
+    path: str
+    bytes: u64
+}
+
 priv fn run_sim_forest() -> str {
     let n: u64 = 100000
     let s = core.instance_store_new(n)
@@ -318,8 +350,7 @@ priv fn run_preview_assets(path: str) -> str needs { std.sys.Fs } fails { std.sy
     let th: u32 = 256
     let sheet_w: u32 = tw * 4
     let sheet_h: u32 = th * 2
-    let sheet: Vec<u8> = Vec.with_capacity((sheet_w.to_u64() * sheet_h.to_u64() * 4u64))
-    sheet.resize_u8(sheet_w.to_u64() * sheet_h.to_u64() * 4u64, 0u8)
+    let sheet: Vec<u8> = Vec.filled(sheet_w.to_u64() * sheet_h.to_u64() * 4u64, 0u8)
 
     let light = preview_default_light()
     let fov = 0.72
@@ -507,6 +538,92 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     })
 }
 
+priv fn run_gpu_info() -> str needs { gpu_native.VeinGpuFfi } {
+    match gpu_native.probe_hardware_gpu() {
+        .Some(caps) => std.json.encode(GpuInfoReport {
+            hardware_available: true,
+            backend: gpu_native.native_gpu_backend_name(caps),
+            device_name: gpu_native.native_gpu_device_name(caps),
+            supports_mesh_shaders: caps.supports_mesh_shaders != 0u32,
+            subgroup_width: caps.subgroup_width,
+            max_mesh_verts: caps.max_mesh_verts,
+            max_mesh_tris: caps.max_mesh_tris,
+            reverse_z: caps.reverse_z != 0u32,
+        })
+        .None => std.json.encode(GpuInfoReport {
+            hardware_available: false,
+            backend: "sim",
+            device_name: "CPU software fallback (no hardware Metal 3 / Vulkan 1.3 device)",
+            supports_mesh_shaders: false,
+            subgroup_width: 32u32,
+            max_mesh_verts: 64u32,
+            max_mesh_tris: 124u32,
+            reverse_z: true,
+        })
+    }
+}
+
+priv fn run_import_glb(path: str, preview_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, asset.GlbError } {
+    let bytes = std.sys.Fs.read(path)?
+    let t0 = std.perf.now_ns()
+    let mesh = asset.glb_import_raw_mesh(bytes, core.MAT_ROCK)?
+    let dag = geom.clod_build(mesh, 5u32)
+    let vox_size = std.f32.max(0.35, dag.bounds.r * 0.02)
+    let vox = geom.voxelize_mesh_to_bricks(mesh, vox_size)
+    let t1 = std.perf.now_ns()
+
+    if preview_path.len() > 0u64 {
+        let b = dag.bounds
+        let dist = std.f32.max(b.r * 2.4, 2.5)
+        let cam = geom.PreviewCamera {
+            eye: core.vec3(b.cx + dist * 0.72, b.cy + dist * 0.36, b.cz + dist * 0.85),
+            target: core.vec3(b.cx, b.cy, b.cz),
+            fov_y_rad: 0.72,
+        }
+        let rgba = geom.render_raw_mesh_preview(mesh, cam, preview_default_light(), 512u32, 512u32)
+        let png = core.png_encode_rgba8(512u32, 512u32, rgba)
+        std.sys.Fs.write(preview_path, png)?
+    }
+
+    std.json.encode(GlbImportReport {
+        path: path.clone(),
+        raw_vertices: mesh.positions.len(),
+        raw_triangles: mesh.indices.len() / 3u64,
+        clod_levels: dag.level_count,
+        cluster_count: dag.clusters.len(),
+        voxel_bricks: vox.bricks.len(),
+        occupied_voxels: vox.attrs.len(),
+        cook_ns: t1 - t0,
+        preview_path: preview_path.clone(),
+    })
+}
+
+priv fn build_export_asset(asset_name: str) -> Option<geom.RawMesh> {
+    if asset_name == "douglas-fir" {
+        .Some(geom.gen_douglas_fir(42u32))
+    } else if asset_name == "spruce" {
+        .Some(geom.gen_spruce_tree(77u32))
+    } else if asset_name == "boulder" {
+        .Some(geom.gen_mossy_boulder(123u32, 1.4))
+    } else if asset_name == "fern" {
+        .Some(geom.gen_fern_clump(99u32))
+    } else if asset_name == "log" {
+        .Some(geom.gen_fallen_log(55u32, 4.2))
+    } else {
+        .None
+    }
+}
+
+priv fn run_export_glb(asset_name: str, mesh: geom.RawMesh, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let glb = asset.glb_export_raw_mesh(mesh)
+    std.sys.Fs.write(path, glb)?
+    std.json.encode(GlbExportReport {
+        asset: asset_name.clone(),
+        path: path.clone(),
+        bytes: glb.len(),
+    })
+}
+
 priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let w: u32 = 256
     let h: u32 = 256
@@ -522,46 +639,153 @@ priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sy
     std.json.encode(r)
 }
 
+priv fn cli_usage() -> str {
+    "vein 0.1.0 (commands: gpu-info | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|spruce|boulder|fern|log> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
+}
+
+priv fn glb_error_message(e: asset.GlbError) -> str {
+    match e {
+        .BadHeader => "invalid GLB header (magic, version, or length)"
+        .BadChunk => "invalid or truncated GLB chunk"
+        .BadJson => "malformed glTF JSON or invalid node hierarchy"
+        .UnsupportedAccessor => "unsupported glTF accessor, primitive mode, sparse accessor, or required extension"
+        .OutOfBounds => "glTF accessor, bufferView, or index out of bounds"
+        .EmptyMesh => "glTF asset contains no triangle geometry"
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gpu_native.VeinGpuFfi } {
         let args = std.os.args()
-        let out = if args.len() > 0 && args[0] == "sim-forest" {
+        if args.len() == 0u64 {
+            try {
+                std.sys.Stdio.write_out("${cli_usage()}\n")?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => return 2u8
+            }
+        }
+
+        let cmd = args[0]
+        let out = if cmd == "sim-forest" {
             "${run_sim_forest()}\n"
-        } else if args.len() > 0 && args[0] == "bake-forest" {
+        } else if cmd == "bake-forest" {
             "${run_bake_forest()}\n"
-        } else if args.len() > 0 && args[0] == "sim-frame" {
+        } else if cmd == "sim-frame" {
             "${run_sim_frame()}\n"
-        } else if args.len() > 0 && args[0] == "agent-scene" {
+        } else if cmd == "agent-scene" {
             "${run_agent_scene()}\n"
-        } else if args.len() > 0 && args[0] == "bench-parallel" {
+        } else if cmd == "gpu-info" {
+            "${run_gpu_info()}\n"
+        } else if cmd == "bench-parallel" {
             let n: u64 = if args.len() > 1 && args[1] == "1m" { 1000000 } else { 100000 }
             "${run_bench_parallel(n)}\n"
-        } else if args.len() > 1 && args[0] == "preview-assets" {
+        } else if cmd == "import-glb" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("error: import-glb requires <in.glb> [out.png]")
+                return 1u8
+            }
+            let preview_path = if args.len() > 2u64 { args[2].clone() } else { "" }
+            try {
+                "${run_import_glb(args[1], preview_path)?}\n"
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure during import-glb for '${args[1]}'")
+                    return 2u8
+                }
+                asset.GlbError.BadHeader => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.BadHeader)}")
+                    return 3u8
+                }
+                asset.GlbError.BadChunk => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.BadChunk)}")
+                    return 3u8
+                }
+                asset.GlbError.BadJson => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.BadJson)}")
+                    return 3u8
+                }
+                asset.GlbError.UnsupportedAccessor => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.UnsupportedAccessor)}")
+                    return 3u8
+                }
+                asset.GlbError.OutOfBounds => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.OutOfBounds)}")
+                    return 3u8
+                }
+                asset.GlbError.EmptyMesh => {
+                    std.sys.Stdio.eprintln("error: failed to import GLB '${args[1]}': ${glb_error_message(.EmptyMesh)}")
+                    return 3u8
+                }
+            }
+        } else if cmd == "export-glb" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|spruce|boulder|fern|log> <out.glb>")
+                return 1u8
+            }
+            let .Some(mesh) = build_export_asset(args[1]) else {
+                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | spruce | boulder | fern | log)")
+                return 1u8
+            }
+            try {
+                "${run_export_glb(args[1], mesh, args[2])?}\n"
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing GLB '${args[2]}'")
+                    return 2u8
+                }
+            }
+        } else if cmd == "preview-assets" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("error: preview-assets requires <path>")
+                return 1u8
+            }
             try {
                 "${run_preview_assets(args[1])?}\n"
             } catch {
-                std.sys.IoError { .. } => return 2
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
+                    return 2u8
+                }
             }
-        } else if args.len() > 1 && args[0] == "preview-forest" {
+        } else if cmd == "preview-forest" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("error: preview-forest requires <path>")
+                return 1u8
+            }
             try {
                 "${run_preview_forest(args[1])?}\n"
             } catch {
-                std.sys.IoError { .. } => return 2
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
+                    return 2u8
+                }
             }
-        } else if args.len() > 1 && args[0] == "write-test-png" {
+        } else if cmd == "write-test-png" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("error: write-test-png requires <path>")
+                return 1u8
+            }
             try {
                 "${run_write_test_png(args[1])?}\n"
             } catch {
-                std.sys.IoError { .. } => return 2
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
+                    return 2u8
+                }
             }
         } else {
-            "vein 0.1.0 (commands: sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | preview-assets <path> | preview-forest <path> | write-test-png <path>)\n"
+            std.sys.Stdio.eprintln("error: unknown command '${cmd}'\n${cli_usage()}")
+            return 1u8
         }
         try {
             std.sys.Stdio.write_out(out)?
-            0
+            0u8
         } catch {
-            std.sys.IoError { .. } => 2
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write command output to stdout")
+                2u8
+            }
         }
     }
 }

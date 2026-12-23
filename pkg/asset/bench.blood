@@ -1,0 +1,20 @@
+namespace asset
+
+pub fn bench_glb_parse_douglas_fir(mut b: std.perf.Bencher) -> u64 {
+    let fir = geom.gen_douglas_fir(42u32)
+    let glb = glb_export_raw_mesh(fir)
+    let acc: u64 = 0u64
+    while b.step() {
+        let count: u64 = try {
+            let parsed = glb_import_raw_mesh(glb, core.MAT_FOLIAGE)?
+            parsed.indices.len()
+        } catch {
+            e => {
+                assert e != e
+                0u64
+            }
+        }
+        acc = acc.wrapping_add(count)
+    }
+    acc
+}

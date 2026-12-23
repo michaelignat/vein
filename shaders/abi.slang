@@ -219,6 +219,38 @@ public float3 acesTonemap(float3 x) {
     return saturate((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14));
 }
 
+// Troy Sobotka's minimal Rec.709 AgX filmic tonemapper (linear HDR -> linear display).
+public float3 agxTonemap(float3 hdr) {
+    const float3x3 agxMat = float3x3(
+        0.842479, 0.078434, 0.079224,
+        0.042328, 0.878469, 0.079166,
+        0.042375, 0.078434, 0.879143
+    );
+    const float3x3 agxInvMat = float3x3(
+         1.1968790, -0.0980213, -0.0990301,
+        -0.0528966,  1.1519027, -0.0989610,
+        -0.0529707, -0.0980440,  1.1510736
+    );
+    float3 inset = mul(agxMat, max(hdr, float3(0.0, 0.0, 0.0)));
+    float3 x = saturate((log2(max(inset, float3(1e-10, 1e-10, 1e-10))) + 12.47393) / 16.5);
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    float3 y = 15.5 * x4 * x2
+             - 40.14 * x4 * x
+             + 31.96 * x4
+             - 6.868 * x2 * x
+             + 0.4298 * x2
+             + 0.1191 * x
+             - 0.00232;
+    float3 outVal = max(mul(agxInvMat, y), float3(0.0, 0.0, 0.0));
+    return pow(outVal, float3(2.2, 2.2, 2.2));
+}
+
+public float3 decodeTangentNormalXY(float2 rg) {
+    float2 xy = rg * 2.0 - 1.0;
+    return normalize(float3(xy, sqrt(saturate(1.0 - dot(xy, xy)))));
+}
+
 public float3 linearToSrgb(float3 x) {
     float3 c = saturate(x);
     float3 lo = c * 12.92;
