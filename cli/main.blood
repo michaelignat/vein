@@ -79,6 +79,49 @@ priv struct GlbExportReport {
     bytes: u64
 }
 
+@derive(std.Json)
+priv struct GpuRunReport {
+    mode: str
+    backend: str
+    device_name: str
+    preset: str
+    width: u32
+    height: u32
+    frames: u32
+    static_instances: u32
+    groundcover_capacity: u32
+    cluster_count: u32
+    voxel_bricks: u32
+    visible_clusters: u32
+    csm_ms: f32
+    scatter_ms: f32
+    cull_ms: f32
+    vis_ms: f32
+    hiz_ms: f32
+    vgi_ms: f32
+    froxel_ms: f32
+    shade_ms: f32
+    bloom_ms: f32
+    taa_ms: f32
+    total_ms: f32
+    fps: f32
+    output_path: str
+}
+
+priv struct GpuRunConfig {
+    mode: str
+    write_png: bool
+    out_path: str
+    width: u32
+    height: u32
+    frames: u32
+    frames_explicit: bool
+    warmup_frames: u32
+    shaders_dir: str
+    preset: gpu_native.GpuForestPreset
+    debug_view: u32
+}
+
 priv fn run_sim_forest() -> str {
     let n: u64 = 100000
     let s = core.instance_store_new(n)
@@ -806,8 +849,317 @@ priv fn run_write_test_png(path: str) -> str needs { std.sys.Fs } fails { std.sy
     std.json.encode(r)
 }
 
+priv fn parse_u32_positive(s: str) -> Option<u32> {
+    if s.len() == 0u64 || s.len() > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+    }
+    if acc == 0u64 {
+        return .None
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_gpu_preset(s: str) -> Option<gpu_native.GpuForestPreset> {
+    if s == "clearing" {
+        .Some(.Clearing)
+    } else if s == "dense" {
+        .Some(.Dense)
+    } else if s == "aerial" {
+        .Some(.Aerial)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_gpu_debug_view(s: str) -> Option<u32> {
+    if s == "shaded" {
+        .Some(gpu_native.NATIVE_DEBUG_SHADED)
+    } else if s == "clusters" {
+        .Some(gpu_native.NATIVE_DEBUG_CLUSTER_ID)
+    } else if s == "lod" {
+        .Some(gpu_native.NATIVE_DEBUG_LOD_LEVEL)
+    } else if s == "depth" {
+        .Some(gpu_native.NATIVE_DEBUG_DEPTH)
+    } else if s == "normals" {
+        .Some(gpu_native.NATIVE_DEBUG_NORMALS)
+    } else if s == "ao" {
+        .Some(gpu_native.NATIVE_DEBUG_VERTEX_AO)
+    } else {
+        .None
+    }
+}
+
+priv fn ns_avg_to_ms(total_ns: u64, count: u32) -> f32 {
+    if count == 0u32 {
+        return 0.0
+    }
+    (total_ns.to_f64() / (count.to_f64() * 1_000_000.0)).to_f32()
+}
+
+priv fn is_known_gpu_flag(flag: str, allow_view: bool) -> bool {
+    flag == "--width" ||
+        flag == "--height" ||
+        flag == "--frames" ||
+        flag == "--shaders" ||
+        flag == "--preset" ||
+        (allow_view && flag == "--view")
+}
+
+priv fn parse_gpu_flags(
+    args: [str],
+    start_idx: u64,
+    allow_view: bool,
+    mut cfg: GpuRunConfig,
+) -> Option<str> {
+    let i = start_idx
+    while i < args.len() {
+        let flag = args[i]
+        if !is_known_gpu_flag(flag, allow_view) {
+            return .Some("error: unknown option '${flag}'")
+        }
+        if i + 1u64 >= args.len() {
+            return .Some("error: option '${flag}' requires a value")
+        }
+        let val = args[i + 1u64]
+        if flag == "--width" {
+            let .Some(w) = parse_u32_positive(val) else {
+                return .Some("error: invalid --width '${val}'")
+            }
+            cfg.width = w
+        } else if flag == "--height" {
+            let .Some(h) = parse_u32_positive(val) else {
+                return .Some("error: invalid --height '${val}'")
+            }
+            cfg.height = h
+        } else if flag == "--frames" {
+            let .Some(n) = parse_u32_positive(val) else {
+                return .Some("error: invalid --frames '${val}'")
+            }
+            cfg.frames = n
+            cfg.frames_explicit = true
+        } else if flag == "--shaders" {
+            cfg.shaders_dir = val.clone()
+        } else if flag == "--preset" {
+            let .Some(p) = parse_gpu_preset(val) else {
+                return .Some("error: invalid --preset '${val}' (valid: clearing | dense | aerial)")
+            }
+            cfg.preset = p
+        } else {
+            let .Some(v) = parse_gpu_debug_view(val) else {
+                return .Some("error: invalid --view '${val}' (valid: shaded | clusters | lod | depth | normals | ao)")
+            }
+            cfg.debug_view = v
+        }
+        i += 2u64
+    }
+    .None
+}
+
+priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGpuFfi, std.sys.Fs } {
+    let pixels = cfg.width.to_u64() * cfg.height.to_u64()
+    if cfg.width == 0u32 || cfg.height == 0u32 || pixels > 0x0FFF_FFFFu64 {
+        return (1u8, "error: invalid GPU render dimensions ${cfg.width}x${cfg.height}")
+    }
+
+    let caps = gpu_native.native_device_caps_empty()
+    let .Some(dev) = gpu_native.VeinGpuFfi.create(mut caps) else {
+        return (4u8, "error: no hardware Metal 3 or Vulkan 1.3 GPU available on this host")
+    }
+    let queried = gpu_native.native_device_caps_empty()
+    let active_caps = if gpu_native.VeinGpuFfi.query_caps(.Some(std.ffi.Ptr.as_const(dev)), mut queried) == 0i32 {
+        move queried
+    } else {
+        move caps
+    }
+
+    let is_metal = active_caps.backend == gpu_native.NATIVE_BACKEND_METAL3
+    let shader_dir = if cfg.shaders_dir.len() > 0u64 {
+        cfg.shaders_dir.clone()
+    } else if is_metal {
+        "build/shaders/metal"
+    } else {
+        "build/shaders/spirv"
+    }
+
+    let blobs = try {
+        gpu_native.load_shader_blobs_from_dir(shader_dir, is_metal)?
+    } catch {
+        std.sys.IoError { .. } => {
+            gpu_native.VeinGpuFfi.destroy(.Some(dev))
+            return (2u8, "error: missing compiled shaders in '${shader_dir}' (hint: run ./shaders/compile-shaders.sh build/shaders)")
+        }
+    }
+
+    let load_rc = gpu_native.load_shader_blobs(.Some(dev), blobs)
+    if load_rc == -2i32 {
+        gpu_native.VeinGpuFfi.destroy(.Some(dev))
+        return (4u8, "error: GPU device does not support mesh shaders (required for Vein)")
+    } else if load_rc != 0i32 {
+        gpu_native.VeinGpuFfi.destroy(.Some(dev))
+        return (2u8, "error: GPU failed to compile or load shader bundle from '${shader_dir}' (code ${load_rc})")
+    }
+
+    let forest = gpu_native.pack_gpu_forest(cfg.preset)
+    let static_instances = forest.static_instance_count
+    let gc_cap = forest.groundcover_capacity
+    let cluster_count = forest.clusters.len().to_u32()
+    let voxel_bricks = forest.voxel_bricks.len().to_u32()
+
+    let .Some(scene) = gpu_native.upload_packed_forest(.Some(dev), forest) else {
+        gpu_native.VeinGpuFfi.destroy(.Some(dev))
+        return (2u8, "error: failed to upload packed forest scene to GPU")
+    }
+
+    let out_rgba8: Vec<u8> = if cfg.write_png {
+        Vec.filled(pixels * 4u64, 0u8)
+    } else {
+        []
+    }
+    let timings = gpu_native.native_frame_timings_zero()
+    let scene_const = std.ffi.Ptr.as_const(scene)
+
+    for wf in 0u32..cfg.warmup_frames {
+        let cam = gpu_native.gpu_forest_camera(
+            cfg.preset, cfg.width, cfg.height, wf.to_f32() * (1.0 / 60.0), true,
+        )
+        let rc = gpu_native.render_headless_discard(
+            .Some(dev), .Some(scene_const), cam, cfg.width, cfg.height, cfg.debug_view,
+            mut timings,
+        )
+        if rc != 0i32 {
+            gpu_native.VeinGpuFfi.destroy_scene(.Some(dev), .Some(scene))
+            gpu_native.VeinGpuFfi.destroy(.Some(dev))
+            return (2u8, "error: GPU render_headless failed during warmup (code ${rc})")
+        }
+    }
+
+    let sum_csm_ns: u64 = 0u64
+    let sum_scatter_ns: u64 = 0u64
+    let sum_cull_ns: u64 = 0u64
+    let sum_vis_ns: u64 = 0u64
+    let sum_hiz_ns: u64 = 0u64
+    let sum_vgi_ns: u64 = 0u64
+    let sum_froxel_ns: u64 = 0u64
+    let sum_shade_ns: u64 = 0u64
+    let sum_bloom_ns: u64 = 0u64
+    let sum_taa_ns: u64 = 0u64
+    let sum_total_ns: u64 = 0u64
+    let sum_wall_ns: u64 = 0u64
+    let last_visible_clusters: u32 = 0u32
+
+    for f in 0u32..cfg.frames {
+        let frame_idx = cfg.warmup_frames + f
+        let cam = gpu_native.gpu_forest_camera(
+            cfg.preset, cfg.width, cfg.height, frame_idx.to_f32() * (1.0 / 60.0), true,
+        )
+        let need_readback = cfg.write_png && (f + 1u32 == cfg.frames)
+        let t0 = std.perf.now_ns()
+        let rc = if need_readback {
+            gpu_native.render_headless_checked(
+                .Some(dev), .Some(scene_const), cam, cfg.width, cfg.height, cfg.debug_view,
+                mut out_rgba8, mut timings,
+            )
+        } else {
+            gpu_native.render_headless_discard(
+                .Some(dev), .Some(scene_const), cam, cfg.width, cfg.height, cfg.debug_view,
+                mut timings,
+            )
+        }
+        let t1 = std.perf.now_ns()
+        if rc != 0i32 {
+            gpu_native.VeinGpuFfi.destroy_scene(.Some(dev), .Some(scene))
+            gpu_native.VeinGpuFfi.destroy(.Some(dev))
+            return (2u8, "error: GPU render_headless failed on frame ${f} (code ${rc})")
+        }
+        sum_csm_ns += timings.csm_gpu_ns
+        sum_scatter_ns += timings.scatter_gpu_ns
+        sum_cull_ns += timings.cull_gpu_ns
+        sum_vis_ns += timings.vis_gpu_ns
+        sum_hiz_ns += timings.hiz_gpu_ns
+        sum_vgi_ns += timings.vgi_gpu_ns
+        sum_froxel_ns += timings.froxel_gpu_ns
+        sum_shade_ns += timings.shade_gpu_ns
+        sum_bloom_ns += timings.bloom_gpu_ns
+        sum_taa_ns += timings.taa_gpu_ns
+        sum_total_ns += timings.total_gpu_ns
+        sum_wall_ns += t1 - t0
+        last_visible_clusters = timings.visible_clusters
+    }
+
+    gpu_native.VeinGpuFfi.destroy_scene(.Some(dev), .Some(scene))
+    gpu_native.VeinGpuFfi.destroy(.Some(dev))
+
+    if cfg.write_png {
+        let png = core.png_encode_rgba8(cfg.width, cfg.height, out_rgba8)
+        try {
+            std.sys.Fs.write(cfg.out_path, png)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return (2u8, "error: I/O failure writing '${cfg.out_path}'")
+            }
+        }
+    }
+
+    let csm_ms = ns_avg_to_ms(sum_csm_ns, cfg.frames)
+    let scatter_ms = ns_avg_to_ms(sum_scatter_ns, cfg.frames)
+    let cull_ms = ns_avg_to_ms(sum_cull_ns, cfg.frames)
+    let vis_ms = ns_avg_to_ms(sum_vis_ns, cfg.frames)
+    let hiz_ms = ns_avg_to_ms(sum_hiz_ns, cfg.frames)
+    let vgi_ms = ns_avg_to_ms(sum_vgi_ns, cfg.frames)
+    let froxel_ms = ns_avg_to_ms(sum_froxel_ns, cfg.frames)
+    let shade_ms = ns_avg_to_ms(sum_shade_ns, cfg.frames)
+    let bloom_ms = ns_avg_to_ms(sum_bloom_ns, cfg.frames)
+    let taa_ms = ns_avg_to_ms(sum_taa_ns, cfg.frames)
+    let total_ms = if sum_total_ns > 0u64 {
+        ns_avg_to_ms(sum_total_ns, cfg.frames)
+    } else {
+        ns_avg_to_ms(sum_wall_ns, cfg.frames)
+    }
+    let fps = if total_ms > 1.0e-5 { 1000.0 / total_ms } else { 0.0 }
+
+    let report = GpuRunReport {
+        mode: cfg.mode.clone(),
+        backend: gpu_native.native_gpu_backend_name(active_caps),
+        device_name: gpu_native.native_gpu_device_name(active_caps),
+        preset: gpu_native.gpu_forest_preset_name(cfg.preset),
+        width: cfg.width,
+        height: cfg.height,
+        frames: cfg.frames,
+        static_instances: static_instances,
+        groundcover_capacity: gc_cap,
+        cluster_count: cluster_count,
+        voxel_bricks: voxel_bricks,
+        visible_clusters: last_visible_clusters,
+        csm_ms: csm_ms,
+        scatter_ms: scatter_ms,
+        cull_ms: cull_ms,
+        vis_ms: vis_ms,
+        hiz_ms: hiz_ms,
+        vgi_ms: vgi_ms,
+        froxel_ms: froxel_ms,
+        shade_ms: shade_ms,
+        bloom_ms: bloom_ms,
+        taa_ms: taa_ms,
+        total_ms: total_ms,
+        fps: fps,
+        output_path: if cfg.write_png { cfg.out_path.clone() } else { "" },
+    }
+    (0u8, "${std.json.encode(report)}\n")
+}
+
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
 }
 
 priv fn glb_error_message(e: asset.GlbError) -> str {
@@ -844,6 +1196,67 @@ pub fn main() -> u8 {
             "${run_agent_scene()}\n"
         } else if cmd == "gpu-info" {
             "${run_gpu_info()}\n"
+        } else if cmd == "render-gpu" {
+            if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
+                std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao]")
+                return 1u8
+            }
+            let cfg = GpuRunConfig {
+                mode: "render-gpu",
+                write_png: true,
+                out_path: args[1].clone(),
+                width: 1280u32,
+                height: 720u32,
+                frames: 8u32,
+                frames_explicit: false,
+                warmup_frames: 0u32,
+                shaders_dir: "",
+                preset: .Clearing,
+                debug_view: gpu_native.NATIVE_DEBUG_SHADED,
+            }
+            match parse_gpu_flags(args, 2u64, true, mut cfg) {
+                .Some(err) => {
+                    std.sys.Stdio.eprintln(err)
+                    return 1u8
+                }
+                .None => {}
+            }
+            if !cfg.frames_explicit && cfg.debug_view != gpu_native.NATIVE_DEBUG_SHADED {
+                cfg.frames = 1u32
+            }
+            let (code, msg) = run_gpu_forest(cfg)
+            if code != 0u8 {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+            msg
+        } else if cmd == "bench-gpu" {
+            let cfg = GpuRunConfig {
+                mode: "bench-gpu",
+                write_png: false,
+                out_path: "",
+                width: 2560u32,
+                height: 1440u32,
+                frames: 20u32,
+                frames_explicit: false,
+                warmup_frames: 2u32,
+                shaders_dir: "",
+                preset: .Dense,
+                debug_view: gpu_native.NATIVE_DEBUG_SHADED,
+            }
+            match parse_gpu_flags(args, 1u64, false, mut cfg) {
+                .Some(err) => {
+                    std.sys.Stdio.eprintln(err)
+                    return 1u8
+                }
+                .None => {}
+            }
+            let (code, msg) = run_gpu_forest(cfg)
+            if code != 0u8 {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+            msg
         } else if cmd == "bench-parallel" {
             let n: u64 = if args.len() > 1 && args[1] == "1m" { 1000000 } else { 100000 }
             "${run_bench_parallel(n)}\n"

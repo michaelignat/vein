@@ -1,6 +1,10 @@
 Package {
     name: "gpu_native"
     caps: []
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "geom" }
+    ]
     ffi: Ffi {
         symbols: [
             "vein_gpu_create",
@@ -10,8 +14,18 @@ Package {
             "vein_gpu_upload_scene",
             "vein_gpu_destroy_scene",
             "vein_gpu_configure_groundcover",
+            "vein_gpu_upload_voxels",
+            "vein_gpu_upload_pbr_textures",
             "vein_gpu_render_headless",
+            "vein_ffi_load_shaders_15",
+            "vein_ffi_upload_scene_flat",
+            "vein_ffi_configure_groundcover_flat",
+            "vein_ffi_render_headless_no_readback",
         ]
+        common: Link {
+            c_sources: ["vein_ffi_helpers.c"]
+            c_flags: ["-std=c23"]
+        }
         macos: Link {
             c_sources: ["vein_metal_bridge.m"]
             c_flags: ["-std=c23", "-fobjc-arc"]

@@ -330,6 +330,13 @@ typedef struct VeinFrameTimings {
     uint64_t shade_gpu_ns;
     uint32_t visible_clusters;
     uint32_t pad0;
+    uint64_t scatter_gpu_ns;
+    uint64_t csm_gpu_ns;
+    uint64_t vgi_gpu_ns;
+    uint64_t froxel_gpu_ns;
+    uint64_t bloom_gpu_ns;
+    uint64_t taa_gpu_ns;
+    uint64_t total_gpu_ns;
 } VeinFrameTimings;
 
 typedef struct VeinCamera {
@@ -350,8 +357,19 @@ typedef struct VeinCamera {
     float ground_y;                    // Optional ground elevation Y for height fog
 } VeinCamera;
 
-_Static_assert(sizeof(VeinFrameTimings) == 40, "FrameTimings size must be 40B");
+_Static_assert(sizeof(VeinFrameTimings) == 96, "FrameTimings size must be 96B");
+_Static_assert(offsetof(VeinFrameTimings, cull_gpu_ns) == 0, "FrameTimings.cull_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, vis_gpu_ns) == 8, "FrameTimings.vis_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, hiz_gpu_ns) == 16, "FrameTimings.hiz_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, shade_gpu_ns) == 24, "FrameTimings.shade_gpu_ns offset");
 _Static_assert(offsetof(VeinFrameTimings, visible_clusters) == 32, "FrameTimings.visible_clusters offset");
+_Static_assert(offsetof(VeinFrameTimings, scatter_gpu_ns) == 40, "FrameTimings.scatter_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, csm_gpu_ns) == 48, "FrameTimings.csm_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, vgi_gpu_ns) == 56, "FrameTimings.vgi_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, froxel_gpu_ns) == 64, "FrameTimings.froxel_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, bloom_gpu_ns) == 72, "FrameTimings.bloom_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, taa_gpu_ns) == 80, "FrameTimings.taa_gpu_ns offset");
+_Static_assert(offsetof(VeinFrameTimings, total_gpu_ns) == 88, "FrameTimings.total_gpu_ns offset");
 _Static_assert(sizeof(VeinCamera) == 336, "Camera size must be 336B");
 _Static_assert(offsetof(VeinCamera, view_proj) == 64, "Camera.view_proj offset");
 _Static_assert(offsetof(VeinCamera, frustum_planes) == 128, "Camera.frustum_planes offset");
@@ -449,6 +467,14 @@ void vein_gpu_destroy(VeinGpuDevice *dev);
 int32_t vein_gpu_query_caps(const VeinGpuDevice *dev, VeinDeviceCaps *out_caps);
 
 int32_t vein_gpu_load_shaders(VeinGpuDevice *dev, const VeinShaderBundleDesc *bundle);
+int32_t vein_gpu_upload_pbr_textures(
+    VeinGpuDevice *dev,
+    uint32_t width,
+    uint32_t height,
+    uint32_t layer_count,
+    const uint8_t *albedo_ao_rgba8,
+    const uint8_t *normal_rh_rgba8
+);
 
 VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDesc *desc);
 void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene);

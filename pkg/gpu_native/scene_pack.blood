@@ -1,0 +1,1121 @@
+namespace gpu_native
+
+// Pure-Blood GPU Forest Packer (zero unsafe).
+// Cooks procedural PNW woodland assets (terrain, Hero/Standard Douglas Fir, Blue Spruce,
+// boulders, ferns, logs, 5 single-cluster micro-groundcover species, and 4^3 voxel GI bricks)
+// into contiguous C23-ABI buffers ready for direct Metal 3 / Vulkan 1.3 upload.
+
+pub const GPU_FOREST_TERRAIN_SEED: u32 = 101u32
+const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
+
+@derive(Copy, Eq)
+pub enum GpuForestPreset {
+    Clearing
+    Dense
+    Aerial
+}
+
+pub fn gpu_forest_preset_name(preset: GpuForestPreset) -> str {
+    match preset {
+        .Clearing => "clearing"
+        .Dense => "dense"
+        .Aerial => "aerial"
+    }
+}
+
+pub struct PackedGpuForest {
+    pub instances: Vec<NativeInstanceGpu>
+    pub clusters: Vec<NativeClusterHeader>
+    pub vertices: Vec<NativeClusterVertex>
+    pub triangles: Vec<u32>
+    pub work_items: Vec<NativeCullWorkItem>
+    pub voxel_bricks: Vec<NativeVoxelBrickHeader>
+    pub voxel_attrs: Vec<u64>
+    pub terrain_field_rgba32f: Vec<f32>
+    pub terrain_res: u32
+    pub terrain_origin_x: f32
+    pub terrain_origin_z: f32
+    pub terrain_inv_step: f32
+    pub groundcover_species: Vec<NativeGroundcoverSpecies>
+    pub static_instance_count: u32
+    pub static_work_count: u32
+    pub groundcover_capacity: u32
+    pub total_raw_triangles: u64
+}
+
+@derive(Copy, Eq)
+priv struct PackedAssetRange {
+    asset_id: u32
+    material_id: u32
+    first_cluster: u32
+    cluster_count: u32
+    raw_triangles: u64
+}
+
+@derive(Copy)
+priv struct TreeVoxelPlacement {
+    species: u32
+    pos: core.Vec3
+    yaw_rad: f32
+    scale_xz: f32
+    dist_key: u32
+}
+
+@derive(Copy)
+priv struct TerrainGridMeta {
+    origin_x: f32
+    origin_z: f32
+    inv_step: f32
+    res: u32
+}
+
+priv fn pack_cluster_header(
+    ch: core.ClusterHeader,
+    vert_base: u32,
+    tri_base: u32,
+) -> NativeClusterHeader {
+    NativeClusterHeader {
+        center_x: ch.center_x,
+        center_y: ch.center_y,
+        center_z: ch.center_z,
+        radius: ch.radius,
+        normal_cone: ch.normal_cone,
+        lod_error: ch.lod_error,
+        parent_error: ch.parent_error,
+        group_id: ch.group_id,
+        vertex_offset: vert_base + ch.vertex_offset,
+        triangle_offset: tri_base + ch.triangle_offset,
+        counts: ch.counts,
+        generating_group_id: ch.generating_group_id,
+    }
+}
+
+priv fn append_mesh_buffers(
+    asset_id: u32,
+    material_id: u32,
+    raw_triangles: u64,
+    src_clusters: [core.ClusterHeader],
+    src_vertices: [geom.ClusterVertex],
+    src_triangles: [u32],
+    mut clusters: Vec<NativeClusterHeader>,
+    mut vertices: Vec<NativeClusterVertex>,
+    mut triangles: Vec<u32>,
+) -> PackedAssetRange {
+    let first_cluster = clusters.len().to_u32()
+    let vert_base = vertices.len().to_u32()
+    let tri_base = triangles.len().to_u32()
+
+    for i in 0u64..src_vertices.len() {
+        let v = src_vertices[i]
+        vertices.push(NativeClusterVertex {
+            px: v.px,
+            py: v.py,
+            pz: v.pz,
+            packed_normal: v.packed_normal,
+            tint_ao: v.tint_ao,
+            material_wind: v.material_wind,
+        })
+    }
+    for i in 0u64..src_triangles.len() {
+        triangles.push(src_triangles[i])
+    }
+    for i in 0u64..src_clusters.len() {
+        clusters.push(pack_cluster_header(src_clusters[i], vert_base, tri_base))
+    }
+
+    PackedAssetRange {
+        asset_id: asset_id,
+        material_id: material_id,
+        first_cluster: first_cluster,
+        cluster_count: src_clusters.len().to_u32(),
+        raw_triangles: raw_triangles,
+    }
+}
+
+priv fn place_instance(
+    range: PackedAssetRange,
+    pos: core.Vec3,
+    rot: core.Quat,
+    scale: core.Vec3,
+    variation_seed: u32,
+    mut instances: Vec<NativeInstanceGpu>,
+    mut work_items: Vec<NativeCullWorkItem>,
+    mut total_raw_triangles: u64,
+) {
+    let inst_idx = instances.len().to_u32()
+    let (rot_xy, rot_zw) = core.pack_quat_snorm16(rot)
+    instances.push(NativeInstanceGpu {
+        pos_x: pos.x,
+        pos_y: pos.y,
+        pos_z: pos.z,
+        asset_id: range.asset_id,
+        rot_xy: rot_xy,
+        rot_zw: rot_zw,
+        material_id: range.material_id,
+        flags: 0u32,
+        scale_x: scale.x,
+        scale_y: scale.y,
+        scale_z: scale.z,
+        variation_seed: variation_seed,
+    })
+    for c in 0u32..range.cluster_count {
+        work_items.push(NativeCullWorkItem {
+            instance_index: inst_idx,
+            cluster_index: range.first_cluster + c,
+        })
+    }
+    total_raw_triangles += range.raw_triangles
+}
+
+/// Samples the exact triangulated `gen_terrain_patch` height using the `u + v <= 1`
+/// diagonal split shared with `scatter_groundcover.slang`, falling back to analytic
+/// `geom.terrain_height` outside the patch footprint.
+priv fn sample_terrain_patch_height(
+    field_rgba32f: [f32],
+    meta: TerrainGridMeta,
+    x: f32,
+    z: f32,
+) -> f32 {
+    if meta.res < 2u32 {
+        return geom.terrain_height(x, z, GPU_FOREST_TERRAIN_SEED)
+    }
+    let cells_f = (meta.res - 1u32).to_f32()
+    let gx_f = (x - meta.origin_x) * meta.inv_step
+    let gz_f = (z - meta.origin_z) * meta.inv_step
+    if gx_f < 0.0 || gz_f < 0.0 || gx_f > cells_f || gz_f > cells_f {
+        return geom.terrain_height(x, z, GPU_FOREST_TERRAIN_SEED)
+    }
+    let max_cell = (meta.res - 2u32).to_u64()
+    let ix_raw = std.f32.floor(gx_f).to_u64()
+    let iz_raw = std.f32.floor(gz_f).to_u64()
+    let ix = if ix_raw > max_cell { max_cell } else { ix_raw }
+    let iz = if iz_raw > max_cell { max_cell } else { iz_raw }
+    let u = std.f32.clamp(gx_f - ix.to_f32(), 0.0, 1.0)
+    let v = std.f32.clamp(gz_f - iz.to_f32(), 0.0, 1.0)
+
+    let vps = meta.res.to_u64()
+    let row0 = iz * vps
+    let row1 = (iz + 1u64) * vps
+    let h00 = field_rgba32f[(row0 + ix) * 4u64]
+    let h10 = field_rgba32f[(row0 + ix + 1u64) * 4u64]
+    let h01 = field_rgba32f[(row1 + ix) * 4u64]
+    let h11 = field_rgba32f[(row1 + ix + 1u64) * 4u64]
+
+    if u + v <= 1.0 {
+        h00 + u * (h10 - h00) + v * (h01 - h00)
+    } else {
+        h11 + (1.0 - u) * (h01 - h11) + (1.0 - v) * (h10 - h11)
+    }
+}
+
+priv fn place_on_terrain(
+    range: PackedAssetRange,
+    terrain_field: [f32],
+    terrain_meta: TerrainGridMeta,
+    x: f32,
+    z: f32,
+    yaw_rad: f32,
+    scale_xz: f32,
+    scale_y: f32,
+    y_offset: f32,
+    variation_seed: u32,
+    mut instances: Vec<NativeInstanceGpu>,
+    mut work_items: Vec<NativeCullWorkItem>,
+    mut total_raw_triangles: u64,
+) -> core.Vec3 {
+    let y = sample_terrain_patch_height(terrain_field, terrain_meta, x, z) + y_offset
+    let pos = core.vec3(x, y, z)
+    let rot = core.quat_from_axis_angle(core.vec3(0.0, 1.0, 0.0), yaw_rad)
+    place_instance(
+        range,
+        pos,
+        rot,
+        core.vec3(scale_xz, scale_y, scale_xz),
+        variation_seed,
+        mut instances,
+        mut work_items,
+        mut total_raw_triangles,
+    )
+    pos
+}
+
+priv fn dist_sq_key(x: f32, z: f32, focus_x: f32, focus_z: f32) -> u32 {
+    let dx = x - focus_x
+    let dz = z - focus_z
+    let d2 = std.f32.min(dx * dx + dz * dz, 1.0e8)
+    (d2 * 16.0).to_u32()
+}
+
+priv fn maybe_push_tree_voxel(
+    mut tree_voxels: Vec<TreeVoxelPlacement>,
+    species: u32,
+    pos: core.Vec3,
+    yaw_rad: f32,
+    scale_xz: f32,
+    eye: core.Vec3,
+) {
+    if std.f32.abs(pos.x - eye.x) <= 66.0 &&
+        std.f32.abs(pos.z - eye.z) <= 66.0 &&
+        std.f32.abs(pos.y - eye.y) <= 40.0 {
+        tree_voxels.push(TreeVoxelPlacement {
+            species: species,
+            pos: pos,
+            yaw_rad: yaw_rad,
+            scale_xz: scale_xz,
+            dist_key: dist_sq_key(pos.x, pos.z, eye.x, eye.z),
+        })
+    }
+}
+
+priv fn snap_yaw_quarter_turn(yaw_rad: f32) -> u32 {
+    let q_raw = std.f32.round(yaw_rad / std.f32.HALF_PI).to_i32()
+    (((q_raw % 4i32) + 4i32) % 4i32).to_u32()
+}
+
+priv fn rotate_vec3_quarter_y(v: core.Vec3, q_turn: u32) -> core.Vec3 {
+    if q_turn == 1u32 {
+        core.vec3(v.z, v.y, -v.x)
+    } else if q_turn == 2u32 {
+        core.vec3(-v.x, v.y, -v.z)
+    } else if q_turn == 3u32 {
+        core.vec3(-v.z, v.y, v.x)
+    } else {
+        v
+    }
+}
+
+priv fn rotate_voxel_xz_quarter_y(x: u32, z: u32, q_turn: u32) -> (u32, u32) {
+    if q_turn == 1u32 {
+        (z, 3u32 - x)
+    } else if q_turn == 2u32 {
+        (3u32 - x, 3u32 - z)
+    } else if q_turn == 3u32 {
+        (3u32 - z, x)
+    } else {
+        (x, z)
+    }
+}
+
+priv fn emit_transformed_voxels(
+    vox: geom.CookedVoxels,
+    placement: TreeVoxelPlacement,
+    mut out_bricks: Vec<NativeVoxelBrickHeader>,
+    mut out_attrs: Vec<u64>,
+) {
+    let q_turn = snap_yaw_quarter_turn(placement.yaw_rad)
+    let scale = placement.scale_xz
+    for bi in 0u64..vox.bricks.len() {
+        let b = vox.bricks[bi]
+        let occ = core.voxel_brick_occupied_count(b)
+        if occ == 0u32 {
+            continue
+        }
+        let world_vs = b.voxel_size * scale
+        let span = 4.0 * world_vs
+        let min_x = b.origin_x * scale
+        let min_y = b.origin_y * scale
+        let min_z = b.origin_z * scale
+
+        let (rot_ox, rot_oz): (f32, f32) = if q_turn == 1u32 {
+            (min_z, -(min_x + span))
+        } else if q_turn == 2u32 {
+            (-(min_x + span), -(min_z + span))
+        } else if q_turn == 3u32 {
+            (-(min_z + span), min_x)
+        } else {
+            (min_x, min_z)
+        }
+
+        let rot_lo: u32 = 0u32
+        let rot_hi: u32 = 0u32
+        let rot_attrs: [u64; 64] = [0u64; 64]
+        let src_base = b.attribute_offset.to_u64()
+        let src_k: u64 = 0u64
+
+        let m_lo = b.occupancy_lo
+        while m_lo != 0u32 {
+            let src_bit = std.u32.trailing_zeros(m_lo)
+            let x = src_bit & 3u32
+            let y = (src_bit >> 2u32) & 3u32
+            let z = (src_bit >> 4u32) & 3u32
+            let (rx, rz) = rotate_voxel_xz_quarter_y(x, z, q_turn)
+            let dst_bit = core.voxel_bit_index(rx, y, rz)
+            if dst_bit < 32u32 {
+                rot_lo = rot_lo | (1u32 << dst_bit)
+            } else {
+                rot_hi = rot_hi | (1u32 << (dst_bit - 32u32))
+            }
+            let a = vox.attrs[src_base + src_k]
+            let world_n = rotate_vec3_quarter_y(core.unpack_normal_snorm8x3(a.packed_normal), q_turn)
+            let packed_n = core.pack_normal_snorm8x3(world_n)
+            rot_attrs[dst_bit.to_u64()] = a.albedo_extinction.to_u64() | (packed_n.to_u64() << 32u64)
+            src_k += 1u64
+            m_lo = m_lo & (m_lo - 1u32)
+        }
+
+        let m_hi = b.occupancy_hi
+        while m_hi != 0u32 {
+            let src_bit = 32u32 + std.u32.trailing_zeros(m_hi)
+            let x = src_bit & 3u32
+            let y = (src_bit >> 2u32) & 3u32
+            let z = (src_bit >> 4u32) & 3u32
+            let (rx, rz) = rotate_voxel_xz_quarter_y(x, z, q_turn)
+            let dst_bit = core.voxel_bit_index(rx, y, rz)
+            if dst_bit < 32u32 {
+                rot_lo = rot_lo | (1u32 << dst_bit)
+            } else {
+                rot_hi = rot_hi | (1u32 << (dst_bit - 32u32))
+            }
+            let a = vox.attrs[src_base + src_k]
+            let world_n = rotate_vec3_quarter_y(core.unpack_normal_snorm8x3(a.packed_normal), q_turn)
+            let packed_n = core.pack_normal_snorm8x3(world_n)
+            rot_attrs[dst_bit.to_u64()] = a.albedo_extinction.to_u64() | (packed_n.to_u64() << 32u64)
+            src_k += 1u64
+            m_hi = m_hi & (m_hi - 1u32)
+        }
+
+        let attr_base = out_attrs.len().to_u32()
+        let out_lo = rot_lo
+        while out_lo != 0u32 {
+            let bit = std.u32.trailing_zeros(out_lo)
+            out_attrs.push(rot_attrs[bit.to_u64()])
+            out_lo = out_lo & (out_lo - 1u32)
+        }
+        let out_hi = rot_hi
+        while out_hi != 0u32 {
+            let bit = std.u32.trailing_zeros(out_hi)
+            out_attrs.push(rot_attrs[(32u32 + bit).to_u64()])
+            out_hi = out_hi & (out_hi - 1u32)
+        }
+
+        out_bricks.push(NativeVoxelBrickHeader {
+            occupancy_lo: rot_lo,
+            occupancy_hi: rot_hi,
+            attribute_offset: attr_base,
+            flags: b.flags,
+            origin_x: placement.pos.x + rot_ox,
+            origin_y: placement.pos.y + min_y,
+            origin_z: placement.pos.z + rot_oz,
+            voxel_size: world_vs,
+        })
+    }
+}
+
+priv fn preset_camera_eye(preset: GpuForestPreset, terrain_seed: u32) -> core.Vec3 {
+    match preset {
+        .Clearing => {
+            let ex: f32 = 0.6
+            let ez: f32 = 4.8
+            core.vec3(ex, geom.terrain_height(ex, ez, terrain_seed) + 4.1, ez)
+        }
+        .Dense => {
+            let ex: f32 = 0.0
+            let ez: f32 = 10.0
+            core.vec3(ex, geom.terrain_height(ex, ez, terrain_seed) + 2.8, ez)
+        }
+        .Aerial => {
+            let ex: f32 = 0.0
+            let ez: f32 = 60.0
+            core.vec3(ex, geom.terrain_height(ex, ez, terrain_seed) + 68.0, ez)
+        }
+    }
+}
+
+priv fn preset_camera_target(preset: GpuForestPreset, terrain_seed: u32) -> core.Vec3 {
+    match preset {
+        .Clearing => {
+            let tx: f32 = -0.4
+            let tz: f32 = -19.0
+            core.vec3(tx, geom.terrain_height(tx, tz, terrain_seed) + 2.4, tz)
+        }
+        .Dense => {
+            let tx: f32 = 0.0
+            let tz: f32 = -50.0
+            core.vec3(tx, geom.terrain_height(tx, tz, terrain_seed) + 6.0, tz)
+        }
+        .Aerial => {
+            let tx: f32 = 0.0
+            let tz: f32 = -140.0
+            core.vec3(tx, geom.terrain_height(tx, tz, terrain_seed) + 4.0, tz)
+        }
+    }
+}
+
+priv fn pack_terrain_rgba32f(terrain: geom.RawMesh) -> Vec<f32> {
+    let n = terrain.positions.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let p = terrain.positions[i]
+        let nm = if i < terrain.normals.len() { terrain.normals[i] } else { core.vec3(0.0, 1.0, 0.0) }
+        out.push(p.y)
+        out.push(nm.x)
+        out.push(nm.y)
+        out.push(nm.z)
+    }
+    out
+}
+
+/// Packs a complete PNW woodland preset into unified C23-ABI GPU buffers ready for
+/// Metal 3 / Vulkan 1.3 upload, including CLOD meshlets, GPU groundcover metadata,
+/// terrain height+normal field, and world-transformed 4^3 voxel GI bricks.
+pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
+    let (origin_x, origin_z, patch_size, grid_cells, gc_cap): (f32, f32, f32, u32, u32) = match preset {
+        .Clearing => (-80.0, -120.0, 160.0, 64u32, 65536u32)
+        .Dense => (-160.0, -240.0, 320.0, 96u32, 65536u32)
+        .Aerial => (-240.0, -360.0, 480.0, 96u32, 0u32)
+    }
+    let eye = preset_camera_eye(preset, GPU_FOREST_TERRAIN_SEED)
+
+    let clusters: Vec<NativeClusterHeader> = Vec.with_capacity(2048u64)
+    let vertices: Vec<NativeClusterVertex> = Vec.with_capacity(65536u64)
+    let triangles: Vec<u32> = Vec.with_capacity(131072u64)
+
+    // 0: Terrain patch CLOD + height/normal field matching scatter_groundcover.slang.
+    let terrain_raw = geom.gen_terrain_patch(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
+    let terrain_field = pack_terrain_rgba32f(terrain_raw)
+    let terrain_res = grid_cells + 1u32
+    let terrain_inv_step = grid_cells.to_f32() / patch_size
+    let terrain_meta = TerrainGridMeta {
+        origin_x: origin_x,
+        origin_z: origin_z,
+        inv_step: terrain_inv_step,
+        res: terrain_res,
+    }
+    let terrain_tris = terrain_raw.indices.len() / 3u64
+    let terrain_dag = geom.clod_build(terrain_raw, 5u32)
+    let range_terrain = append_mesh_buffers(
+        0u32, core.MAT_TERRAIN, terrain_tris,
+        terrain_dag.clusters, terrain_dag.vertices, terrain_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    // 1..3: Conifer species (Hero 28k-tri Douglas Fir, Standard Douglas Fir, Blue Spruce) + 4^3 voxels.
+    let hero_raw = geom.gen_hero_douglas_fir(42u32)
+    let hero_tris = hero_raw.indices.len() / 3u64
+    let hero_vox = geom.voxelize_mesh_to_bricks(hero_raw, 0.65)
+    let hero_dag = geom.clod_build(hero_raw, 5u32)
+    let range_hero = append_mesh_buffers(
+        1u32, core.MAT_FOLIAGE, hero_tris,
+        hero_dag.clusters, hero_dag.vertices, hero_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let fir_raw = geom.gen_douglas_fir(42u32)
+    let fir_tris = fir_raw.indices.len() / 3u64
+    let fir_vox = geom.voxelize_mesh_to_bricks(fir_raw, 0.65)
+    let fir_dag = geom.clod_build(fir_raw, 5u32)
+    let range_fir = append_mesh_buffers(
+        2u32, core.MAT_FOLIAGE, fir_tris,
+        fir_dag.clusters, fir_dag.vertices, fir_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let spruce_raw = geom.gen_spruce_tree(77u32)
+    let spruce_tris = spruce_raw.indices.len() / 3u64
+    let spruce_vox = geom.voxelize_mesh_to_bricks(spruce_raw, 0.65)
+    let spruce_dag = geom.clod_build(spruce_raw, 5u32)
+    let range_spruce = append_mesh_buffers(
+        3u32, core.MAT_FOLIAGE, spruce_tris,
+        spruce_dag.clusters, spruce_dag.vertices, spruce_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    // 4..6: Woodland floor props (Mossy Boulder, Sword Fern, Fallen Log).
+    let boulder_raw = geom.gen_mossy_boulder(123u32, 1.35)
+    let boulder_tris = boulder_raw.indices.len() / 3u64
+    let boulder_dag = geom.clod_build(boulder_raw, 4u32)
+    let range_boulder = append_mesh_buffers(
+        4u32, core.MAT_ROCK, boulder_tris,
+        boulder_dag.clusters, boulder_dag.vertices, boulder_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let fern_raw = geom.gen_fern_clump(99u32)
+    let fern_tris = fern_raw.indices.len() / 3u64
+    let fern_dag = geom.clod_build(fern_raw, 4u32)
+    let range_fern = append_mesh_buffers(
+        5u32, core.MAT_FERN, fern_tris,
+        fern_dag.clusters, fern_dag.vertices, fern_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let log_raw = geom.gen_fallen_log(55u32, 4.4)
+    let log_tris = log_raw.indices.len() / 3u64
+    let log_dag = geom.clod_build(log_raw, 4u32)
+    let range_log = append_mesh_buffers(
+        6u32, core.MAT_BARK, log_tris,
+        log_dag.clusters, log_dag.vertices, log_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    // 7..11: Five single-cluster micro-groundcover species matching scatter_groundcover.slang
+    // (0=grass, 1=pine needles, 2=clover-moss, 3=twigs, 4=pebbles).
+    let gc_grass_raw = geom.gen_grass_tuft(301u32)
+    let gc_grass_tris = gc_grass_raw.indices.len() / 3u64
+    let gc_grass_cooked = geom.meshlet_build(gc_grass_raw, 0.0, std.f32.MAX, 0u32)
+    let range_gc_grass = append_mesh_buffers(
+        7u32, core.MAT_FOLIAGE, gc_grass_tris,
+        gc_grass_cooked.clusters, gc_grass_cooked.vertices, gc_grass_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+    let gc_needle_raw = geom.gen_needle_cluster(307u32)
+    let gc_needle_tris = gc_needle_raw.indices.len() / 3u64
+    let gc_needle_cooked = geom.meshlet_build(gc_needle_raw, 0.0, std.f32.MAX, 0u32)
+    let range_gc_needle = append_mesh_buffers(
+        8u32, core.MAT_TERRAIN, gc_needle_tris,
+        gc_needle_cooked.clusters, gc_needle_cooked.vertices, gc_needle_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+    let gc_clover_raw = geom.gen_clover_moss_tuft(313u32)
+    let gc_clover_tris = gc_clover_raw.indices.len() / 3u64
+    let gc_clover_cooked = geom.meshlet_build(gc_clover_raw, 0.0, std.f32.MAX, 0u32)
+    let range_gc_clover = append_mesh_buffers(
+        9u32, core.MAT_MOSS, gc_clover_tris,
+        gc_clover_cooked.clusters, gc_clover_cooked.vertices, gc_clover_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+    let gc_twig_raw = geom.gen_twig_cluster(317u32)
+    let gc_twig_tris = gc_twig_raw.indices.len() / 3u64
+    let gc_twig_cooked = geom.meshlet_build(gc_twig_raw, 0.0, std.f32.MAX, 0u32)
+    let range_gc_twig = append_mesh_buffers(
+        10u32, core.MAT_BARK, gc_twig_tris,
+        gc_twig_cooked.clusters, gc_twig_cooked.vertices, gc_twig_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+    let gc_pebble_raw = geom.gen_pebble_cluster(331u32)
+    let gc_pebble_tris = gc_pebble_raw.indices.len() / 3u64
+    let gc_pebble_cooked = geom.meshlet_build(gc_pebble_raw, 0.0, std.f32.MAX, 0u32)
+    let range_gc_pebble = append_mesh_buffers(
+        11u32, core.MAT_ROCK, gc_pebble_tris,
+        gc_pebble_cooked.clusters, gc_pebble_cooked.vertices, gc_pebble_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let groundcover_species: Vec<NativeGroundcoverSpecies> = [
+        NativeGroundcoverSpecies {
+            asset_id: range_gc_grass.asset_id,
+            first_cluster: range_gc_grass.first_cluster,
+            cluster_count: range_gc_grass.cluster_count,
+            material_id: range_gc_grass.material_id,
+        },
+        NativeGroundcoverSpecies {
+            asset_id: range_gc_needle.asset_id,
+            first_cluster: range_gc_needle.first_cluster,
+            cluster_count: range_gc_needle.cluster_count,
+            material_id: range_gc_needle.material_id,
+        },
+        NativeGroundcoverSpecies {
+            asset_id: range_gc_clover.asset_id,
+            first_cluster: range_gc_clover.first_cluster,
+            cluster_count: range_gc_clover.cluster_count,
+            material_id: range_gc_clover.material_id,
+        },
+        NativeGroundcoverSpecies {
+            asset_id: range_gc_twig.asset_id,
+            first_cluster: range_gc_twig.first_cluster,
+            cluster_count: range_gc_twig.cluster_count,
+            material_id: range_gc_twig.material_id,
+        },
+        NativeGroundcoverSpecies {
+            asset_id: range_gc_pebble.asset_id,
+            first_cluster: range_gc_pebble.first_cluster,
+            cluster_count: range_gc_pebble.cluster_count,
+            material_id: range_gc_pebble.material_id,
+        },
+    ]
+
+    let est_static: u64 = match preset {
+        .Clearing => 200u64
+        .Dense => 2700u64
+        .Aerial => 4800u64
+    }
+    let instances: Vec<NativeInstanceGpu> = Vec.with_capacity(est_static)
+    let work_items: Vec<NativeCullWorkItem> = Vec.with_capacity(est_static * 105u64)
+    let tree_voxels: Vec<TreeVoxelPlacement> = Vec.with_capacity(256u64)
+    let total_raw_triangles: u64 = 0u64
+
+    // Static instance 0: Terrain patch at origin.
+    place_instance(
+        range_terrain,
+        core.vec3_zero(),
+        core.quat_identity(),
+        core.vec3(1.0, 1.0, 1.0),
+        1u32,
+        mut instances,
+        mut work_items,
+        mut total_raw_triangles,
+    )
+
+    match preset {
+        .Clearing => {
+            // 4 Hero foreground Douglas Firs framing the sunlit clearing.
+            let hero_coords: [(f32, f32, f32, f32, f32); 4] = [
+                (-13.2, -10.8, 0.40, 1.04, 1.08),
+                (-10.8, -22.5, 3.10, 1.08, 1.12),
+                (11.4, -10.2, 2.15, 1.00, 1.04),
+                (9.8, -23.2, 1.15, 1.06, 1.08),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = hero_coords[i]
+                let pos = place_on_terrain(
+                    range_hero, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 100u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
+            }
+
+            // 116 surrounding Douglas Firs & Blue Spruces across the 150m x 150m hillside.
+            let placed_trees: u32 = 0u32
+            let attempt: u32 = 0u32
+            while placed_trees < 116u32 && attempt < 800u32 {
+                let h0 = core.hash_u32(0xC1EA_0001u32 ^ attempt.wrapping_mul(2654435761u32))
+                let h1 = core.hash_u32(h0 ^ 0x9E37_79B9u32)
+                let h2 = core.hash_u32(h1 ^ 0x85EB_CA6Bu32)
+                let x = origin_x + 5.0 + core.hash_to_f32_01(h0) * (patch_size - 10.0)
+                let z = origin_z + 5.0 + core.hash_to_f32_01(h1) * (patch_size - 10.0)
+                attempt += 1u32
+
+                // Keep the sunlit clearing around (0, -14) and camera around (0.6, 4.8) open.
+                let dc_x = x - 0.0
+                let dc_z = z - (-14.0)
+                if dc_x * dc_x + dc_z * dc_z < 10.5 * 10.5 {
+                    continue
+                }
+                let dm_x = x - 0.6
+                let dm_z = z - 4.8
+                if dm_x * dm_x + dm_z * dm_z < 8.0 * 8.0 {
+                    continue
+                }
+                let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
+                if n.y < 0.72 {
+                    continue
+                }
+                let yaw = core.hash_to_f32_01(h2) * std.f32.TAU
+                let sxz = 0.88 + core.hash_to_f32_01(h0 ^ 0x517Cu32) * 0.34
+                let sy = 0.90 + core.hash_to_f32_01(h1 ^ 0xA5A5u32) * 0.40
+                let is_spruce = (h2 & 7u32) >= 5u32
+                let range = if is_spruce { range_spruce } else { range_fir }
+                let sp_id = if is_spruce { 2u32 } else { 1u32 }
+                let pos = place_on_terrain(
+                    range, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h0,
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, sp_id, pos, yaw, sxz, eye)
+                placed_trees += 1u32
+            }
+
+            // Foreground boulders, logs, and sword ferns matching the clearing diorama.
+            let boulders: [(f32, f32, f32, f32, f32); 4] = [
+                (-4.6, -11.2, 0.65, 1.12, 1.02),
+                (5.2, -12.4, 2.40, 1.08, 0.96),
+                (-2.0, -19.0, 4.10, 0.96, 0.90),
+                (6.2, -18.2, 1.25, 1.18, 1.06),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = boulders[i]
+                let _ = place_on_terrain(
+                    range_boulder, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.10, 400u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
+            let _ = place_on_terrain(
+                range_log, terrain_field, terrain_meta, -2.0, -11.4, 0.38, 1.08, 1.08, -0.02, 500u32,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            let _ = place_on_terrain(
+                range_log, terrain_field, terrain_meta, 2.6, -15.4, -0.62, 1.05, 1.05, -0.02, 501u32,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            let ferns: [(f32, f32, f32, f32); 12] = [
+                (-6.0, -9.2, 0.30, 1.18),
+                (-3.2, -9.6, 1.85, 1.08),
+                (-0.6, -8.0, 2.75, 1.16),
+                (2.4, -9.5, 3.15, 1.14),
+                (4.4, -8.2, 5.45, 1.20),
+                (6.4, -10.8, 4.50, 1.20),
+                (-7.8, -12.4, 1.15, 1.22),
+                (-4.8, -14.6, 2.25, 1.12),
+                (0.4, -13.6, 5.10, 1.05),
+                (4.8, -15.2, 0.95, 1.14),
+                (8.2, -14.2, 4.05, 1.24),
+                (-0.8, -19.8, 3.70, 1.18),
+            ]
+            for i in 0u64..12u64 {
+                let (x, z, yaw, s) = ferns[i]
+                let _ = place_on_terrain(
+                    range_fern, terrain_field, terrain_meta, x, z, yaw, s, s * 0.96, -0.04, 600u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
+            // Extra woodland floor scatter (8 boulders, 2 logs, 16 ferns).
+            scatter_floor_props(
+                terrain_field, terrain_meta,
+                origin_x + 12.0, origin_z + 12.0, patch_size - 24.0,
+                8u32, 2u32, 16u32, 0xC1EA_7000u32,
+                range_boulder, range_log, range_fern,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+        }
+        .Dense => {
+            // 4 Hero Douglas Firs in the near foreground framing the eye-level dense forest view.
+            let hero_coords: [(f32, f32, f32, f32, f32); 4] = [
+                (-9.5, -10.0, 0.45, 1.04, 1.08),
+                (8.8, -11.5, 2.30, 1.02, 1.06),
+                (-14.0, -24.0, 3.60, 1.08, 1.14),
+                (12.5, -22.0, 1.40, 1.06, 1.10),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = hero_coords[i]
+                let pos = place_on_terrain(
+                    range_hero, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 200u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
+            }
+
+            // ~2,400 dense conifers across 320m x 320m hillside (uniformly stratified 50x50 jittered grid).
+            scatter_conifer_grid(
+                terrain_field, terrain_meta,
+                origin_x + 4.0, origin_z + 4.0, patch_size - 8.0,
+                50u32, 0.965, 0.0, 10.0, 4.8, 0.70, 0xDE15_E001u32,
+                eye, range_fir, range_spruce,
+                mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
+            )
+            scatter_floor_props(
+                terrain_field, terrain_meta,
+                -90.0, -140.0, 180.0,
+                48u32, 16u32, 120u32, 0xDE15_7000u32,
+                range_boulder, range_log, range_fern,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+        }
+        .Aerial => {
+            // 8 Hero Douglas Firs along the central ridge.
+            for i in 0u32..8u32 {
+                let h = core.hash_u32(0xAE12_0001u32 ^ i.wrapping_mul(1664525u32))
+                let x = -48.0 + i.to_f32() * 14.0 + (core.hash_to_f32_01(h) - 0.5) * 6.0
+                let z = -90.0 + (core.hash_to_f32_01(h ^ 0x517Cu32) - 0.5) * 40.0
+                let yaw = core.hash_to_f32_01(h ^ 0x9E37u32) * std.f32.TAU
+                let sxz = 1.02 + core.hash_to_f32_01(h ^ 0x1357u32) * 0.22
+                let sy = 1.06 + core.hash_to_f32_01(h ^ 0x2468u32) * 0.28
+                let pos = place_on_terrain(
+                    range_hero, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h,
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
+            }
+
+            // ~4,500 conifers across 480m x 480m alpine valley (uniformly stratified 68x68 jittered grid).
+            scatter_conifer_grid(
+                terrain_field, terrain_meta,
+                origin_x + 6.0, origin_z + 6.0, patch_size - 12.0,
+                68u32, 0.975, 0.0, 60.0, 6.0, 0.66, 0xAE12_F001u32,
+                eye, range_fir, range_spruce,
+                mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
+            )
+            scatter_floor_props(
+                terrain_field, terrain_meta,
+                -150.0, -240.0, 300.0,
+                64u32, 24u32, 80u32, 0xAE12_7000u32,
+                range_boulder, range_log, range_fern,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+        }
+    }
+
+    let static_instance_count = instances.len().to_u32()
+    let static_work_count = work_items.len().to_u32()
+
+    // World-transform 4^3 voxel GI bricks for trees inside the camera's Cascade 1 clipmap
+    // (sorted nearest to camera eye, capped at 2,048 bricks).
+    std.sort.sort_by_key(mut tree_voxels) { tv => tv.dist_key }
+    let voxel_bricks: Vec<NativeVoxelBrickHeader> = Vec.with_capacity(
+        if tree_voxels.len() > 0u64 { MAX_VOXEL_GI_BRICKS } else { 0u64 },
+    )
+    let voxel_attrs: Vec<u64> = Vec.with_capacity(
+        if tree_voxels.len() > 0u64 { MAX_VOXEL_GI_BRICKS * 16u64 } else { 0u64 },
+    )
+    for i in 0u64..tree_voxels.len() {
+        let tv = tree_voxels[i]
+        let needed = if tv.species == 0u32 {
+            hero_vox.bricks.len()
+        } else if tv.species == 1u32 {
+            fir_vox.bricks.len()
+        } else {
+            spruce_vox.bricks.len()
+        }
+        if voxel_bricks.len() + needed > MAX_VOXEL_GI_BRICKS {
+            if voxel_bricks.len() > 0u64 {
+                break
+            }
+        }
+        if tv.species == 0u32 {
+            emit_transformed_voxels(hero_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        } else if tv.species == 1u32 {
+            emit_transformed_voxels(fir_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        } else {
+            emit_transformed_voxels(spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        }
+    }
+
+    PackedGpuForest {
+        instances: instances,
+        clusters: clusters,
+        vertices: vertices,
+        triangles: triangles,
+        work_items: work_items,
+        voxel_bricks: voxel_bricks,
+        voxel_attrs: voxel_attrs,
+        terrain_field_rgba32f: terrain_field,
+        terrain_res: terrain_res,
+        terrain_origin_x: origin_x,
+        terrain_origin_z: origin_z,
+        terrain_inv_step: terrain_inv_step,
+        groundcover_species: groundcover_species,
+        static_instance_count: static_instance_count,
+        static_work_count: static_work_count,
+        groundcover_capacity: gc_cap,
+        total_raw_triangles: total_raw_triangles,
+    }
+}
+
+priv fn scatter_conifer_grid(
+    terrain_field: [f32],
+    terrain_meta: TerrainGridMeta,
+    origin_x: f32,
+    origin_z: f32,
+    area_size: f32,
+    grid_side: u32,
+    keep_prob: f32,
+    cam_x: f32,
+    cam_z: f32,
+    cam_clear_r: f32,
+    min_normal_y: f32,
+    seed: u32,
+    eye: core.Vec3,
+    range_fir: PackedAssetRange,
+    range_spruce: PackedAssetRange,
+    mut instances: Vec<NativeInstanceGpu>,
+    mut work_items: Vec<NativeCullWorkItem>,
+    mut tree_voxels: Vec<TreeVoxelPlacement>,
+    mut total_raw_triangles: u64,
+) {
+    let cell = area_size / grid_side.to_f32()
+    let clear_r_sq = cam_clear_r * cam_clear_r
+
+    for gz in 0u32..grid_side {
+        for gx in 0u32..grid_side {
+            let h0 = core.hash_2d(gx.to_i32(), gz.to_i32(), seed)
+            let h1 = core.hash_u32(h0 ^ 0x9E37_79B9u32)
+            let h2 = core.hash_u32(h1 ^ 0x85EB_CA6Bu32)
+            if core.hash_to_f32_01(h2 ^ 0x7777u32) >= keep_prob {
+                continue
+            }
+            let x = origin_x + (gx.to_f32() + 0.12 + core.hash_to_f32_01(h0) * 0.76) * cell
+            let z = origin_z + (gz.to_f32() + 0.12 + core.hash_to_f32_01(h1) * 0.76) * cell
+
+            let dx = x - cam_x
+            let dz = z - cam_z
+            if dx * dx + dz * dz < clear_r_sq {
+                continue
+            }
+            let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
+            if n.y < min_normal_y {
+                continue
+            }
+
+            let yaw = core.hash_to_f32_01(h2) * std.f32.TAU
+            let sxz = 0.84 + core.hash_to_f32_01(h0 ^ 0x517Cu32) * 0.42
+            let sy = 0.86 + core.hash_to_f32_01(h1 ^ 0xA5A5u32) * 0.48
+            let is_spruce = (h2 & 7u32) >= 5u32
+            let range = if is_spruce { range_spruce } else { range_fir }
+            let sp_id = if is_spruce { 2u32 } else { 1u32 }
+            let pos = place_on_terrain(
+                range, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h0,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            maybe_push_tree_voxel(mut tree_voxels, sp_id, pos, yaw, sxz, eye)
+        }
+    }
+}
+
+priv fn scatter_floor_props(
+    terrain_field: [f32],
+    terrain_meta: TerrainGridMeta,
+    origin_x: f32,
+    origin_z: f32,
+    area_size: f32,
+    boulders: u32,
+    logs: u32,
+    ferns: u32,
+    seed: u32,
+    range_boulder: PackedAssetRange,
+    range_log: PackedAssetRange,
+    range_fern: PackedAssetRange,
+    mut instances: Vec<NativeInstanceGpu>,
+    mut work_items: Vec<NativeCullWorkItem>,
+    mut total_raw_triangles: u64,
+) {
+    for i in 0u32..boulders {
+        let h0 = core.hash_u32(seed ^ i.wrapping_mul(73856093u32))
+        let h1 = core.hash_u32(h0 ^ 0x9E37_79B9u32)
+        let x = origin_x + core.hash_to_f32_01(h0) * area_size
+        let z = origin_z + core.hash_to_f32_01(h1) * area_size
+        let yaw = core.hash_to_f32_01(h0 ^ 0x1234u32) * std.f32.TAU
+        let s = 0.78 + core.hash_to_f32_01(h1 ^ 0x5678u32) * 0.56
+        let _ = place_on_terrain(
+            range_boulder, terrain_field, terrain_meta, x, z, yaw, s, s * 0.92, -0.10, h0,
+            mut instances, mut work_items, mut total_raw_triangles,
+        )
+    }
+    for i in 0u32..logs {
+        let h0 = core.hash_u32((seed + 0x1000u32) ^ i.wrapping_mul(19349663u32))
+        let h1 = core.hash_u32(h0 ^ 0x85EB_CA6Bu32)
+        let x = origin_x + core.hash_to_f32_01(h0) * area_size
+        let z = origin_z + core.hash_to_f32_01(h1) * area_size
+        let yaw = core.hash_to_f32_01(h0 ^ 0x2222u32) * std.f32.TAU
+        let s = 0.85 + core.hash_to_f32_01(h1 ^ 0x3333u32) * 0.35
+        let _ = place_on_terrain(
+            range_log, terrain_field, terrain_meta, x, z, yaw, s, s, -0.02, h0,
+            mut instances, mut work_items, mut total_raw_triangles,
+        )
+    }
+    for i in 0u32..ferns {
+        let h0 = core.hash_u32((seed + 0x2000u32) ^ i.wrapping_mul(83492791u32))
+        let h1 = core.hash_u32(h0 ^ 0xC2B2_AE35u32)
+        let x = origin_x + core.hash_to_f32_01(h0) * area_size
+        let z = origin_z + core.hash_to_f32_01(h1) * area_size
+        let yaw = core.hash_to_f32_01(h0 ^ 0x4444u32) * std.f32.TAU
+        let s = 0.85 + core.hash_to_f32_01(h1 ^ 0x5555u32) * 0.45
+        let _ = place_on_terrain(
+            range_fern, terrain_field, terrain_meta, x, z, yaw, s, s * 0.95, -0.04, h0,
+            mut instances, mut work_items, mut total_raw_triangles,
+        )
+    }
+}
+
+priv fn mat4_to_col_major(m: core.Mat4) -> [f32; 16] {
+    [
+        m.c0.x, m.c0.y, m.c0.z, m.c0.w,
+        m.c1.x, m.c1.y, m.c1.z, m.c1.w,
+        m.c2.x, m.c2.y, m.c2.z, m.c2.w,
+        m.c3.x, m.c3.y, m.c3.z, m.c3.w,
+    ]
+}
+
+/// Builds a column-major right-handed infinite Reverse-Z `NativeCamera` with normalized
+/// inward frustum planes, golden-hour PNW lighting, wind, and valley height fog.
+pub fn gpu_forest_camera(
+    preset: GpuForestPreset,
+    width: u32,
+    height: u32,
+    time_sec: f32,
+    enable_hiz: bool,
+) -> NativeCamera {
+    let safe_w = if width > 0u32 { width } else { 1u32 }
+    let safe_h = if height > 0u32 { height } else { 1u32 }
+    let aspect = safe_w.to_f32() / safe_h.to_f32()
+
+    let eye = preset_camera_eye(preset, GPU_FOREST_TERRAIN_SEED)
+    let target = preset_camera_target(preset, GPU_FOREST_TERRAIN_SEED)
+    let (fov_y, near_plane, ground_y): (f32, f32, f32) = match preset {
+        .Clearing => (0.78, 0.25, geom.terrain_height(0.0, -24.0, GPU_FOREST_TERRAIN_SEED) - 6.8)
+        .Dense => (0.96, 0.25, geom.terrain_height(0.0, -40.0, GPU_FOREST_TERRAIN_SEED) - 7.5)
+        .Aerial => (0.88, 0.50, geom.terrain_height(0.0, -120.0, GPU_FOREST_TERRAIN_SEED) - 8.0)
+    }
+
+    let view = core.mat4_look_at_rh(eye, target, core.vec3(0.0, 1.0, 0.0))
+    let proj = core.mat4_perspective_rh_inf_rev_z(fov_y, aspect, near_plane)
+    let vp = core.mat4_mul(proj, view)
+    let fr = core.frustum_from_vp_rev_z(vp)
+
+    // pixelsPerUnit / maxErrorPx with crisp 1.5 px CLOD screen-space error budget.
+    let lod_scale = (0.5 * safe_h.to_f32() * proj.c1.y) / 1.5
+    let sun = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
+
+    NativeCamera {
+        view: mat4_to_col_major(view),
+        view_proj: mat4_to_col_major(vp),
+        frustum_planes: [
+            fr.left.x, fr.left.y, fr.left.z, fr.left.w,
+            fr.right.x, fr.right.y, fr.right.z, fr.right.w,
+            fr.bottom.x, fr.bottom.y, fr.bottom.z, fr.bottom.w,
+            fr.top.x, fr.top.y, fr.top.z, fr.top.w,
+            fr.near.x, fr.near.y, fr.near.z, fr.near.w,
+            fr.far.x, fr.far.y, fr.far.z, fr.far.w,
+        ],
+        camera_pos_and_lod_scale: [eye.x, eye.y, eye.z, lod_scale],
+        proj_params: [proj.c0.x, proj.c1.y, near_plane, 0.0],
+        sun_dir_and_intensity: [sun.x, sun.y, sun.z, 3.2],
+        sky_color_and_ambient: [0.35, 0.56, 0.88, 0.28],
+        enable_hiz: if enable_hiz { 1u32 } else { 0u32 },
+        time_sec: time_sec,
+        pad0: 0u32,
+        pad1: 0u32,
+        wind_dir: [0.89442719, 0.0, 0.44721360],
+        wind_strength: 0.65,
+        fog_color: [0.22, 0.30, 0.42],
+        ground_y: ground_y,
+    }
+}
+
+/// Uploads a `PackedGpuForest` into a live GPU device (scene buffers + GPU groundcover
+/// scatter resources + 4^3 voxel GI bricks). Cleans up and returns `.None` on any error.
+pub fn upload_packed_forest(
+    dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+    forest: PackedGpuForest,
+) -> Option<std.ffi.MutPtr<NativeGpuScene>> needs { VeinGpuFfi } {
+    if forest.work_items.len() > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    let total_work = forest.work_items.len() + forest.groundcover_capacity.to_u64()
+    let max_vis = (if total_work < 262144u64 { total_work } else { 262144u64 }).to_u32()
+    let .Some(scene) = VeinGpuFfi.upload_scene_flat(
+        dev,
+        forest.instances,
+        forest.clusters,
+        forest.work_items,
+        forest.vertices,
+        forest.triangles,
+        max_vis,
+    ) else {
+        return .None
+    }
+
+    if forest.groundcover_capacity > 0u32 && forest.groundcover_species.len() > 0u64 {
+        let base_max = if forest.static_work_count > forest.static_instance_count {
+            forest.static_work_count
+        } else {
+            forest.static_instance_count
+        }
+        let total_cap = base_max + forest.groundcover_capacity
+        let gc_rc = VeinGpuFfi.configure_groundcover_flat(
+            dev,
+            .Some(scene),
+            forest.terrain_field_rgba32f,
+            forest.terrain_res,
+            forest.terrain_origin_x,
+            forest.terrain_origin_z,
+            forest.terrain_inv_step,
+            forest.groundcover_species,
+            forest.static_instance_count,
+            forest.static_work_count,
+            total_cap,
+            0x5EED_8801u32,
+        )
+        if gc_rc != 0i32 {
+            VeinGpuFfi.destroy_scene(dev, .Some(scene))
+            return .None
+        }
+    }
+
+    if forest.voxel_bricks.len() > 0u64 {
+        let vox_rc = upload_voxels_checked(dev, .Some(scene), forest.voxel_bricks, forest.voxel_attrs)
+        if vox_rc != 0i32 {
+            VeinGpuFfi.destroy_scene(dev, .Some(scene))
+            return .None
+        }
+    }
+
+    .Some(scene)
+}

@@ -1,9 +1,20 @@
 namespace gpu_native
 
 test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
+    assert std.mem.size_of<NativeInstanceGpu>() == 48u64
+    assert std.mem.align_of<NativeInstanceGpu>() == 4u64
+    assert std.mem.size_of<NativeClusterHeader>() == 48u64
+    assert std.mem.align_of<NativeClusterHeader>() == 4u64
+    assert std.mem.size_of<NativeClusterVertex>() == 24u64
+    assert std.mem.align_of<NativeClusterVertex>() == 4u64
+    assert std.mem.size_of<NativeCullWorkItem>() == 8u64
+    assert std.mem.align_of<NativeCullWorkItem>() == 4u64
+    assert std.mem.size_of<NativeVoxelBrickHeader>() == 32u64
+    assert std.mem.align_of<NativeVoxelBrickHeader>() == 4u64
+
     assert std.mem.size_of<NativeDeviceCaps>() == 152u64
     assert std.mem.align_of<NativeDeviceCaps>() == 4u64
-    assert std.mem.size_of<NativeFrameTimings>() == 40u64
+    assert std.mem.size_of<NativeFrameTimings>() == 96u64
     assert std.mem.align_of<NativeFrameTimings>() == 8u64
     assert std.mem.size_of<NativeCamera>() == 336u64
     assert std.mem.align_of<NativeCamera>() == 4u64
@@ -26,16 +37,48 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
         let groundcover = native_groundcover_desc_empty()
         let upload = native_scene_upload_empty()
         let cam = native_camera_empty()
-        let timings = native_frame_timings_empty()
+        let timings = native_frame_timings_zero()
         let px: Vec<u8> = Vec.filled(16u64, 0u8)
+        let bricks: Vec<NativeVoxelBrickHeader> = []
+        let attrs: Vec<u64> = []
+        let pbr_albedo: Vec<u8> = Vec.filled(24u64, 128u8)
+        let pbr_normal: Vec<u8> = Vec.filled(24u64, 128u8)
+        let empty_u8: Vec<u8> = []
+        let empty_insts: Vec<NativeInstanceGpu> = []
+        let empty_clusters: Vec<NativeClusterHeader> = []
+        let empty_work: Vec<NativeCullWorkItem> = []
+        let empty_verts: Vec<NativeClusterVertex> = []
+        let empty_tris: Vec<u32> = []
+        let empty_f32: Vec<f32> = []
+        let empty_species: Vec<NativeGroundcoverSpecies> = []
 
         VeinGpuFfi.destroy(.None)
         VeinGpuFfi.destroy_scene(.None, .None)
         assert VeinGpuFfi.query_caps(.None, mut caps) != 0i32
         assert VeinGpuFfi.load_shaders(.None, bundle) != 0i32
+        assert VeinGpuFfi.load_shaders_15(
+            .None,
+            empty_u8, empty_u8, empty_u8, empty_u8, empty_u8,
+            empty_u8, empty_u8, empty_u8, empty_u8, empty_u8,
+            empty_u8, empty_u8, empty_u8, empty_u8, empty_u8,
+        ) != 0i32
         assert VeinGpuFfi.configure_groundcover(.None, .None, groundcover) != 0i32
+        assert VeinGpuFfi.configure_groundcover_flat(
+            .None, .None, empty_f32, 0u32, 0.0, 0.0, 0.0, empty_species, 0u32, 0u32, 0u32, 0u32,
+        ) != 0i32
+        assert upload_voxels_checked(.None, .None, bricks, attrs) != 0i32
+        assert upload_pbr_textures_checked(.None, 1u32, 1u32, 6u32, pbr_albedo, pbr_normal) != 0i32
+        assert upload_pbr_textures_checked(.None, 0u32, 1u32, 6u32, pbr_albedo, pbr_normal) == -1i32
+        assert upload_pbr_textures_checked(.None, 2u32, 2u32, 6u32, pbr_albedo, pbr_normal) == -1i32
         let uploaded = VeinGpuFfi.upload_scene(.None, upload)
         assert match uploaded {
+            .None => true
+            .Some(_) => false
+        }
+        let uploaded_flat = VeinGpuFfi.upload_scene_flat(
+            .None, empty_insts, empty_clusters, empty_work, empty_verts, empty_tris, 0u32,
+        )
+        assert match uploaded_flat {
             .None => true
             .Some(_) => false
         }
@@ -59,6 +102,42 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
             mut px,
             mut timings,
         ) != 0i32
+        assert VeinGpuFfi.render_headless_no_readback(
+            .None,
+            .None,
+            cam,
+            2u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut timings,
+        ) != 0i32
+        assert render_headless_discard(
+            .None,
+            .None,
+            cam,
+            2u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut timings,
+        ) != 0i32
+        assert render_headless_discard(
+            .None,
+            .None,
+            cam,
+            0u32,
+            2u32,
+            NATIVE_DEBUG_SHADED,
+            mut timings,
+        ) == -1i32
+        assert render_headless_discard(
+            .None,
+            .None,
+            cam,
+            65536u32,
+            65536u32,
+            NATIVE_DEBUG_SHADED,
+            mut timings,
+        ) == -1i32
 
         // Undersized out_rgba8, zero dimensions, and overflowing dimensions fail closed with -1.
         let small: Vec<u8> = Vec.filled(12u64, 0u8)

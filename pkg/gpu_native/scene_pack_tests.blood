@@ -1,0 +1,338 @@
+namespace gpu_native
+
+test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel invariants across all 3 presets" {
+    let presets: [GpuForestPreset; 3] = [.Clearing, .Dense, .Aerial]
+    for p in 0u64..3u64 {
+        let preset = presets[p]
+        let forest = pack_gpu_forest(preset)
+
+        // Zero pre-padded tail slots: uploaded arrays contain only live static items.
+        assert forest.instances.len() == forest.static_instance_count.to_u64()
+        assert forest.work_items.len() == forest.static_work_count.to_u64()
+        assert forest.static_work_count >= forest.static_instance_count
+        assert forest.clusters.len() > 0u64
+        assert forest.vertices.len() > 0u64
+        assert forest.triangles.len() > 0u64
+        assert forest.total_raw_triangles > 500_000u64
+
+        match preset {
+            .Clearing => {
+                assert forest.static_instance_count >= 140u32
+                assert forest.groundcover_capacity == 65536u32
+                assert forest.terrain_res == 65u32
+                assert forest.voxel_bricks.len() > 0u64
+                assert forest.voxel_bricks.len() <= 2048u64
+            }
+            .Dense => {
+                assert forest.static_instance_count >= 2000u32
+                assert forest.groundcover_capacity == 65536u32
+                assert forest.terrain_res == 97u32
+                assert forest.voxel_bricks.len() > 0u64
+                assert forest.voxel_bricks.len() <= 2048u64
+            }
+            .Aerial => {
+                assert forest.static_instance_count >= 3500u32
+                assert forest.groundcover_capacity == 0u32
+                assert forest.terrain_res == 97u32
+                assert forest.voxel_bricks.len() == 0u64
+                assert forest.voxel_attrs.len() == 0u64
+            }
+        }
+
+        // Terrain height/normal field matches terrain_res^2 * 4 floats.
+        assert forest.terrain_inv_step > 0.0
+        assert forest.terrain_field_rgba32f.len() == forest.terrain_res.to_u64() * forest.terrain_res.to_u64() * 4u64
+
+        // Every cluster header fits within unified vertex and triangle buffers and respects 64v/124t limits.
+        for i in 0u64..forest.clusters.len() {
+            let ch = forest.clusters[i]
+            let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+            assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+            assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+            assert ch.vertex_offset.to_u64() + vc.to_u64() <= forest.vertices.len()
+            assert ch.triangle_offset.to_u64() + tc.to_u64() <= forest.triangles.len()
+        }
+
+        // Every work item points to a valid static instance and valid cluster.
+        for i in 0u64..forest.work_items.len() {
+            let wi = forest.work_items[i]
+            assert wi.instance_index < forest.static_instance_count
+            assert wi.cluster_index.to_u64() < forest.clusters.len()
+        }
+
+        // All 5 micro-groundcover species are single-cluster (cluster_count == 1) and in-bounds.
+        assert forest.groundcover_species.len() == 5u64
+        for i in 0u64..5u64 {
+            let sp = forest.groundcover_species[i]
+            assert sp.cluster_count == 1u32
+            assert sp.first_cluster.to_u64() < forest.clusters.len()
+        }
+
+        // Every voxel brick has valid voxel_size and in-bounds sparse attribute range.
+        for i in 0u64..forest.voxel_bricks.len() {
+            let b = forest.voxel_bricks[i]
+            let occ = std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi)
+            assert occ > 0u32
+            assert b.voxel_size > 0.0
+            assert b.attribute_offset.to_u64() + occ.to_u64() <= forest.voxel_attrs.len()
+        }
+    }
+}
+
+test "emit_transformed_voxels rotates sub-voxels, brick origin, and normals accurately around +Y" {
+    let vs: f32 = 0.5
+    let scale_xz: f32 = 2.0
+    let pos = core.vec3(10.0, 4.0, -6.0)
+
+    // Single occupied corner voxel at (x=3, y=1, z=0) with normal pointing +X (1, 0, 0).
+    let b0 = core.voxel_brick_set(
+        core.VoxelBrickHeader {
+            occupancy_lo: 0u32,
+            occupancy_hi: 0u32,
+            attribute_offset: 0u32,
+            flags: 7u32,
+            origin_x: 1.0,
+            origin_y: 2.0,
+            origin_z: 3.0,
+            voxel_size: vs,
+        },
+        3u32,
+        1u32,
+        0u32,
+    )
+    let albedo = geom.pack_rgba8(64u8, 128u8, 48u8, 220u8)
+    let local_n = core.vec3(1.0, 0.0, 0.0)
+    let vox = geom.CookedVoxels {
+        bricks: [b0],
+        attrs: [geom.VoxelAttr {
+            albedo_extinction: albedo,
+            packed_normal: core.pack_normal_snorm8x3(local_n),
+        }],
+    }
+
+    // Local voxel center scaled uniformly by scale_xz:
+    // min = (2, 4, 6), world_vs = 1.0, center = (2 + 3.5, 4 + 1.5, 6 + 0.5) = (5.5, 5.5, 6.5).
+    let local_center = core.vec3(
+        (b0.origin_x + 3.5 * vs) * scale_xz,
+        (b0.origin_y + 1.5 * vs) * scale_xz,
+        (b0.origin_z + 0.5 * vs) * scale_xz,
+    )
+
+    let expected_xz: [(u32, u32); 4] = [
+        (3u32, 0u32), // q=0: (x, z)
+        (0u32, 0u32), // q=1 (+90 deg): (z, 3-x)
+        (0u32, 3u32), // q=2 (180 deg): (3-x, 3-z)
+        (3u32, 3u32), // q=3 (270 deg): (3-z, x)
+    ]
+
+    for q in 0u32..4u32 {
+        let yaw = q.to_f32() * std.f32.HALF_PI
+        let rot = core.quat_from_axis_angle(core.vec3(0.0, 1.0, 0.0), yaw)
+        let out_bricks: Vec<NativeVoxelBrickHeader> = []
+        let out_attrs: Vec<u64> = []
+        emit_transformed_voxels(
+            vox,
+            TreeVoxelPlacement {
+                species: 0u32,
+                pos: pos,
+                yaw_rad: yaw,
+                scale_xz: scale_xz,
+                dist_key: 0u32,
+            },
+            mut out_bricks,
+            mut out_attrs,
+        )
+
+        assert out_bricks.len() == 1u64
+        assert out_attrs.len() == 1u64
+        let rb = out_bricks[0u64]
+        assert std.f32.abs(rb.voxel_size - vs * scale_xz) < 1.0e-5
+        assert std.u32.popcount(rb.occupancy_lo) + std.u32.popcount(rb.occupancy_hi) == 1u32
+        assert rb.flags == 7u32
+
+        let (ex, ez) = expected_xz[q.to_u64()]
+        let expected_bit = core.voxel_bit_index(ex, 1u32, ez)
+        if expected_bit < 32u32 {
+            assert rb.occupancy_lo == (1u32 << expected_bit)
+            assert rb.occupancy_hi == 0u32
+        } else {
+            assert rb.occupancy_lo == 0u32
+            assert rb.occupancy_hi == (1u32 << (expected_bit - 32u32))
+        }
+
+        // World voxel center computed from rotated brick origin + rotated sub-voxel matches quat rotation exactly.
+        let got_world = core.vec3(
+            rb.origin_x + (ex.to_f32() + 0.5) * rb.voxel_size,
+            rb.origin_y + 1.5 * rb.voxel_size,
+            rb.origin_z + (ez.to_f32() + 0.5) * rb.voxel_size,
+        )
+        let exp_world = core.vec3_add(core.quat_rotate_vec3(rot, local_center), pos)
+        assert core.vec3_len(core.vec3_sub(got_world, exp_world)) < 1.0e-4
+
+        // Sparse attribute preserves albedo/extinction and rotates normal identically to quat_rotate_vec3.
+        let packed = out_attrs[0u64]
+        assert (packed & 0xFFFF_FFFFu64).to_u32() == albedo
+        let got_n = core.unpack_normal_snorm8x3((packed >> 32u64).to_u32())
+        let exp_n = core.quat_rotate_vec3(rot, local_n)
+        assert core.vec3_dot(got_n, exp_n) > 0.99
+    }
+
+    // Two voxels spanning occupancy_lo (bit 7) and occupancy_hi (bit 52) whose bit order
+    // reverses under 180°/270° turns, verifying sparse attribute reordering matches rotated bits.
+    let b2 = core.voxel_brick_set(b0, 0u32, 1u32, 3u32)
+    let albedo_b = geom.pack_rgba8(180u8, 90u8, 40u8, 235u8)
+    let normal_b = core.vec3(0.0, 0.0, 1.0)
+    let vox2 = geom.CookedVoxels {
+        bricks: [b2],
+        attrs: [
+            geom.VoxelAttr {
+                albedo_extinction: albedo,
+                packed_normal: core.pack_normal_snorm8x3(local_n),
+            },
+            geom.VoxelAttr {
+                albedo_extinction: albedo_b,
+                packed_normal: core.pack_normal_snorm8x3(normal_b),
+            },
+        ],
+    }
+    let bricks_180: Vec<NativeVoxelBrickHeader> = []
+    let attrs_180: Vec<u64> = []
+    emit_transformed_voxels(
+        vox2,
+        TreeVoxelPlacement {
+            species: 0u32,
+            pos: pos,
+            yaw_rad: std.f32.PI,
+            scale_xz: scale_xz,
+            dist_key: 0u32,
+        },
+        mut bricks_180,
+        mut attrs_180,
+    )
+    assert bricks_180.len() == 1u64
+    assert attrs_180.len() == 2u64
+    // Under 180°: voxel B (0,1,3) -> (3,1,0) bit 7 (lo), voxel A (3,1,0) -> (0,1,3) bit 52 (hi).
+    assert bricks_180[0u64].occupancy_lo == (1u32 << 7u32)
+    assert bricks_180[0u64].occupancy_hi == (1u32 << 20u32)
+    assert (attrs_180[0u64] & 0xFFFF_FFFFu64).to_u32() == albedo_b
+    assert (attrs_180[1u64] & 0xFFFF_FFFFu64).to_u32() == albedo
+    let got_nb = core.unpack_normal_snorm8x3((attrs_180[0u64] >> 32u64).to_u32())
+    let got_na = core.unpack_normal_snorm8x3((attrs_180[1u64] >> 32u64).to_u32())
+    assert core.vec3_dot(got_nb, core.vec3(0.0, 0.0, -1.0)) > 0.99
+    assert core.vec3_dot(got_na, core.vec3(-1.0, 0.0, 0.0)) > 0.99
+}
+
+test "terrain_field_rgba32f matches geom.terrain_height and geom.terrain_normal" {
+    let forest = pack_gpu_forest(.Clearing)
+    let res = forest.terrain_res.to_u64()
+    let step = 1.0 / forest.terrain_inv_step
+    let meta = TerrainGridMeta {
+        origin_x: forest.terrain_origin_x,
+        origin_z: forest.terrain_origin_z,
+        inv_step: forest.terrain_inv_step,
+        res: forest.terrain_res,
+    }
+
+    // Check interior and boundary vertices for exact height parity and strong normal agreement.
+    let sample_coords: [(u64, u64); 5] = [
+        (0u64, 0u64),
+        (16u64, 24u64),
+        (32u64, 32u64),
+        (48u64, 52u64),
+        (res - 1u64, res - 1u64),
+    ]
+    for i in 0u64..5u64 {
+        let (ix, iz) = sample_coords[i]
+        let wx = forest.terrain_origin_x + ix.to_f32() * step
+        let wz = forest.terrain_origin_z + iz.to_f32() * step
+        let base = (iz * res + ix) * 4u64
+        let h_field = forest.terrain_field_rgba32f[base]
+        let n_field = core.vec3(
+            forest.terrain_field_rgba32f[base + 1u64],
+            forest.terrain_field_rgba32f[base + 2u64],
+            forest.terrain_field_rgba32f[base + 3u64],
+        )
+
+        let h_exact = geom.terrain_height(wx, wz, GPU_FOREST_TERRAIN_SEED)
+        let n_exact = geom.terrain_normal(wx, wz, GPU_FOREST_TERRAIN_SEED)
+        assert std.f32.abs(h_field - h_exact) < 1.0e-4
+        assert std.f32.abs(core.vec3_len(n_field) - 1.0) < 1.0e-3
+        assert core.vec3_dot(n_field, n_exact) > 0.99
+
+        let h_tri = sample_terrain_patch_height(forest.terrain_field_rgba32f, meta, wx, wz)
+        assert std.f32.abs(h_tri - h_field) < 1.0e-4
+    }
+}
+
+test "gpu_forest_camera produces finite Reverse-Z matrices and contains look-at target for all presets" {
+    let presets: [GpuForestPreset; 3] = [.Clearing, .Dense, .Aerial]
+    for p in 0u64..3u64 {
+        let preset = presets[p]
+        let cam = gpu_forest_camera(preset, 2560u32, 1440u32, 1.25, true)
+        assert cam.enable_hiz == 1u32
+        assert cam.proj_params[0] > 0.0 && std.f32.is_finite(cam.proj_params[0])
+        assert cam.proj_params[1] > 0.0 && std.f32.is_finite(cam.proj_params[1])
+        assert cam.proj_params[2] > 0.0 && std.f32.is_finite(cam.proj_params[2])
+        assert cam.camera_pos_and_lod_scale[3] > 100.0 && std.f32.is_finite(cam.camera_pos_and_lod_scale[3])
+        assert cam.sun_dir_and_intensity[3] > 0.0
+        for i in 0u64..16u64 {
+            assert std.f32.is_finite(cam.view[i])
+            assert std.f32.is_finite(cam.view_proj[i])
+        }
+        for i in 0u64..24u64 {
+            assert std.f32.is_finite(cam.frustum_planes[i])
+        }
+        // First 5 frustum planes (left, right, bottom, top, near) must be unit-length.
+        for pl in 0u64..5u64 {
+            let nx = cam.frustum_planes[pl * 4u64]
+            let ny = cam.frustum_planes[pl * 4u64 + 1u64]
+            let nz = cam.frustum_planes[pl * 4u64 + 2u64]
+            let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            assert std.f32.abs(len - 1.0) < 1.0e-3
+        }
+
+        // Verify Reverse-Z mapping: point on near plane projects to clip z/w == 1.0,
+        // and look-at target projects to center (0, 0) with depth = near / dist in (0, 1).
+        let eye = preset_camera_eye(preset, GPU_FOREST_TERRAIN_SEED)
+        let target = preset_camera_target(preset, GPU_FOREST_TERRAIN_SEED)
+        let near_plane = cam.proj_params[2]
+        let to_target = core.vec3_sub(target, eye)
+        let dist = core.vec3_len(to_target)
+        let fwd = core.vec3_scale(to_target, 1.0 / dist)
+        let p_near = core.vec3_add(eye, core.vec3_scale(fwd, near_plane))
+
+        let near_cx = cam.view_proj[0] * p_near.x + cam.view_proj[4] * p_near.y + cam.view_proj[8] * p_near.z + cam.view_proj[12]
+        let near_cy = cam.view_proj[1] * p_near.x + cam.view_proj[5] * p_near.y + cam.view_proj[9] * p_near.z + cam.view_proj[13]
+        let near_cz = cam.view_proj[2] * p_near.x + cam.view_proj[6] * p_near.y + cam.view_proj[10] * p_near.z + cam.view_proj[14]
+        let near_cw = cam.view_proj[3] * p_near.x + cam.view_proj[7] * p_near.y + cam.view_proj[11] * p_near.z + cam.view_proj[15]
+        assert near_cw > 0.0
+        assert std.f32.abs(near_cx / near_cw) < 1.0e-3
+        assert std.f32.abs(near_cy / near_cw) < 1.0e-3
+        assert std.f32.abs(near_cz / near_cw - 1.0) < 1.0e-4
+
+        let tgt_cx = cam.view_proj[0] * target.x + cam.view_proj[4] * target.y + cam.view_proj[8] * target.z + cam.view_proj[12]
+        let tgt_cy = cam.view_proj[1] * target.x + cam.view_proj[5] * target.y + cam.view_proj[9] * target.z + cam.view_proj[13]
+        let tgt_cz = cam.view_proj[2] * target.x + cam.view_proj[6] * target.y + cam.view_proj[10] * target.z + cam.view_proj[14]
+        let tgt_cw = cam.view_proj[3] * target.x + cam.view_proj[7] * target.y + cam.view_proj[11] * target.z + cam.view_proj[15]
+        assert tgt_cw > 0.0
+        assert std.f32.abs(tgt_cx / tgt_cw) < 1.0e-3
+        assert std.f32.abs(tgt_cy / tgt_cw) < 1.0e-3
+        let tgt_ndc_z = tgt_cz / tgt_cw
+        assert tgt_ndc_z > 0.0 && tgt_ndc_z < 1.0
+        assert std.f32.abs(tgt_ndc_z - near_plane / dist) < 1.0e-4
+
+        // All 6 frustum planes must contain the look-at target (first 5 strictly inside).
+        for pl in 0u64..6u64 {
+            let nx = cam.frustum_planes[pl * 4u64]
+            let ny = cam.frustum_planes[pl * 4u64 + 1u64]
+            let nz = cam.frustum_planes[pl * 4u64 + 2u64]
+            let nd = cam.frustum_planes[pl * 4u64 + 3u64]
+            let signed_d = nx * target.x + ny * target.y + nz * target.z + nd
+            if pl < 5u64 {
+                assert signed_d > 0.0
+            } else {
+                assert signed_d >= 0.0
+            }
+        }
+    }
+}

@@ -82,6 +82,15 @@ static inline int32_t vein_validate_scene_upload(const VeinSceneUploadDesc *desc
             (uint64_t)cl->triangle_offset + tri_count > (uint64_t)desc->triangle_count) {
             return -1;
         }
+        for (uint64_t t = 0u; t < tri_count; ++t) {
+            const uint32_t packed = desc->triangles[cl->triangle_offset + (uint32_t)t];
+            const uint32_t i0 = packed & 0xFFu;
+            const uint32_t i1 = (packed >> 8u) & 0xFFu;
+            const uint32_t i2 = (packed >> 16u) & 0xFFu;
+            if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count) {
+                return -1;
+            }
+        }
     }
     if (desc->work_items) {
         for (uint32_t i = 0u; i < desc->work_item_count; ++i) {
@@ -92,6 +101,25 @@ static inline int32_t vein_validate_scene_upload(const VeinSceneUploadDesc *desc
         }
     }
     return 0;
+}
+
+static inline uint32_t vein_hiz_camera_matches(
+    const float prev_view[16],
+    const float prev_proj[4],
+    const float cur_view[16],
+    const float cur_proj[4]
+) {
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (!(fabsf(prev_view[i] - cur_view[i]) <= 1e-5f)) {
+            return 0u;
+        }
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (!(fabsf(prev_proj[i] - cur_proj[i]) <= 1e-5f)) {
+            return 0u;
+        }
+    }
+    return 1u;
 }
 
 static inline int32_t vein_validate_groundcover_desc(
@@ -496,6 +524,20 @@ static inline void vein_apply_csm_to_shade_uniforms(
     memcpy(out->light_vp, csm->light_vp, sizeof(out->light_vp));
     memcpy(out->cascade_splits, csm->cascade_splits, sizeof(out->cascade_splits));
     memcpy(out->cascade_texel_depth_scale, csm->texel_depth_scale, sizeof(out->cascade_texel_depth_scale));
+}
+
+static inline int32_t vein_validate_pbr_texture_upload(
+    uint32_t width,
+    uint32_t height,
+    uint32_t layer_count,
+    const uint8_t *albedo_ao_rgba8,
+    const uint8_t *normal_rh_rgba8
+) {
+    if (width < 4u || width > 4096u || height < 4u || height > 4096u ||
+        layer_count != VEIN_PBR_LAYER_COUNT || !albedo_ao_rgba8 || !normal_rh_rgba8) {
+        return -1;
+    }
+    return 0;
 }
 
 static inline void vein_fill_fallback_pbr_texels(

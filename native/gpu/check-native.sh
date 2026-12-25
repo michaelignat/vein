@@ -19,7 +19,47 @@ static void mul_mat4_vec4(const float m[16], const float v[4], float out[4]) {
     }
 }
 
-int main(void) {
+#ifdef __APPLE__
+static VeinShaderBlob load_shader_file(const char *dir, const char *name) {
+    VeinShaderBlob blob = { NULL, 0u };
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s.metal", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return blob;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return blob;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return blob;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return blob;
+    }
+    void *buf = malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return blob;
+    }
+    if (fread(buf, 1u, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return blob;
+    }
+    fclose(f);
+    blob.data = buf;
+    blob.size = (size_t)sz;
+    return blob;
+}
+#endif
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
     // Runtime check mirroring all C23 _Static_asserts on ABI & shader uniform structs.
     assert(sizeof(VeinInstanceGpu) == 48u);
     assert(sizeof(VeinClusterHeader) == 48u);
@@ -118,7 +158,19 @@ int main(void) {
     assert(offsetof(VeinCamera, time_sec) == 292u);
     assert(offsetof(VeinCamera, wind_dir) == 304u);
     assert(offsetof(VeinCamera, fog_color) == 320u);
-    assert(sizeof(VeinFrameTimings) == 40u);
+    assert(sizeof(VeinFrameTimings) == 96u);
+    assert(offsetof(VeinFrameTimings, cull_gpu_ns) == 0u);
+    assert(offsetof(VeinFrameTimings, vis_gpu_ns) == 8u);
+    assert(offsetof(VeinFrameTimings, hiz_gpu_ns) == 16u);
+    assert(offsetof(VeinFrameTimings, shade_gpu_ns) == 24u);
+    assert(offsetof(VeinFrameTimings, visible_clusters) == 32u);
+    assert(offsetof(VeinFrameTimings, scatter_gpu_ns) == 40u);
+    assert(offsetof(VeinFrameTimings, csm_gpu_ns) == 48u);
+    assert(offsetof(VeinFrameTimings, vgi_gpu_ns) == 56u);
+    assert(offsetof(VeinFrameTimings, froxel_gpu_ns) == 64u);
+    assert(offsetof(VeinFrameTimings, bloom_gpu_ns) == 72u);
+    assert(offsetof(VeinFrameTimings, taa_gpu_ns) == 80u);
+    assert(offsetof(VeinFrameTimings, total_gpu_ns) == 88u);
 
     // Verify uniform helper defaults & wind synchronization between view and shade passes.
     VeinCamera default_cam;
@@ -215,6 +267,24 @@ int main(void) {
         assert(fb_albedo[i][0] == 128u && fb_albedo[i][1] == 128u &&
                fb_albedo[i][2] == 128u && fb_albedo[i][3] == 255u);
         assert(fb_normal[i][0] == 128u && fb_normal[i][1] == 128u && fb_normal[i][3] == 128u);
+    }
+
+    // Custom photogrammetry PBR texture upload validation & null-guard checks.
+    {
+        uint8_t pbr_dummy[4u * 4u * VEIN_PBR_LAYER_COUNT * 4u];
+        memset(pbr_dummy, 128, sizeof(pbr_dummy));
+        assert(vein_validate_pbr_texture_upload(4u, 4u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) == 0);
+        assert(vein_validate_pbr_texture_upload(4096u, 4096u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) == 0);
+        assert(vein_validate_pbr_texture_upload(3u, 4u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 3u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4097u, 4u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 4097u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 4u, VEIN_PBR_LAYER_COUNT - 1u, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 4u, VEIN_PBR_LAYER_COUNT + 1u, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 4u, VEIN_PBR_LAYER_COUNT, NULL, pbr_dummy) != 0);
+        assert(vein_validate_pbr_texture_upload(4u, 4u, VEIN_PBR_LAYER_COUNT, pbr_dummy, NULL) != 0);
+        assert(vein_gpu_upload_pbr_textures(NULL, 4u, 4u, VEIN_PBR_LAYER_COUNT, pbr_dummy, pbr_dummy) != 0);
+        assert(vein_gpu_upload_pbr_textures(NULL, 0u, 0u, 0u, NULL, NULL) != 0);
     }
 
     // Halton(2, 3) 8-frame sub-pixel jitter + column-major projection application + recovery tests.
@@ -439,12 +509,44 @@ int main(void) {
     val_cl[0].triangle_offset = 1u;
     assert(vein_validate_scene_upload(&val_desc) != 0);
     val_cl[0].triangle_offset = 0u;
+    // Out-of-bounds packed local vertex indices (i0, i1, i2 >= vert_count=3)
+    val_tris[1] = 3u | (0u << 8u) | (1u << 16u);
+    assert(vein_validate_scene_upload(&val_desc) != 0);
+    val_tris[1] = 0u | (3u << 8u) | (1u << 16u);
+    assert(vein_validate_scene_upload(&val_desc) != 0);
+    val_tris[1] = 0u | (1u << 8u) | (3u << 16u);
+    assert(vein_validate_scene_upload(&val_desc) != 0);
+    val_tris[1] = 0u | (1u << 8u) | (2u << 16u);
+    assert(vein_validate_scene_upload(&val_desc) == 0);
     // Out-of-bounds work item instance / cluster indices
     val_work[0].instance_index = 1u;
     assert(vein_validate_scene_upload(&val_desc) != 0);
     val_work[0].instance_index = 0u;
     val_work[0].cluster_index = 1u;
     assert(vein_validate_scene_upload(&val_desc) != 0);
+
+    // Hi-Z camera match check (view & projection invariance tolerance).
+    {
+        float v0[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        float p0[4] = { 1.0f, 1.7320508f, 0.1f, 0.0f };
+        float v1[16];
+        float p1[4];
+        memcpy(v1, v0, sizeof(v0));
+        memcpy(p1, p0, sizeof(p0));
+        assert(vein_hiz_camera_matches(v0, p0, v1, p1) == 1u);
+        v1[12] = 5e-6f;
+        assert(vein_hiz_camera_matches(v0, p0, v1, p1) == 1u);
+        v1[12] = 1e-3f;
+        assert(vein_hiz_camera_matches(v0, p0, v1, p1) == 0u);
+        v1[12] = 0.0f;
+        p1[0] += 1e-3f;
+        assert(vein_hiz_camera_matches(v0, p0, v1, p1) == 0u);
+    }
 
     // Shared common helper checks (25-bit vis cap + HW mesh dispatch cap + work-item expansion).
     assert(vein_clamp_max_visible_clusters(0u, 0u, 0u) == 1u);
@@ -652,7 +754,7 @@ int main(void) {
     assert(vein_gpu_render_headless(NULL, NULL, &cam, 2u, 2u, VEIN_DEBUG_SHADED, px, &timings) != 0);
 
 #ifdef __APPLE__
-    // Live Metal 3 device-caps smoke check when Metal hardware is present on macOS.
+    // Live Metal 3 device-caps & optional 2-frame 15-shader render smoke check on macOS.
     VeinDeviceCaps live_caps;
     memset(&live_caps, 0, sizeof(live_caps));
     VeinGpuDevice *live_dev = vein_gpu_create(&live_caps);
@@ -666,6 +768,192 @@ int main(void) {
         printf("Live Metal 3 device verified: %s (mesh=%u, maxVerts=%u, maxTris=%u)\n",
                live_caps.device_name, live_caps.supports_mesh_shaders,
                live_caps.max_mesh_verts, live_caps.max_mesh_tris);
+
+        if (live_caps.supports_mesh_shaders != 0u && argc > 1 && argv[1][0] != '\0') {
+            const char *shader_dir = argv[1];
+            VeinShaderBundleDesc smoke_bundle;
+            memset(&smoke_bundle, 0, sizeof(smoke_bundle));
+            smoke_bundle.cull_clusters       = load_shader_file(shader_dir, "cull_clusters");
+            smoke_bundle.vis_mesh            = load_shader_file(shader_dir, "vis_mesh");
+            smoke_bundle.vis_frag            = load_shader_file(shader_dir, "vis_frag");
+            smoke_bundle.hiz_reduce          = load_shader_file(shader_dir, "hiz_reduce");
+            smoke_bundle.shade_visibility    = load_shader_file(shader_dir, "shade_visibility");
+            smoke_bundle.synth_pbr_compute   = load_shader_file(shader_dir, "synth_pbr_compute");
+            smoke_bundle.shadow_mesh         = load_shader_file(shader_dir, "shadow_mesh");
+            smoke_bundle.scatter_groundcover = load_shader_file(shader_dir, "scatter_groundcover");
+            smoke_bundle.taa_resolve         = load_shader_file(shader_dir, "taa_resolve");
+            smoke_bundle.voxel_gi_inject     = load_shader_file(shader_dir, "voxel_gi_inject");
+            smoke_bundle.voxel_gi_smooth     = load_shader_file(shader_dir, "voxel_gi_smooth");
+            smoke_bundle.froxel_scatter      = load_shader_file(shader_dir, "froxel_scatter");
+            smoke_bundle.froxel_accumulate   = load_shader_file(shader_dir, "froxel_accumulate");
+            smoke_bundle.bloom_downsample    = load_shader_file(shader_dir, "bloom_downsample");
+            smoke_bundle.bloom_upsample      = load_shader_file(shader_dir, "bloom_upsample");
+
+            assert(vein_gpu_load_shaders(live_dev, &smoke_bundle) == 0);
+
+            // Exercise custom PBR texture upload API with 8x8x6 mipmapped arrays.
+            uint8_t custom_albedo[8u * 8u * VEIN_PBR_LAYER_COUNT * 4u];
+            uint8_t custom_normal[8u * 8u * VEIN_PBR_LAYER_COUNT * 4u];
+            for (size_t i = 0; i < sizeof(custom_albedo); i += 4u) {
+                custom_albedo[i + 0u] = 140u;
+                custom_albedo[i + 1u] = 136u;
+                custom_albedo[i + 2u] = 128u;
+                custom_albedo[i + 3u] = 255u;
+                custom_normal[i + 0u] = 128u;
+                custom_normal[i + 1u] = 128u;
+                custom_normal[i + 2u] = 160u;
+                custom_normal[i + 3u] = 128u;
+            }
+            assert(vein_gpu_upload_pbr_textures(
+                live_dev, 8u, 8u, VEIN_PBR_LAYER_COUNT, custom_albedo, custom_normal) == 0);
+
+            VeinInstanceGpu smoke_inst = {
+                .pos_x = 0.0f, .pos_y = 0.0f, .pos_z = 0.0f, .asset_id = 0u,
+                .rot_xy = 0u, .rot_zw = (0x7FFFu << 16u), .material_id = 0u, .flags = 0u,
+                .scale_x = 1.0f, .scale_y = 1.0f, .scale_z = 1.0f, .variation_seed = 1u,
+            };
+            VeinClusterVertex smoke_verts[8] = {
+                // Cluster 0: full-viewport occluder quad at z = -5
+                { -3.0f, -3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                {  3.0f, -3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                {  3.0f,  3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                { -3.0f,  3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                // Cluster 1: smaller quad directly behind Cluster 0 at z = -15 (occluded on Frame 2 Hi-Z)
+                { -0.5f, -0.5f, -15.0f, 0u, 0xFFC0C0C0u, 0u },
+                {  0.5f, -0.5f, -15.0f, 0u, 0xFFC0C0C0u, 0u },
+                {  0.5f,  0.5f, -15.0f, 0u, 0xFFC0C0C0u, 0u },
+                { -0.5f,  0.5f, -15.0f, 0u, 0xFFC0C0C0u, 0u },
+            };
+            uint32_t smoke_tris[4] = {
+                0u | (1u << 8u) | (2u << 16u),
+                0u | (2u << 8u) | (3u << 16u),
+                0u | (1u << 8u) | (2u << 16u),
+                0u | (2u << 8u) | (3u << 16u),
+            };
+            VeinClusterHeader smoke_cl[2] = {
+                {
+                    .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 4.5f,
+                    .normal_cone = 0x7F000000u,
+                    .lod_error = 0.0f, .parent_error = 1e6f, .group_id = 0u,
+                    .vertex_offset = 0u, .triangle_offset = 0u,
+                    .counts = (2u << 16u) | 4u, .generating_group_id = 0u,
+                },
+                {
+                    .center_x = 0.0f, .center_y = 0.0f, .center_z = -15.0f, .radius = 0.8f,
+                    .normal_cone = 0x7F000000u,
+                    .lod_error = 0.0f, .parent_error = 1e6f, .group_id = 1u,
+                    .vertex_offset = 4u, .triangle_offset = 2u,
+                    .counts = (2u << 16u) | 4u, .generating_group_id = 0u,
+                },
+            };
+            VeinCullWorkItem smoke_work[2] = { { 0u, 0u }, { 0u, 1u } };
+            VeinSceneUploadDesc smoke_scene_desc = {
+                .instances = &smoke_inst, .instance_count = 1u,
+                .clusters = smoke_cl, .cluster_count = 2u,
+                .work_items = smoke_work, .work_item_count = 2u,
+                .vertices = smoke_verts, .vertex_count = 8u,
+                .triangles = smoke_tris, .triangle_count = 4u,
+                .max_visible_clusters = 16u,
+            };
+            VeinGpuScene *smoke_scene = vein_gpu_upload_scene(live_dev, &smoke_scene_desc);
+            assert(smoke_scene != NULL);
+
+            VeinCamera smoke_cam;
+            memset(&smoke_cam, 0, sizeof(smoke_cam));
+            const float p = 1.73205081f;
+            const float near_z = 0.1f;
+            const float s = 1.0f / sqrtf(p * p + 1.0f);
+            smoke_cam.view[0] = 1.0f; smoke_cam.view[5] = 1.0f;
+            smoke_cam.view[10] = 1.0f; smoke_cam.view[15] = 1.0f;
+            smoke_cam.view_proj[0] = p;
+            smoke_cam.view_proj[5] = p;
+            smoke_cam.view_proj[11] = -1.0f;
+            smoke_cam.view_proj[14] = near_z;
+            // 6 inward-facing unit frustum planes.
+            const float fp[24] = {
+                 p * s, 0.0f,  -s,    0.0f,
+                -p * s, 0.0f,  -s,    0.0f,
+                 0.0f,  p * s, -s,    0.0f,
+                 0.0f, -p * s, -s,    0.0f,
+                 0.0f,  0.0f,  -1.0f, -near_z,
+                 0.0f,  0.0f,   1.0f,  1000.0f,
+            };
+            memcpy(smoke_cam.frustum_planes, fp, sizeof(fp));
+            smoke_cam.camera_pos_and_lod_scale[3] = 64.0f;
+            smoke_cam.proj_params[0] = p;
+            smoke_cam.proj_params[1] = p;
+            smoke_cam.proj_params[2] = near_z;
+            smoke_cam.sun_dir_and_intensity[0] = 0.45f;
+            smoke_cam.sun_dir_and_intensity[1] = 0.80f;
+            smoke_cam.sun_dir_and_intensity[2] = 0.39f;
+            smoke_cam.sun_dir_and_intensity[3] = 2.2f;
+            smoke_cam.sky_color_and_ambient[0] = 0.35f;
+            smoke_cam.sky_color_and_ambient[1] = 0.55f;
+            smoke_cam.sky_color_and_ambient[2] = 0.85f;
+            smoke_cam.sky_color_and_ambient[3] = 0.25f;
+            smoke_cam.enable_hiz = 1u;
+
+            const uint32_t sw = 64u, sh = 64u;
+            uint8_t *rgba = (uint8_t *)calloc((size_t)sw * (size_t)sh * 4u, 1u);
+            assert(rgba != NULL);
+            VeinFrameTimings t1, t2;
+            memset(&t1, 0, sizeof(t1));
+            memset(&t2, 0, sizeof(t2));
+
+            // Frame 1: enable_hiz=1 builds Hi-Z pyramid (cull_use_hiz=0); both clusters visible.
+            assert(vein_gpu_render_headless(live_dev, smoke_scene, &smoke_cam, sw, sh, VEIN_DEBUG_SHADED, rgba, &t1) == 0);
+            uint64_t rgb_sum1 = 0u;
+            for (uint32_t i = 0u; i < sw * sh * 4u; i += 4u) {
+                rgb_sum1 += (uint64_t)rgba[i] + (uint64_t)rgba[i + 1u] + (uint64_t)rgba[i + 2u];
+            }
+            assert(rgb_sum1 > 0u);
+            assert(t1.visible_clusters == 2u);
+            assert(t1.total_gpu_ns > 0u);
+            if (t1.cull_gpu_ns > 0u) {
+                assert(t1.hiz_gpu_ns > 0u && t1.csm_gpu_ns > 0u);
+            }
+
+            // Frame 2: enable_hiz=1 culls rear cluster against frame 1 Hi-Z pyramid + TAA history + CSM cascades.
+            memset(rgba, 0, (size_t)sw * (size_t)sh * 4u);
+            assert(vein_gpu_render_headless(live_dev, smoke_scene, &smoke_cam, sw, sh, VEIN_DEBUG_SHADED, rgba, &t2) == 0);
+            uint64_t rgb_sum2 = 0u;
+            for (uint32_t i = 0u; i < sw * sh * 4u; i += 4u) {
+                rgb_sum2 += (uint64_t)rgba[i] + (uint64_t)rgba[i + 1u] + (uint64_t)rgba[i + 2u];
+            }
+            assert(rgb_sum2 > 0u);
+            assert(t2.visible_clusters >= 1u && t2.visible_clusters < t1.visible_clusters);
+            assert(t2.total_gpu_ns > 0u);
+            if (t2.cull_gpu_ns > 0u) {
+                assert(t2.hiz_gpu_ns > 0u && t2.csm_gpu_ns > 0u);
+            }
+
+            printf("Live Metal 3 2-frame 15-shader smoke test passed "
+                   "(f1: vis=%u hiz=%lluns csm=%lluns total=%lluns; "
+                   "f2: vis=%u hiz=%lluns csm=%lluns total=%lluns)\n",
+                   t1.visible_clusters, (unsigned long long)t1.hiz_gpu_ns,
+                   (unsigned long long)t1.csm_gpu_ns, (unsigned long long)t1.total_gpu_ns,
+                   t2.visible_clusters, (unsigned long long)t2.hiz_gpu_ns,
+                   (unsigned long long)t2.csm_gpu_ns, (unsigned long long)t2.total_gpu_ns);
+
+            free(rgba);
+            vein_gpu_destroy_scene(live_dev, smoke_scene);
+            free((void *)smoke_bundle.cull_clusters.data);
+            free((void *)smoke_bundle.vis_mesh.data);
+            free((void *)smoke_bundle.vis_frag.data);
+            free((void *)smoke_bundle.hiz_reduce.data);
+            free((void *)smoke_bundle.shade_visibility.data);
+            free((void *)smoke_bundle.synth_pbr_compute.data);
+            free((void *)smoke_bundle.shadow_mesh.data);
+            free((void *)smoke_bundle.scatter_groundcover.data);
+            free((void *)smoke_bundle.taa_resolve.data);
+            free((void *)smoke_bundle.voxel_gi_inject.data);
+            free((void *)smoke_bundle.voxel_gi_smooth.data);
+            free((void *)smoke_bundle.froxel_scatter.data);
+            free((void *)smoke_bundle.froxel_accumulate.data);
+            free((void *)smoke_bundle.bloom_downsample.data);
+            free((void *)smoke_bundle.bloom_upsample.data);
+        }
+
         vein_gpu_destroy(live_dev);
     } else {
         printf("No Metal hardware device present; skipped live Metal caps check.\n");
@@ -691,7 +979,14 @@ if [ "$OS" = "Darwin" ]; then
   clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -c "$ROOT/vein_metal.m" -o "$OUT/vein_metal.o"
   clang -std=c23 -Wall -Wextra -Werror -I"$ROOT" "$OUT/abi_harness.c" "$OUT/vein_metal.o" \
     -framework Metal -framework Foundation -lm -o "$OUT/abi_harness"
-  "$OUT/abi_harness"
+  REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+  if command -v slangc >/dev/null 2>&1 && [ -x "$REPO_ROOT/shaders/compile-shaders.sh" ]; then
+    echo "Compiling 15 Metal 3 shaders for live 2-frame smoke test..."
+    "$REPO_ROOT/shaders/compile-shaders.sh" "$OUT/shaders" metal
+    "$OUT/abi_harness" "$OUT/shaders/metal"
+  else
+    "$OUT/abi_harness"
+  fi
   echo "Metal 3 backend + C23 ABI verification passed."
 else
   echo "Compiling Vulkan 1.3 backend (vein_vulkan.c)..."
