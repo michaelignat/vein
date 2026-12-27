@@ -34,6 +34,7 @@
 #define VEIN_TAA_RESET_BIT 1u
 #define VEIN_TAA_BLOOM_BIT 2u
 #define VEIN_BLOOM_KARIS_FLAG 0x80000000u
+#define VEIN_BLOOM_AUTO_EXPOSURE_FLAG 0x80000000u
 
 typedef struct VeinCsmCascades {
     float light_vp[VEIN_CSM_CASCADE_COUNT][16];
@@ -1104,13 +1105,13 @@ static inline void vein_fill_bloom_uniforms(
     uint32_t src_h,
     uint32_t dst_w,
     uint32_t dst_h,
-    uint32_t use_karis
+    uint32_t control_flag
 ) {
     out->inv_source_size[0] = 1.0f / (float)(src_w > 0u ? src_w : 1u);
     out->inv_source_size[1] = 1.0f / (float)(src_h > 0u ? src_h : 1u);
     out->destination_size[0] = dst_w > 0u ? dst_w : 1u;
     const uint32_t clamped_h = (dst_h > 0u ? dst_h : 1u) & 0x7FFFFFFFu;
-    out->destination_size[1] = clamped_h | (use_karis ? VEIN_BLOOM_KARIS_FLAG : 0u);
+    out->destination_size[1] = clamped_h | (control_flag ? VEIN_BLOOM_KARIS_FLAG : 0u);
 }
 
 #endif // VEIN_GPU_COMMON_H

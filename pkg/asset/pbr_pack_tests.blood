@@ -1,0 +1,237 @@
+namespace asset
+
+test "synth_pbr_pack_cpu(32) produces exact byte sizes, non-uniform detail across 6 layers, and valid Z>0 tangent normals" {
+    let pack = synth_pbr_pack_cpu(32u32)
+    let expected_bytes: u64 = 32u64 * 32u64 * 6u64 * 4u64
+    assert pack.width == 32u32
+    assert pack.height == 32u32
+    assert pack.layer_count == 6u32
+    assert pack.albedo_ao_rgba8.len() == expected_bytes
+    assert pack.normal_rh_rgba8.len() == expected_bytes
+
+    // Size clamping bounds check (below 4 clamps to 4).
+    let tiny = synth_pbr_pack_cpu(1u32)
+    assert tiny.width == 4u32 && tiny.height == 4u32
+    assert tiny.albedo_ao_rgba8.len() == 4u64 * 4u64 * 6u64 * 4u64
+
+    let layer_bytes: u64 = 32u64 * 32u64 * 4u64
+    let inv255: f32 = 1.0 / 255.0
+    let layer_means: [u32; 6] = [0u32; 6]
+
+    for layer in 0u64..6u64 {
+        let base = layer * layer_bytes
+        let min_r: u8 = 255u8
+        let max_r: u8 = 0u8
+        let min_h: u8 = 255u8
+        let max_h: u8 = 0u8
+        let min_nx: u8 = 255u8
+        let max_nx: u8 = 0u8
+        let sum_g: u32 = 0u32
+
+        for p in 0u64..(32u64 * 32u64) {
+            let off = base + p * 4u64
+            let ar = pack.albedo_ao_rgba8[off]
+            let ag = pack.albedo_ao_rgba8[off + 1u64]
+            let ao = pack.albedo_ao_rgba8[off + 3u64]
+            assert ao > 0u8
+            if ar < min_r { min_r = ar }
+            if ar > max_r { max_r = ar }
+            sum_g += ag.to_u32()
+
+            let nx_u8 = pack.normal_rh_rgba8[off]
+            let ny_u8 = pack.normal_rh_rgba8[off + 1u64]
+            let rough_u8 = pack.normal_rh_rgba8[off + 2u64]
+            let height_u8 = pack.normal_rh_rgba8[off + 3u64]
+            if nx_u8 < min_nx { min_nx = nx_u8 }
+            if nx_u8 > max_nx { max_nx = nx_u8 }
+            if height_u8 < min_h { min_h = height_u8 }
+            if height_u8 > max_h { max_h = height_u8 }
+            assert rough_u8 >= 20u8 && rough_u8 <= 254u8
+
+            // Reconstructed tangent-space normal Z must be strictly positive (valid unit hemisphere).
+            let nx = (nx_u8.to_f32() * inv255) * 2.0 - 1.0
+            let ny = (ny_u8.to_f32() * inv255) * 2.0 - 1.0
+            let xy_sq = nx * nx + ny * ny
+            assert xy_sq < 0.99
+            let nz = std.f32.sqrt(1.0 - xy_sq)
+            assert nz > 0.1
+        }
+
+        // Every material layer must exhibit clear procedural albedo, height, and normal relief.
+        assert max_r - min_r >= 20u8
+        assert max_h - min_h >= 40u8
+        assert max_nx - min_nx >= 12u8
+        layer_means[layer] = sum_g / 1024u32
+    }
+
+    // Distinct woodland layers must not collapse to identical copies.
+    let diff_terrain_bark = count_layer_diffs(pack.albedo_ao_rgba8, 0u64, 1u64, layer_bytes)
+    let diff_granite_moss = count_layer_diffs(pack.albedo_ao_rgba8, 3u64, 4u64, layer_bytes)
+    let diff_needles_fern = count_layer_diffs(pack.albedo_ao_rgba8, 2u64, 5u64, layer_bytes)
+    assert diff_terrain_bark > 512u64
+    assert diff_granite_moss > 512u64
+    assert diff_needles_fern > 512u64
+    assert layer_means[0] > 0u32 && layer_means[4] > 0u32
+}
+
+test "render_pbr_swatch_sheet produces exact 6*tile x 2*tile RGBA8 sheet with valid PNG encoding" {
+    let pack = synth_pbr_pack_cpu(32u32)
+    let (sw, sh, rgba) = render_pbr_swatch_sheet(pack)
+    assert sw == 192u32
+    assert sh == 64u32
+    assert rgba.len() == 192u64 * 64u64 * 4u64
+
+    // Every pixel must have opaque alpha and bottom normal row must carry positive Z (B > 128).
+    for y in 0u64..64u64 {
+        for x in 0u64..192u64 {
+            let off = (y * 192u64 + x) * 4u64
+            assert rgba[off + 3u64] == 255u8
+            if y >= 32u64 {
+                assert rgba[off + 2u64] > 128u8
+            }
+        }
+    }
+
+    // Top row albedo swatches must vary non-trivially across every layer tile.
+    for layer in 0u64..6u64 {
+        let min_v: u8 = 255u8
+        let max_v: u8 = 0u8
+        for y in 0u64..32u64 {
+            for x in 0u64..32u64 {
+                let off = (y * 192u64 + (layer * 32u64 + x)) * 4u64
+                let g = rgba[off + 1u64]
+                if g < min_v { min_v = g }
+                if g > max_v { max_v = g }
+            }
+        }
+        assert max_v - min_v >= 20u8
+    }
+
+    // PNG roundtrip of the contact sheet must succeed cleanly.
+    let png = core.png_encode_rgba8(sw, sh, rgba)
+    assert png.len() > 57u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    let (dw, dh, decoded) = png_decode_rgba8(png)?
+    assert dw == sw && dh == sh && decoded.len() == rgba.len()
+
+    // Empty / invalid or oversized pack returns zero-sized swatch safely.
+    let empty_pack = PbrMaterialPack {
+        width: 0u32, height: 0u32, layer_count: 6u32,
+        albedo_ao_rgba8: [], normal_rh_rgba8: [],
+    }
+    let (ew, eh, ergba) = render_pbr_swatch_sheet(empty_pack)
+    assert ew == 0u32 && eh == 0u32 && ergba.len() == 0u64
+
+    let huge_pack = PbrMaterialPack {
+        width: 0xFFFF_FFFFu32, height: 0xFFFF_FFFFu32, layer_count: 6u32,
+        albedo_ao_rgba8: [], normal_rh_rgba8: [],
+    }
+    let (hw, hh, hrgba) = render_pbr_swatch_sheet(huge_pack)
+    assert hw == 0u32 && hh == 0u32 && hrgba.len() == 0u64
+
+    // Highlight headroom check: albedoMod > 1.0 (160/255 linear = ~1.25x) must not clip flat white.
+    let n_px = 4u64 * 4u64 * 6u64
+    let hi_pack = PbrMaterialPack {
+        width: 4u32, height: 4u32, layer_count: 6u32,
+        albedo_ao_rgba8: make_solid_rgba8(4u32, 24u32, 160u8, 128u8, 100u8, 255u8),
+        normal_rh_rgba8: make_solid_rgba8(4u32, 24u32, 128u8, 128u8, 160u8, 128u8),
+    }
+    assert hi_pack.albedo_ao_rgba8.len() == n_px * 4u64
+    let (sw2, sh2, rgba2) = render_pbr_swatch_sheet(hi_pack)
+    assert sw2 == 24u32 && sh2 == 8u32
+    // R = 160/255 linear (~0.627 -> ~207 sRGB), G = 128/255 linear (~0.502 -> ~188 sRGB), no 255 clip.
+    assert rgba2[0] > 195u8 && rgba2[0] < 225u8
+    assert rgba2[1] >= 184u8 && rgba2[1] <= 192u8
+}
+
+test "pbr_pack_from_png_buffers roundtrips core.png_encode_rgba8 with full maps, optional fallbacks, and mismatch guards" {
+    let w: u32 = 8u32
+    let h: u32 = 8u32
+    let layers: Vec<PbrLayerPngs> = Vec.with_capacity(6u64)
+
+    // Layer 0..2: provide all 4 maps (albedo, normal, roughness, height).
+    // Layer 3..5: provide albedo only to verify clean neutral/calibrated fallbacks.
+    for i in 0u64..6u64 {
+        let srgb_r = (40u64 + i * 32u64).to_u8()
+        let srgb_g = (60u64 + i * 24u64).to_u8()
+        let srgb_b = (80u64 + i * 16u64).to_u8()
+        let ao = (190u64 + i * 10u64).to_u8()
+        let alb_png = core.png_encode_rgba8(w, h, make_solid_rgba8(w, h, srgb_r, srgb_g, srgb_b, ao))
+
+        if i < 3u64 {
+            let n_png = core.png_encode_rgba8(w, h, make_solid_rgba8(w, h, (110u64 + i * 10u64).to_u8(), (140u64 - i * 8u64).to_u8(), 255u8, 255u8))
+            let r_png = core.png_encode_rgba8(w, h, make_solid_rgba8(w, h, (90u64 + i * 30u64).to_u8(), 0u8, 0u8, 255u8))
+            let h_png = core.png_encode_rgba8(w, h, make_solid_rgba8(w, h, (50u64 + i * 40u64).to_u8(), 0u8, 0u8, 255u8))
+            layers.push(PbrLayerPngs { albedo_png: move alb_png, normal_png: move n_png, roughness_png: move r_png, height_png: move h_png })
+        } else {
+            layers.push(PbrLayerPngs { albedo_png: move alb_png, normal_png: [], roughness_png: [], height_png: [] })
+        }
+    }
+
+    let pack = pbr_pack_from_png_buffers(layers)?
+    assert pack.width == 8u32 && pack.height == 8u32 && pack.layer_count == 6u32
+    assert pack.albedo_ao_rgba8.len() == 8u64 * 8u64 * 6u64 * 4u64
+    assert pack.normal_rh_rgba8.len() == 8u64 * 8u64 * 6u64 * 4u64
+
+    let layer_bytes = 8u64 * 8u64 * 4u64
+    // Verify sRGB->linear*0.5 quantization and AO preservation on layer 0 (40, 60, 80, 190).
+    // sRGB 80 -> ~0.078 linear -> *0.5 = ~0.039 -> ~10u8 (strictly darker than raw sRGB 80/2 = 40).
+    assert pack.albedo_ao_rgba8[0] < 10u8
+    assert pack.albedo_ao_rgba8[2] >= 8u8 && pack.albedo_ao_rgba8[2] <= 12u8
+    assert pack.albedo_ao_rgba8[3] == 190u8
+    assert pack.normal_rh_rgba8[0] == 110u8 && pack.normal_rh_rgba8[1] == 140u8
+    assert pack.normal_rh_rgba8[2] == 90u8 && pack.normal_rh_rgba8[3] == 50u8
+
+    // Verify layer 3 (granite) optional map fallbacks: neutral normal (128,128), calibrated rough 179, height 128.
+    let l3 = 3u64 * layer_bytes
+    assert pack.albedo_ao_rgba8[l3 + 3u64] == 220u8
+    assert pack.normal_rh_rgba8[l3] == 128u8 && pack.normal_rh_rgba8[l3 + 1u64] == 128u8
+    assert pack.normal_rh_rgba8[l3 + 2u64] == 179u8 && pack.normal_rh_rgba8[l3 + 3u64] == 128u8
+
+    // Mismatched layer dimensions must be rejected cleanly with UnsupportedFormat.
+    let bad_layers: Vec<PbrLayerPngs> = Vec.with_capacity(6u64)
+    for i in 0u64..6u64 {
+        let dim = if i == 2u64 { 16u32 } else { 8u32 }
+        let p = core.png_encode_rgba8(dim, dim, make_solid_rgba8(dim, dim, 128u8, 128u8, 128u8, 255u8))
+        bad_layers.push(PbrLayerPngs { albedo_png: move p, normal_png: [], roughness_png: [], height_png: [] })
+    }
+    assert pack_expect_err(bad_layers) == .UnsupportedFormat
+
+    // Wrong layer count must also be rejected cleanly.
+    let short_layers: Vec<PbrLayerPngs> = []
+    assert pack_expect_err(short_layers) == .UnsupportedFormat
+}
+
+priv fn make_solid_rgba8(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for _ in 0u64..n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+    }
+    out
+}
+
+priv fn count_layer_diffs(buf: [u8], layer_a: u64, layer_b: u64, layer_bytes: u64) -> u64 {
+    let off_a = layer_a * layer_bytes
+    let off_b = layer_b * layer_bytes
+    let diffs: u64 = 0u64
+    for i in 0u64..layer_bytes {
+        if buf[off_a + i] != buf[off_b + i] {
+            diffs += 1u64
+        }
+    }
+    diffs
+}
+
+priv fn pack_expect_err(layers: [PbrLayerPngs]) -> PngDecodeError {
+    try {
+        let _ = pbr_pack_from_png_buffers(layers)?
+        assert false
+        .Truncated
+    } catch {
+        e => e
+    }
+}

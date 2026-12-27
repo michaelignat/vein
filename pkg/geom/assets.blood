@@ -1416,6 +1416,68 @@ priv fn emit_broken_log_stub(mut out: RawMesh, seed: u32, salt: u32, base_pos: c
     recompute_smooth_normals(mut out, cap_start, out.positions.len(), cap_idx_start, out.indices.len())
 }
 
+/// Emits a jagged recessed hollow log end cap (outer rim -> inner bark lip -> recessed core)
+/// facing `dir_x` (`-1.0` for -X root end, `+1.0` for +X far end) with outward CCW winding.
+priv fn emit_hollow_log_end(
+    mut out: RawMesh,
+    rim: [core.Vec3],
+    center_y: f32,
+    center_z: f32,
+    end_x: f32,
+    dir_x: f32,
+    hollow_depth: f32,
+    lip_radial_scale: f32,
+    wood_outer: u32,
+    hollow_lip: u32,
+    hollow_core: u32,
+    bark_mw: u32,
+) {
+    let segs = rim.len().to_u32()
+    let cap_start = out.positions.len()
+    let idx_start = out.indices.len()
+    let outer_base = cap_start.to_u32()
+    let inner_base = outer_base + segs
+    let face_n = core.vec3(dir_x, 0.0, 0.0)
+    let lip_depth = hollow_depth * 0.62
+
+    for s in 0u32..segs {
+        push_vert(mut out, rim[s.to_u64()], face_n, wood_outer, bark_mw)
+    }
+    for s in 0u32..segs {
+        let rp = rim[s.to_u64()]
+        push_vert(
+            mut out,
+            core.vec3(
+                rp.x - dir_x * lip_depth,
+                std.f32.lerp(center_y, rp.y, lip_radial_scale),
+                std.f32.lerp(center_z, rp.z, lip_radial_scale),
+            ),
+            face_n,
+            hollow_lip,
+            bark_mw,
+        )
+    }
+    let ctr_idx = out.positions.len().to_u32()
+    push_vert(mut out, core.vec3(end_x - dir_x * hollow_depth, center_y, center_z), face_n, hollow_core, bark_mw)
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        let o0 = outer_base + s
+        let o1 = outer_base + next
+        let i0 = inner_base + s
+        let i1 = inner_base + next
+        if dir_x < 0.0 {
+            push_tri(mut out, o0, i0, o1)
+            push_tri(mut out, o1, i0, i1)
+            push_tri(mut out, ctr_idx, i1, i0)
+        } else {
+            push_tri(mut out, o0, o1, i0)
+            push_tri(mut out, o1, i1, i0)
+            push_tri(mut out, ctr_idx, i0, i1)
+        }
+    }
+    recompute_smooth_normals(mut out, cap_start, out.positions.len(), idx_start, out.indices.len())
+}
+
 /// Evaluates the fallen-log centerline position and tapered radius at `t` in [0, 1].
 @inline(always)
 priv fn log_centerline(t: f32, safe_len: f32, base_r: f32, curve_z: f32, arch_y: f32) -> (core.Vec3, f32) {
@@ -1569,35 +1631,20 @@ pub fn gen_fallen_log(seed: u32, length: f32) -> RawMesh {
     recompute_smooth_normals(mut out, root_cap_start, out.positions.len(), root_idx_start, out.indices.len())
 
     // Jagged splintered hollow far end (facing +X) with length-clamped hollow depth.
-    let far_cap_start = out.positions.len()
-    let far_idx_start = out.indices.len()
-    let far_outer = far_cap_start.to_u32()
-    let far_inner_ring = far_outer + segs
-    for s in 0u32..segs {
-        push_vert(mut out, far_rim[s.to_u64()], core.vec3(1.0, 0.0, 0.0), wood_outer, bark_mw)
-    }
-    let hollow_tint = core.pack_tint_ao(42u8, 33u8, 27u8, 76u8)
-    let hollow_depth = std.f32.min(0.26, safe_len * 0.12)
-    let lip_depth = hollow_depth * 0.62
-    for s in 0u32..segs {
-        let rim_p = far_rim[s.to_u64()]
-        push_vert(
-            mut out,
-            core.vec3(rim_p.x - lip_depth, std.f32.lerp(far_center.y, rim_p.y, 0.60), std.f32.lerp(far_center.z, rim_p.z, 0.60)),
-            core.vec3(1.0, 0.0, 0.0), hollow_tint, bark_mw,
-        )
-    }
-    let far_ctr_idx = out.positions.len().to_u32()
-    push_vert(mut out, core.vec3(min_far_x - hollow_depth, far_center.y, far_center.z), core.vec3(1.0, 0.0, 0.0), core.pack_tint_ao(30u8, 24u8, 20u8, 52u8), bark_mw)
-    for s in 0u32..segs {
-        let next = (s + 1u32) % segs
-        let o0 = far_outer + s; let o1 = far_outer + next
-        let i0 = far_inner_ring + s; let i1 = far_inner_ring + next
-        push_tri(mut out, o0, o1, i0)
-        push_tri(mut out, o1, i1, i0)
-        push_tri(mut out, far_ctr_idx, i0, i1)
-    }
-    recompute_smooth_normals(mut out, far_cap_start, out.positions.len(), far_idx_start, out.indices.len())
+    emit_hollow_log_end(
+        mut out,
+        far_rim,
+        far_center.y,
+        far_center.z,
+        min_far_x,
+        1.0,
+        std.f32.min(0.26, safe_len * 0.12),
+        0.60,
+        wood_outer,
+        core.pack_tint_ao(42u8, 33u8, 27u8, 76u8),
+        core.pack_tint_ao(30u8, 24u8, 20u8, 52u8),
+        bark_mw,
+    )
 
     // 2-3 broken bark branch stubs emerging from the upper flanks of the fallen log.
     let stub_count: u32 = 2u32 + (asset_mix_seed(seed, 700u32) % 2u32)
@@ -2616,14 +2663,412 @@ priv fn bough_spline_point(p0: core.Vec3, p1: core.Vec3, p2: core.Vec3, p3: core
     }
 }
 
-/// Clamps hero Douglas Fir needle color to calibrated desaturated PNW palette `(30,48,33)->(68,88,54)`.
+struct HeroConiferSpec {
+    v_cap: u64
+    i_cap: u64
+    h_min: f32
+    h_max: f32
+    h_ref: f32
+    base_r_min: f32
+    base_r_max: f32
+    top_r: f32
+    lean_max: f32
+    sway_max: f32
+    buttress: f32
+    bark_dark: core.Vec3
+    bark_light: core.Vec3
+    whorl_base: u32
+    whorl_mod: u32
+    whorl_salt: u32
+    bough_min: f32
+    bough_max: f32
+    bough_salt: u32
+    snag_base: u32
+    snag_salt: u32
+    snag_loop_salt: u32
+    snag_h_lo: f32
+    snag_h_hi: f32
+    snag_slope_lo: f32
+    snag_slope_hi: f32
+    snag_rad_min: f32
+    h_start: f32
+    h_span: f32
+    h_jitter: f32
+    crown_taper: f32
+    env_base: f32
+    env_sin: f32
+    env_quad: f32
+    tier1_t: f32
+    tier2_t: f32
+    tier1_branches: u32
+    tier2_branches: u32
+    tier3_branches: u32
+    tier3_has_var: bool
+    branch_salt: u32
+    max_skips: u32
+    b_len_min: f32
+    slope_low: f32
+    slope_high: f32
+    limb_r_min: f32
+    limb_r_scale: f32
+    fol_sub: u32
+    fol_min: core.Vec3
+    fol_max: core.Vec3
+    fol_in_lo: core.Vec3
+    fol_in_hi: core.Vec3
+    fol_out_lo: core.Vec3
+    fol_out_hi: core.Vec3
+    spine_in: core.Vec3
+    spine_mid: core.Vec3
+    spine_tip: core.Vec3
+    ao_deep_base: f32
+    sub_pairs_t1: f32
+    woody_t: f32
+    drape: f32
+    apex_h: [f32; 4]
+    apex_n: [u32; 4]
+    apex_tilt: [f32; 4]
+    apex_len: [f32; 4]
+    apex_hw: f32
+    apex_salt: u32
+    apex_lo: core.Vec3
+    apex_hi: core.Vec3
+}
+
 @inline(always)
-priv fn hero_fir_tint(r: f32, g: f32, b: f32) -> core.Vec3 {
+priv fn hero_conifer_tint(r: f32, g: f32, b: f32, spec: HeroConiferSpec) -> core.Vec3 {
     core.vec3(
-        std.f32.clamp(r, 34.0, 60.0),
-        std.f32.clamp(g, 54.0, 79.0),
-        std.f32.clamp(b, 37.0, 52.0),
+        std.f32.clamp(r, spec.fol_min.x, spec.fol_max.x),
+        std.f32.clamp(g, spec.fol_min.y, spec.fol_max.y),
+        std.f32.clamp(b, spec.fol_min.z, spec.fol_max.z),
     )
+}
+
+/// Clamps hero Blue Spruce needle base color so `emit_folded_spray` (0.86..1.12 scaling)
+/// spans cool misty interior `(44..60, 62..82, 58..78)` to sunlit tips `(82..96, 102..116, 94..108)`.
+@inline(always)
+priv fn hero_spruce_tint(r: f32, g: f32, b: f32) -> core.Vec3 {
+    core.vec3(
+        std.f32.clamp(r, 52.0, 85.0),
+        std.f32.clamp(g, 71.0, 103.0),
+        std.f32.clamp(b, 66.0, 96.0),
+    )
+}
+
+/// Shared hero botanical conifer builder (~18k-38k tris) driving both Hero Douglas Fir
+/// (bell-conical upturned PNW evergreen) and Hero Blue Spruce (narrow pendulous alpine spire)
+/// with gnarled buttress-flared trunk, bare lower deadwood snags, 3-segment catenary boughs,
+/// secondary lateral branchlets, folded V-section needle sprays, and 4-tier apex leader.
+priv fn gen_hero_conifer_tree(seed: u32, spec: HeroConiferSpec) -> RawMesh {
+    let total_h = asset_rand_range(seed, 1u32, spec.h_min, spec.h_max)
+    let base_r = asset_rand_range(seed, 2u32, spec.base_r_min, spec.base_r_max)
+    let lean_x = asset_rand_range(seed, 3u32, -spec.lean_max, spec.lean_max)
+    let lean_z = asset_rand_range(seed, 4u32, -spec.lean_max, spec.lean_max)
+    let sway_x = asset_rand_range(seed, 7u32, -spec.sway_max, spec.sway_max)
+    let sway_z = asset_rand_range(seed, 8u32, -spec.sway_max, spec.sway_max)
+    let d = spec.drape
+
+    let out = raw_mesh_new(spec.v_cap, spec.i_cap, true)
+    emit_hero_conifer_trunk(
+        mut out, seed, total_h, base_r, spec.top_r, spec.buttress,
+        lean_x, lean_z, sway_x, sway_z, spec.bark_dark, spec.bark_light,
+    )
+
+    let whorl_count: u32 = spec.whorl_base + (asset_mix_seed(seed, spec.whorl_salt) % spec.whorl_mod)
+    let max_bough = asset_rand_range(seed, spec.bough_salt, spec.bough_min, spec.bough_max) * (total_h / spec.h_ref)
+
+    // Bare lower deadwood snags with broken side spurs.
+    let snag_count: u32 = spec.snag_base + (asset_mix_seed(seed, spec.snag_salt) % 3u32)
+    let snag_az0 = asset_rand01(seed, spec.snag_salt + 1u32) * std.f32.TAU
+    for k in 0u32..snag_count {
+        let s_salt = spec.snag_loop_salt + k * 37u32
+        let slot_t = (k.to_f32() + asset_rand_range(seed, s_salt, 0.14, 0.86)) / snag_count.to_f32()
+        let sh_frac = std.f32.lerp(spec.snag_h_lo, spec.snag_h_hi, slot_t)
+        let s_pt = trunk_centerline(sh_frac, total_h, lean_x, lean_z, sway_x, sway_z)
+        let s_trunk_r = std.f32.lerp(base_r, spec.top_r, std.f32.sqrt(sh_frac))
+        let s_az = snag_az0 + k.to_f32() * 2.3999632 + asset_rand_range(seed, s_salt + 1u32, -0.40, 0.40)
+        let (s_sn, s_cs) = std.f32.sin_cos(s_az)
+        let s_dir0 = core.vec3(s_cs, 0.0, s_sn)
+        let s_len = max_bough * asset_rand_range(seed, s_salt + 2u32, std.f32.lerp(0.20, 0.22, d), std.f32.lerp(0.34, 0.36, d))
+        let s_slope = asset_rand_range(seed, s_salt + 3u32, spec.snag_slope_lo, spec.snag_slope_hi)
+        let s_dir1 = spray_dir_from_branch(
+            s_dir0,
+            asset_rand_range(seed, s_salt + 4u32, -0.27, 0.27),
+            s_slope + asset_rand_range(seed, s_salt + 5u32, -0.19, 0.10),
+        )
+        let s_base = core.vec3_add(s_pt, core.vec3_scale(s_dir0, s_trunk_r * 0.64))
+        let s_mid = core.vec3_add(s_base, core.vec3(s_dir0.x * s_len * 0.52, s_len * s_slope * 0.52, s_dir0.z * s_len * 0.52))
+        let s_tip = core.vec3_add(s_mid, core.vec3_scale(s_dir1, s_len * 0.48))
+        let s_rad = std.f32.max(spec.snag_rad_min, s_trunk_r * asset_rand_range(seed, s_salt + 6u32, 0.10, 0.16))
+        let s_tone = asset_rand_range(seed, s_salt + 7u32, 0.20, 0.65)
+        let s_bend = asset_frac_to_u8(sh_frac * sh_frac)
+        let br = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.x, spec.bark_light.x, s_tone))
+        let bg = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.y, spec.bark_light.y, s_tone))
+        let bb = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.z, spec.bark_light.z, s_tone))
+        emit_woody_limb(mut out, s_base, s_mid, s_tip, s_rad, s_rad * 0.51, true, br, bg, bb, 65u8, 158u8, s_bend, s_bend)
+
+        let sp_side: f32 = if (k % 2u32) == 0u32 { 1.0 } else { -1.0 }
+        let sp_dir = spray_dir_from_branch(s_dir0, sp_side * asset_rand_range(seed, s_salt + 8u32, 0.53, 0.92), asset_rand_range(seed, s_salt + 9u32, -0.25, 0.14))
+        let sp_tip = core.vec3_add(s_mid, core.vec3_scale(sp_dir, s_len * asset_rand_range(seed, s_salt + 10u32, 0.23, 0.40)))
+        emit_woody_limb(mut out, s_mid, sp_tip, sp_tip, s_rad * 0.47, s_rad * 0.23, false, br, bg, bb, 88u8, 172u8, s_bend, s_bend)
+    }
+
+    let wind_az = asset_rand01(seed, 18u32) * std.f32.TAU
+    let (wind_sn, wind_cs) = std.f32.sin_cos(wind_az)
+    let salt_off: u32 = if spec.fol_sub == 0u32 { 0u32 } else { 50u32 }
+
+    for w in 0u32..whorl_count {
+        let wf = w.to_f32() / (whorl_count - 1u32).to_f32()
+        let h_jitter = (asset_rand01(seed, 1000u32 + salt_off + w * 17u32) - 0.5) * spec.h_jitter
+        let h_frac = std.f32.clamp(spec.h_start + wf * spec.h_span + h_jitter, spec.h_start - 0.004, spec.h_start + spec.h_span)
+        let crown_t = std.f32.clamp((h_frac - spec.h_start) / spec.h_span, 0.0, 1.0)
+        let envelope = (1.0 - crown_t * spec.crown_taper) *
+            (spec.env_base + spec.env_sin * std.f32.sin(crown_t * std.f32.PI) - spec.env_quad * crown_t)
+
+        let w_var = asset_mix_seed(seed, 1200u32 + salt_off + w) % 2u32
+        let branches_in_whorl: u32 = if crown_t < spec.tier1_t {
+            spec.tier1_branches + w_var
+        } else if crown_t < spec.tier2_t {
+            spec.tier2_branches + w_var
+        } else if spec.tier3_has_var {
+            spec.tier3_branches + w_var
+        } else {
+            spec.tier3_branches
+        }
+        let twist_jit = std.f32.lerp(0.28, 0.24, d)
+        let whorl_twist = w.to_f32() * 2.3999632 + asset_rand_range(seed, 1300u32 + salt_off + w, -twist_jit, twist_jit)
+        let skipped_in_whorl: u32 = 0u32
+
+        for b in 0u32..branches_in_whorl {
+            let salt = spec.branch_salt + w * 197u32 + b * 41u32
+            let az_jit = std.f32.lerp(0.30, 0.26, d)
+            let az = whorl_twist + (b.to_f32() / branches_in_whorl.to_f32()) * std.f32.TAU +
+                asset_rand_range(seed, salt + 1u32, -az_jit, az_jit)
+            let (sn, cs) = std.f32.sin_cos(az)
+            let rad_dir = core.vec3(cs, 0.0, sn)
+            let wind_dot = cs * wind_cs + sn * wind_sn
+
+            if skipped_in_whorl < spec.max_skips && crown_t > 0.11 && crown_t < 0.87 {
+                let skip_prob = std.f32.lerp(0.09, 0.07, d) + std.f32.max(0.0, -wind_dot) * std.f32.lerp(0.11, 0.09, d)
+                if asset_rand01(seed, salt + 2u32) < skip_prob {
+                    skipped_in_whorl += 1u32
+                    continue
+                }
+            }
+
+            let h_stagger = std.f32.lerp(0.014, 0.011, d)
+            let b_h_frac = std.f32.clamp(
+                h_frac + asset_rand_range(seed, salt + 3u32, -h_stagger, h_stagger),
+                spec.h_start - 0.007, std.f32.lerp(0.968, 0.978, d),
+            )
+            let trunk_pt = trunk_centerline(b_h_frac, total_h, lean_x, lean_z, sway_x, sway_z)
+            let trunk_rad = std.f32.lerp(base_r, spec.top_r, std.f32.sqrt(b_h_frac))
+            let bend_base_f = b_h_frac * b_h_frac
+            let bend_base = asset_frac_to_u8(bend_base_f)
+            let bend_mid = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.08, 0.0, 1.0))
+            let bend_tip = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.16, 0.0, 1.0))
+
+            let wind_len_mod = 1.0 + wind_dot * std.f32.lerp(0.12, 0.09, d)
+            let short_mod = if asset_rand01(seed, salt + 4u32) < std.f32.lerp(0.18, 0.16, d) {
+                asset_rand_range(seed, salt + 5u32, 0.68, 0.85)
+            } else {
+                1.0
+            }
+            let b_len = std.f32.max(
+                spec.b_len_min,
+                max_bough * envelope * asset_rand_range(seed, salt + 6u32, 0.83, 1.17) * wind_len_mod * short_mod,
+            )
+
+            let slope_y = std.f32.lerp(spec.slope_low, spec.slope_high, crown_t) +
+                asset_rand_range(seed, salt + 7u32, -0.095, 0.095)
+            let cat_droop = b_len * std.f32.lerp(std.f32.lerp(0.22, 0.28, d), std.f32.lerp(0.06, 0.08, d), crown_t)
+            let tip_upsweep = b_len * asset_rand_range(seed, salt + 8u32, std.f32.lerp(0.08, 0.05, d), std.f32.lerp(0.18, 0.13, d))
+            let drift_lim = std.f32.lerp(0.10, 0.08, d)
+            let side_drift = asset_rand_range(seed, salt + 9u32, -drift_lim, drift_lim) * b_len
+            let lat_vec = core.vec3(-sn, 0.0, cs)
+
+            let b_p0 = core.vec3_add(trunk_pt, core.vec3_scale(rad_dir, trunk_rad * 0.62))
+            let b_p1 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len * 0.36 + lat_vec.x * side_drift * 0.35,
+                b_len * slope_y * std.f32.lerp(0.36, 0.38, d) - cat_droop * std.f32.lerp(0.72, 0.76, d),
+                rad_dir.z * b_len * 0.36 + lat_vec.z * side_drift * 0.35,
+            ))
+            let b_p2 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len * 0.72 + lat_vec.x * side_drift * 0.80,
+                b_len * slope_y * std.f32.lerp(0.72, 0.76, d) - cat_droop * std.f32.lerp(0.88, 0.92, d) + tip_upsweep * 0.20,
+                rad_dir.z * b_len * 0.72 + lat_vec.z * side_drift * 0.80,
+            ))
+            let b_p3 = core.vec3_add(b_p0, core.vec3(
+                rad_dir.x * b_len + lat_vec.x * side_drift,
+                b_len * slope_y * std.f32.lerp(0.92, 0.94, d) - cat_droop * std.f32.lerp(0.32, 0.38, d) + tip_upsweep,
+                rad_dir.z * b_len + lat_vec.z * side_drift,
+            ))
+
+            let limb_r = std.f32.max(spec.limb_r_min, b_len * spec.limb_r_scale)
+            let bark_t = asset_rand_range(seed, salt + 10u32, 0.22, 0.75)
+            let br = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.x, spec.bark_light.x, bark_t))
+            let bg = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.y, spec.bark_light.y, bark_t))
+            let bb = asset_f32_to_u8(std.f32.lerp(spec.bark_dark.z, spec.bark_light.z, bark_t))
+            let ao_b0 = asset_frac_to_u8(std.f32.clamp(std.f32.lerp(0.24, 0.20, d) + 0.23 * b_h_frac, 0.19, 0.76))
+            let ao_b2 = asset_frac_to_u8(std.f32.clamp(std.f32.lerp(0.48, 0.44, d) + 0.28 * b_h_frac, 0.38, 0.88))
+            let ao_b3 = asset_frac_to_u8(std.f32.clamp(std.f32.lerp(0.64, 0.62, d) + 0.26 * b_h_frac, 0.54, 0.95))
+
+            emit_tapered_bough_3seg(
+                mut out, b_p0, b_p1, b_p2, b_p3,
+                limb_r, limb_r * 0.61, limb_r * 0.31,
+                br, bg, bb, ao_b0, ao_b2, ao_b3, bend_base, bend_mid, bend_tip,
+            )
+
+            let vert_sun = std.f32.lerp(0.86, 0.88, d) + 0.22 * b_h_frac
+            let fol_var = asset_rand_range(seed, salt + 11u32, -2.0, 2.0)
+            let fol_b_var = fol_var * std.f32.lerp(0.5, 0.7, d)
+            let ao_deep = std.f32.clamp(spec.ao_deep_base + 0.21 * b_h_frac, spec.ao_deep_base, 0.54)
+            let ao_mid = std.f32.clamp(std.f32.lerp(0.52, 0.46, d) + 0.25 * b_h_frac, 0.42, 0.82)
+            let ao_outer = std.f32.clamp(std.f32.lerp(0.84, 0.82, d) + 0.17 * b_h_frac, 0.80, 1.0)
+
+            let sub_pairs: u32 = if crown_t < spec.sub_pairs_t1 {
+                4u32
+            } else if crown_t < spec.woody_t {
+                3u32
+            } else {
+                2u32
+            }
+            for sp in 0u32..sub_pairs {
+                let sp_f = if sub_pairs == 1u32 { 0.5 } else { sp.to_f32() / (sub_pairs - 1u32).to_f32() }
+                let u_pair = std.f32.lerp(0.22, std.f32.lerp(0.82, 0.80, d), sp_f)
+                let sub_env = std.f32.lerp(std.f32.lerp(0.56, 0.58, d), std.f32.lerp(0.28, 0.30, d), sp_f)
+                for side_i in 0u32..2u32 {
+                    let side: f32 = if side_i == 0u32 { -1.0 } else { 1.0 }
+                    let s_salt = salt + 60u32 + sp * 29u32 + side_i * 13u32
+                    let u_sub = std.f32.clamp(u_pair + side * 0.025 + asset_rand_range(seed, s_salt, -0.02, 0.02), 0.16, 0.87)
+                    let sub_origin = bough_spline_point(b_p0, b_p1, b_p2, b_p3, u_sub)
+                    let sub_yaw = side * asset_rand_range(seed, s_salt + 1u32, std.f32.lerp(0.61, 0.52, d), std.f32.lerp(0.96, 0.86, d))
+                    let sub_pitch = slope_y * std.f32.lerp(0.65, 0.85, d) +
+                        std.f32.lerp(-0.14 * (1.0 - u_sub) + 0.10 * u_sub, -0.34 * (1.0 - u_sub * 0.45), d) +
+                        asset_rand_range(seed, s_salt + 2u32, -0.085, 0.075)
+                    let sub_dir = spray_dir_from_branch(rad_dir, sub_yaw, sub_pitch)
+                    let sub_len = std.f32.max(0.20, b_len * sub_env * asset_rand_range(seed, s_salt + 3u32, 0.83, 1.16))
+                    let sub_tip = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len))
+                    let sub_bend = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.06 + 0.14 * u_sub, 0.0, 1.0))
+
+                    if crown_t < spec.woody_t {
+                        let sub_r = std.f32.max(0.0085, limb_r * std.f32.lerp(0.45, 0.23, u_sub))
+                        emit_woody_limb(mut out, sub_origin, sub_tip, sub_tip, sub_r, sub_r * 0.45, false, br, bg, bb, ao_b0, ao_b3, bend_mid, sub_bend)
+                    }
+
+                    let radial_sun = std.f32.clamp(u_sub * 0.77 + 0.23 * b_h_frac, 0.0, 1.0)
+                    let c_in = hero_conifer_tint(
+                        (std.f32.lerp(spec.fol_in_lo.x, spec.fol_in_hi.x, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(spec.fol_in_lo.y, spec.fol_in_hi.y, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(spec.fol_in_lo.z, spec.fol_in_hi.z, radial_sun) + fol_b_var) * vert_sun,
+                        spec,
+                    )
+                    let c_out = hero_conifer_tint(
+                        (std.f32.lerp(spec.fol_out_lo.x, spec.fol_out_hi.x, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(spec.fol_out_lo.y, spec.fol_out_hi.y, radial_sun) + fol_var) * vert_sun,
+                        (std.f32.lerp(spec.fol_out_lo.z, spec.fol_out_hi.z, radial_sun) + fol_b_var) * vert_sun,
+                        spec,
+                    )
+                    let sub_ao0 = std.f32.lerp(ao_deep, ao_mid, u_sub)
+                    let sub_ao1 = std.f32.lerp(ao_mid, ao_outer, std.f32.clamp(u_sub + 0.25, 0.0, 1.0))
+                    let sub_horiz = safe_normalize_up(core.vec3(sub_dir.x, 0.0, sub_dir.z))
+                    let sub_mid_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.35))
+                    let sub_out_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.63))
+
+                    let lat_len = std.f32.max(0.18, sub_len * asset_rand_range(seed, s_salt + 4u32, 0.55, 0.73))
+                    let lat_hw = std.f32.max(0.052, lat_len * asset_rand_range(seed, s_salt + 5u32, 0.34, 0.44))
+                    let roll_s = asset_rand_range(seed, s_salt + 6u32, std.f32.lerp(0.24, 0.34, d), std.f32.lerp(0.48, 0.60, d))
+                    let fl0 = std.f32.clamp(0.14 + 0.31 * u_sub, 0.12, 0.58)
+                    let fl1 = std.f32.clamp(0.57 + 0.41 * u_sub, 0.52, 0.98)
+                    let ly_lo = std.f32.lerp(0.50, 0.44, d)
+                    let ly_hi = std.f32.lerp(0.78, 0.72, d)
+
+                    emit_folded_spray(
+                        mut out, sub_mid_p,
+                        spray_dir_from_branch(sub_horiz, -asset_rand_range(seed, s_salt + 7u32, ly_lo, ly_hi), sub_pitch - std.f32.lerp(0.08, 0.16, d)),
+                        -roll_s, lat_len, lat_hw, lat_len * std.f32.lerp(0.16, 0.20, d), lat_len * std.f32.lerp(0.10, 0.06, d), lat_hw * 0.45,
+                        c_in.x, c_in.y, c_in.z, spec.fol_sub, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
+                    )
+                    emit_folded_spray(
+                        mut out, sub_mid_p,
+                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 8u32, ly_lo, ly_hi), sub_pitch - std.f32.lerp(0.06, 0.14, d)),
+                        roll_s, lat_len * asset_rand_range(seed, s_salt + 9u32, 0.90, 1.10), lat_hw,
+                        lat_len * std.f32.lerp(0.16, 0.20, d), lat_len * std.f32.lerp(0.12, 0.08, d), lat_hw * 0.45,
+                        c_in.x, c_in.y, c_in.z, spec.fol_sub, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
+                    )
+
+                    let tip_len = std.f32.max(0.20, sub_len * asset_rand_range(seed, s_salt + 10u32, 0.63, 0.81))
+                    let tip_hw = std.f32.max(0.056, tip_len * asset_rand_range(seed, s_salt + 11u32, 0.32, 0.42))
+                    emit_folded_spray(
+                        mut out, sub_out_p,
+                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 12u32, -0.16, 0.16), sub_pitch + std.f32.lerp(0.14, -0.04, d)),
+                        asset_rand_range(seed, s_salt + 13u32, -0.23, 0.23), tip_len, tip_hw,
+                        tip_len * std.f32.lerp(0.12, 0.18, d), tip_len * std.f32.lerp(0.22, 0.14, d), tip_hw * 0.46,
+                        c_out.x, c_out.y, c_out.z, spec.fol_sub, sub_ao1 * 0.91, ao_outer, sub_bend, fl0 + 0.17, 1.0,
+                    )
+                }
+            }
+
+            // 3 spine sprays clothing the primary bough (deep inner shade -> mid tuft -> sunlit leader).
+            let c_spine_in = hero_conifer_tint((spec.spine_in.x + fol_var) * vert_sun, (spec.spine_in.y + fol_var) * vert_sun, (spec.spine_in.z + fol_b_var) * vert_sun, spec)
+            let c_spine_mid = hero_conifer_tint((spec.spine_mid.x + fol_var) * vert_sun, (spec.spine_mid.y + fol_var) * vert_sun, (spec.spine_mid.z + fol_b_var) * vert_sun, spec)
+            let c_spine_tip = hero_conifer_tint((spec.spine_tip.x + fol_var) * vert_sun, (spec.spine_tip.y + fol_var) * vert_sun, (spec.spine_tip.z + fol_b_var) * vert_sun, spec)
+
+            let sp_in_len = std.f32.max(0.22, b_len * std.f32.lerp(0.34, 0.36, d))
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.18),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 20u32, -0.19, 0.19), slope_y * std.f32.lerp(0.60, 0.85, d) - std.f32.lerp(0.16, 0.24, d)),
+                asset_rand_range(seed, salt + 21u32, -0.26, 0.26), sp_in_len, sp_in_len * 0.38,
+                sp_in_len * std.f32.lerp(0.18, 0.20, d), sp_in_len * std.f32.lerp(0.06, 0.04, d), sp_in_len * 0.165,
+                c_spine_in.x, c_spine_in.y, c_spine_in.z, spec.fol_sub, ao_deep, ao_mid * 0.85, bend_base, 0.12, 0.50,
+            )
+            let sp_mid_len = std.f32.max(0.24, b_len * std.f32.lerp(0.38, 0.40, d))
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.50),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 22u32, -0.17, 0.17), slope_y * std.f32.lerp(0.50, 0.75, d) + std.f32.lerp(0.04, -0.14, d)),
+                asset_rand_range(seed, salt + 23u32, -0.24, 0.24), sp_mid_len, sp_mid_len * 0.36,
+                sp_mid_len * std.f32.lerp(0.15, 0.18, d), sp_mid_len * std.f32.lerp(0.16, 0.10, d), sp_mid_len * 0.16,
+                c_spine_mid.x, c_spine_mid.y, c_spine_mid.z, spec.fol_sub, ao_mid * 0.87, ao_outer * 0.94, bend_mid, 0.27, 0.79,
+            )
+            let sp_tip_len = std.f32.max(0.24, b_len * std.f32.lerp(0.42, 0.44, d))
+            emit_folded_spray(
+                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.82),
+                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 24u32, -0.14, 0.14), slope_y * std.f32.lerp(0.40, 0.60, d) + std.f32.lerp(0.20, 0.04, d)),
+                asset_rand_range(seed, salt + 25u32, -0.20, 0.20), sp_tip_len, sp_tip_len * 0.34,
+                sp_tip_len * std.f32.lerp(0.12, 0.16, d), sp_tip_len * std.f32.lerp(0.24, 0.18, d), sp_tip_len * 0.15,
+                c_spine_tip.x, c_spine_tip.y, c_spine_tip.z, spec.fol_sub, ao_mid, ao_outer, bend_tip, 0.45, 1.0,
+            )
+        }
+    }
+
+    // 4-tier feathery sunlit crown apex leader.
+    for t_idx in 0u64..4u64 {
+        let origin = trunk_centerline(spec.apex_h[t_idx], total_h, lean_x, lean_z, sway_x, sway_z)
+        let n_sprays = spec.apex_n[t_idx]
+        let tilt = spec.apex_tilt[t_idx]
+        let base_l = spec.apex_len[t_idx] * (total_h / spec.h_ref)
+        for c in 0u32..n_sprays {
+            let salt = spec.apex_salt + t_idx.to_u32() * 64u32 + c * 9u32
+            let ang = (c.to_f32() / n_sprays.to_f32()) * std.f32.TAU + t_idx.to_f32() * std.f32.lerp(0.86, 0.80, d) +
+                asset_rand_range(seed, salt, -0.21, 0.21)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let fl = base_l * asset_rand_range(seed, salt + 1u32, 0.86, 1.16)
+            let apex_t = asset_rand_range(seed, salt + 2u32, 0.55, 1.0)
+            let col = hero_conifer_tint(
+                std.f32.lerp(spec.apex_lo.x, spec.apex_hi.x, apex_t),
+                std.f32.lerp(spec.apex_lo.y, spec.apex_hi.y, apex_t),
+                std.f32.lerp(spec.apex_lo.z, spec.apex_hi.z, apex_t),
+                spec,
+            )
+            emit_folded_spray(
+                mut out, origin, core.vec3_normalize(core.vec3(cs * tilt, 1.0, sn * tilt)),
+                asset_rand_range(seed, salt + 3u32, -0.21, 0.21),
+                fl, fl * spec.apex_hw, fl * std.f32.lerp(0.08, 0.06, d), fl * std.f32.lerp(0.16, 0.12, d), fl * std.f32.lerp(0.18, 0.16, d),
+                col.x, col.y, col.z, spec.fol_sub, 0.62 + 0.10 * t_idx.to_f32(), 1.0, 255u8, 0.53, 1.0,
+            )
+        }
+    }
+    out
 }
 
 /// M8 Hero Botanical Pacific Northwest Douglas Fir (~24,000-36,000 tris): gnarled buttress-flared
@@ -2632,299 +3077,850 @@ priv fn hero_fir_tint(r: f32, g: f32, b: f32) -> core.Vec3 {
 /// and dense folded V-section needle-spray ribbons (`MAT_FOLIAGE`, `sub = 0`) transitioning from
 /// dark shaded inner crown `(30,48,33)` (AO 60..140) to sunlit olive-emerald tips `(68,88,54)` (AO 210..255).
 pub fn gen_hero_douglas_fir(seed: u32) -> RawMesh {
-    let total_h = asset_rand_range(seed, 1u32, 15.0, 19.2)
-    let base_r = asset_rand_range(seed, 2u32, 0.41, 0.51)
-    let top_r: f32 = 0.042
-    let lean_x = asset_rand_range(seed, 3u32, -0.40, 0.40)
-    let lean_z = asset_rand_range(seed, 4u32, -0.40, 0.40)
-    let sway_x = asset_rand_range(seed, 7u32, -0.22, 0.22)
-    let sway_z = asset_rand_range(seed, 8u32, -0.22, 0.22)
-    let bark_dark = core.vec3(36.0, 28.0, 23.0)
-    let bark_light = core.vec3(84.0, 64.0, 48.0)
+    gen_hero_conifer_tree(seed, HeroConiferSpec {
+        v_cap: 34000u64, i_cap: 108000u64,
+        h_min: 15.0, h_max: 19.2, h_ref: 16.8,
+        base_r_min: 0.41, base_r_max: 0.51, top_r: 0.042,
+        lean_max: 0.40, sway_max: 0.22, buttress: 0.85,
+        bark_dark: core.vec3(36.0, 28.0, 23.0), bark_light: core.vec3(84.0, 64.0, 48.0),
+        whorl_base: 26u32, whorl_mod: 7u32, whorl_salt: 11u32,
+        bough_min: 3.15, bough_max: 3.85, bough_salt: 12u32,
+        snag_base: 5u32, snag_salt: 51u32, snag_loop_salt: 650u32,
+        snag_h_lo: 0.12, snag_h_hi: 0.24, snag_slope_lo: -0.36, snag_slope_hi: 0.04, snag_rad_min: 0.018,
+        h_start: 0.22, h_span: 0.745, h_jitter: 0.018,
+        crown_taper: 0.84, env_base: 0.94, env_sin: 0.24, env_quad: 0.0,
+        tier1_t: 0.30, tier2_t: 0.68, tier1_branches: 6u32, tier2_branches: 5u32, tier3_branches: 4u32, tier3_has_var: true,
+        branch_salt: 4000u32, max_skips: 2u32, b_len_min: 0.42,
+        slope_low: -0.28, slope_high: 0.24, limb_r_min: 0.015, limb_r_scale: 0.033,
+        fol_sub: 0u32,
+        fol_min: core.vec3(34.0, 54.0, 37.0), fol_max: core.vec3(60.0, 79.0, 52.0),
+        fol_in_lo: core.vec3(35.0, 55.0, 38.0), fol_in_hi: core.vec3(49.0, 68.0, 45.0),
+        fol_out_lo: core.vec3(47.0, 66.0, 44.0), fol_out_hi: core.vec3(60.0, 78.0, 51.0),
+        spine_in: core.vec3(34.0, 54.0, 37.0), spine_mid: core.vec3(48.0, 68.0, 44.0), spine_tip: core.vec3(59.0, 78.0, 51.0),
+        ao_deep_base: 0.24, sub_pairs_t1: 0.36, woody_t: 0.72, drape: 0.0,
+        apex_h: [0.944, 0.966, 0.984, 0.996], apex_n: [7u32, 6u32, 5u32, 4u32],
+        apex_tilt: [0.74, 0.54, 0.36, 0.20], apex_len: [0.98, 0.82, 0.66, 0.50],
+        apex_hw: 0.40, apex_salt: 9500u32,
+        apex_lo: core.vec3(48.0, 68.0, 44.0), apex_hi: core.vec3(60.0, 79.0, 52.0),
+    })
+}
 
-    let out = raw_mesh_new(34000u64, 108000u64, true)
-    emit_hero_conifer_trunk(
-        mut out, seed, total_h, base_r, top_r, 0.85,
-        lean_x, lean_z, sway_x, sway_z, bark_dark, bark_light,
+// ============================================================================
+// M11 Hero Botanical Assets: Blue Spruce, Old-Growth Mossy Stump, Nurse Log
+// ============================================================================
+
+/// M11 Hero Botanical Pacific Northwest Blue Spruce (~20,000-28,000 tris): tall narrow alpine
+/// spire (15-19m), slightly curving flared bark trunk with 4-6 bare lower deadwood snags
+/// (`MAT_BARK`, `sub = 0`), 28-32 whorls from 12% to 98% height with steep pendulous 3-segment
+/// primary boughs, hanging secondary branchlets, and folded needle-spray ribbons (`MAT_FOLIAGE`,
+/// `sub = 1`) in cool misty blue-spruce tints with baked radial+vertical AO and progressive wind.
+pub fn gen_hero_spruce_tree(seed: u32) -> RawMesh {
+    gen_hero_conifer_tree(seed, HeroConiferSpec {
+        v_cap: 27000u64, i_cap: 84000u64,
+        h_min: 15.2, h_max: 18.8, h_ref: 17.0,
+        base_r_min: 0.30, base_r_max: 0.38, top_r: 0.036,
+        lean_max: 0.24, sway_max: 0.12, buttress: 0.68,
+        bark_dark: core.vec3(38.0, 30.0, 25.0), bark_light: core.vec3(78.0, 61.0, 47.0),
+        whorl_base: 28u32, whorl_mod: 5u32, whorl_salt: 15u32,
+        bough_min: 2.05, bough_max: 2.52, bough_salt: 16u32,
+        snag_base: 4u32, snag_salt: 55u32, snag_loop_salt: 700u32,
+        snag_h_lo: 0.075, snag_h_hi: 0.165, snag_slope_lo: -0.48, snag_slope_hi: -0.08, snag_rad_min: 0.015,
+        h_start: 0.12, h_span: 0.855, h_jitter: 0.014,
+        crown_taper: 0.80, env_base: 1.0, env_sin: 0.0, env_quad: 0.08,
+        tier1_t: 0.34, tier2_t: 0.70, tier1_branches: 5u32, tier2_branches: 4u32, tier3_branches: 4u32, tier3_has_var: false,
+        branch_salt: 5000u32, max_skips: 1u32, b_len_min: 0.34,
+        slope_low: -0.62, slope_high: -0.04, limb_r_min: 0.013, limb_r_scale: 0.030,
+        fol_sub: 1u32,
+        fol_min: core.vec3(52.0, 71.0, 66.0), fol_max: core.vec3(85.0, 103.0, 96.0),
+        fol_in_lo: core.vec3(52.0, 72.0, 67.0), fol_in_hi: core.vec3(70.0, 90.0, 84.0),
+        fol_out_lo: core.vec3(68.0, 87.0, 81.0), fol_out_hi: core.vec3(84.0, 102.0, 95.0),
+        spine_in: core.vec3(52.0, 72.0, 67.0), spine_mid: core.vec3(67.0, 86.0, 80.0), spine_tip: core.vec3(82.0, 101.0, 94.0),
+        ao_deep_base: 0.18, sub_pairs_t1: 0.0, woody_t: 0.70, drape: 1.0,
+        apex_h: [0.952, 0.970, 0.985, 0.996], apex_n: [6u32, 5u32, 5u32, 4u32],
+        apex_tilt: [0.50, 0.36, 0.24, 0.14], apex_len: [0.84, 0.70, 0.56, 0.44],
+        apex_hw: 0.34, apex_salt: 9600u32,
+        apex_lo: core.vec3(70.0, 89.0, 82.0), apex_hi: core.vec3(85.0, 103.0, 96.0),
+    })
+}
+
+/// Emits a sculpted bumpy woodland moss pillow nestled inside a stump root crevice
+/// (8 radial segs x 3 rings + apex = 40 tris, `MAT_MOSS`, `sub = 0`, zero wind, outward CCW).
+priv fn emit_stump_moss_cushion(
+    mut out: RawMesh,
+    seed: u32,
+    salt: u32,
+    center: core.Vec3,
+    out_dir: core.Vec3,
+    rad_w: f32,
+    rad_d: f32,
+    height: f32,
+) {
+    let segs: u32 = 8u32
+    let fwd = safe_normalize_up(core.vec3(out_dir.x, 0.0, out_dir.z))
+    let right = core.vec3(fwd.z, 0.0, -fwd.x)
+    let moss_seed = asset_mix_seed(seed, salt + 1u32)
+    let phase1 = asset_rand01(seed, salt + 2u32) * std.f32.TAU
+    let mw_moss = core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8)
+
+    let v_start = out.positions.len()
+    let i_start = out.indices.len()
+    let apex_idx = v_start.to_u32()
+    push_vert(
+        mut out,
+        core.vec3(center.x, center.y + height, center.z),
+        core.vec3(0.0, 1.0, 0.0),
+        core.pack_tint_ao(84u8, 100u8, 44u8, 224u8),
+        mw_moss,
     )
 
-    let whorl_count: u32 = 26u32 + (asset_mix_seed(seed, 11u32) % 7u32)
-    let max_bough = asset_rand_range(seed, 12u32, 3.15, 3.85) * (total_h / 16.8)
-
-    // 5-7 bare lower deadwood snags on the lower 12-24% of the trunk, each with a broken side spur.
-    let snag_count: u32 = 5u32 + (asset_mix_seed(seed, 51u32) % 3u32)
-    let snag_az0 = asset_rand01(seed, 52u32) * std.f32.TAU
-    for k in 0u32..snag_count {
-        let s_salt = 650u32 + k * 37u32
-        let slot_t = (k.to_f32() + asset_rand_range(seed, s_salt, 0.14, 0.86)) / snag_count.to_f32()
-        let sh_frac = std.f32.lerp(0.12, 0.24, slot_t)
-        let s_pt = trunk_centerline(sh_frac, total_h, lean_x, lean_z, sway_x, sway_z)
-        let s_trunk_r = std.f32.lerp(base_r, top_r, std.f32.sqrt(sh_frac))
-        let s_az = snag_az0 + k.to_f32() * 2.3999632 + asset_rand_range(seed, s_salt + 1u32, -0.42, 0.42)
-        let (s_sn, s_cs) = std.f32.sin_cos(s_az)
-        let s_dir0 = core.vec3(s_cs, 0.0, s_sn)
-        let s_len = max_bough * asset_rand_range(seed, s_salt + 2u32, 0.20, 0.34)
-        let s_slope = asset_rand_range(seed, s_salt + 3u32, -0.36, 0.04)
-        let s_dir1 = spray_dir_from_branch(s_dir0, asset_rand_range(seed, s_salt + 4u32, -0.28, 0.28), s_slope + asset_rand_range(seed, s_salt + 5u32, -0.18, 0.12))
-        let s_base = core.vec3_add(s_pt, core.vec3_scale(s_dir0, s_trunk_r * 0.64))
-        let s_mid = core.vec3_add(s_base, core.vec3(s_dir0.x * s_len * 0.52, s_len * s_slope * 0.52, s_dir0.z * s_len * 0.52))
-        let s_tip = core.vec3_add(s_mid, core.vec3_scale(s_dir1, s_len * 0.48))
-        let s_rad = std.f32.max(0.018, s_trunk_r * asset_rand_range(seed, s_salt + 6u32, 0.10, 0.16))
-        let s_tone = asset_rand_range(seed, s_salt + 7u32, 0.20, 0.66)
-        let s_bend = asset_frac_to_u8(sh_frac * sh_frac)
-        let br = asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, s_tone))
-        let bg = asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, s_tone))
-        let bb = asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, s_tone))
-        emit_woody_limb(mut out, s_base, s_mid, s_tip, s_rad, s_rad * 0.52, true, br, bg, bb, 68u8, 162u8, s_bend, s_bend)
-
-        let sp_side: f32 = if (k % 2u32) == 0u32 { 1.0 } else { -1.0 }
-        let sp_dir = spray_dir_from_branch(s_dir0, sp_side * asset_rand_range(seed, s_salt + 8u32, 0.55, 0.95), asset_rand_range(seed, s_salt + 9u32, -0.22, 0.18))
-        let sp_tip = core.vec3_add(s_mid, core.vec3_scale(sp_dir, s_len * asset_rand_range(seed, s_salt + 10u32, 0.24, 0.42)))
-        emit_woody_limb(mut out, s_mid, sp_tip, sp_tip, s_rad * 0.48, s_rad * 0.24, false, br, bg, bb, 92u8, 178u8, s_bend, s_bend)
-    }
-
-    // Prevailing wind axis for realistic windward crown gaps and leeward fullness.
-    let wind_az = asset_rand01(seed, 18u32) * std.f32.TAU
-    let (wind_sn, wind_cs) = std.f32.sin_cos(wind_az)
-    let h_start: f32 = 0.22
-    let h_span: f32 = 0.745
-
-    for w in 0u32..whorl_count {
-        let wf = w.to_f32() / (whorl_count - 1u32).to_f32()
-        let h_jitter = (asset_rand01(seed, 1000u32 + w * 17u32) - 0.5) * 0.018
-        let h_frac = std.f32.clamp(h_start + wf * h_span + h_jitter, h_start - 0.004, h_start + h_span)
-        let crown_t = std.f32.clamp((h_frac - h_start) / h_span, 0.0, 1.0)
-        let envelope = (1.0 - crown_t * 0.84) * (0.94 + 0.24 * std.f32.sin(crown_t * std.f32.PI))
-
-        let w_var = asset_mix_seed(seed, 1200u32 + w) % 2u32
-        let branches_in_whorl: u32 = if crown_t < 0.30 {
-            6u32 + w_var
-        } else if crown_t < 0.68 {
-            5u32 + w_var
-        } else {
-            4u32 + w_var
-        }
-        let whorl_twist = w.to_f32() * 2.3999632 + asset_rand_range(seed, 1300u32 + w, -0.28, 0.28)
-        let skipped_in_whorl: u32 = 0u32
-
-        for b in 0u32..branches_in_whorl {
-            let salt = 4000u32 + w * 197u32 + b * 41u32
-            let az = whorl_twist + (b.to_f32() / branches_in_whorl.to_f32()) * std.f32.TAU +
-                asset_rand_range(seed, salt + 1u32, -0.30, 0.30)
-            let (sn, cs) = std.f32.sin_cos(az)
-            let rad_dir = core.vec3(cs, 0.0, sn)
-            let wind_dot = cs * wind_cs + sn * wind_sn
-
-            // Intentional windward crown windows (at most 1-2 skips per mid-crown whorl).
-            if skipped_in_whorl < 2u32 && crown_t > 0.10 && crown_t < 0.88 {
-                let skip_prob = 0.09 + std.f32.max(0.0, -wind_dot) * 0.11
-                if asset_rand01(seed, salt + 2u32) < skip_prob {
-                    skipped_in_whorl += 1u32
-                    continue
-                }
-            }
-
-            let b_h_frac = std.f32.clamp(
-                h_frac + asset_rand_range(seed, salt + 3u32, -0.014, 0.014),
-                h_start - 0.008, 0.968,
-            )
-            let trunk_pt = trunk_centerline(b_h_frac, total_h, lean_x, lean_z, sway_x, sway_z)
-            let trunk_rad = std.f32.lerp(base_r, top_r, std.f32.sqrt(b_h_frac))
-            let bend_base_f = b_h_frac * b_h_frac
-            let bend_base = asset_frac_to_u8(bend_base_f)
-            let bend_mid = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.08, 0.0, 1.0))
-            let bend_tip = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.16, 0.0, 1.0))
-
-            let wind_len_mod = 1.0 + wind_dot * 0.12
-            let short_mod = if asset_rand01(seed, salt + 4u32) < 0.18 {
-                asset_rand_range(seed, salt + 5u32, 0.66, 0.84)
-            } else {
-                1.0
-            }
-            let b_len = std.f32.max(
-                0.42,
-                max_bough * envelope * asset_rand_range(seed, salt + 6u32, 0.82, 1.18) * wind_len_mod * short_mod,
-            )
-
-            // Catenary gravity droop across inner/mid bough transitioning to upturned sunlit outer tip.
-            let slope_y = std.f32.lerp(-0.28, 0.24, crown_t) + asset_rand_range(seed, salt + 7u32, -0.10, 0.10)
-            let cat_droop = b_len * std.f32.lerp(0.22, 0.06, crown_t)
-            let tip_upsweep = b_len * asset_rand_range(seed, salt + 8u32, 0.08, 0.18)
-            let side_drift = asset_rand_range(seed, salt + 9u32, -0.10, 0.10) * b_len
-            let lat_vec = core.vec3(-sn, 0.0, cs)
-
-            let b_p0 = core.vec3_add(trunk_pt, core.vec3_scale(rad_dir, trunk_rad * 0.62))
-            let b_p1 = core.vec3_add(b_p0, core.vec3(
-                rad_dir.x * b_len * 0.36 + lat_vec.x * side_drift * 0.35,
-                b_len * slope_y * 0.36 - cat_droop * 0.72,
-                rad_dir.z * b_len * 0.36 + lat_vec.z * side_drift * 0.35,
-            ))
-            let b_p2 = core.vec3_add(b_p0, core.vec3(
-                rad_dir.x * b_len * 0.72 + lat_vec.x * side_drift * 0.80,
-                b_len * slope_y * 0.72 - cat_droop * 0.88 + tip_upsweep * 0.22,
-                rad_dir.z * b_len * 0.72 + lat_vec.z * side_drift * 0.80,
-            ))
-            let b_p3 = core.vec3_add(b_p0, core.vec3(
-                rad_dir.x * b_len + lat_vec.x * side_drift,
-                b_len * slope_y * 0.92 - cat_droop * 0.32 + tip_upsweep,
-                rad_dir.z * b_len + lat_vec.z * side_drift,
-            ))
-
-            let limb_r = std.f32.max(0.015, b_len * 0.033)
-            let bark_t = asset_rand_range(seed, salt + 10u32, 0.22, 0.76)
-            let br = asset_f32_to_u8(std.f32.lerp(bark_dark.x, bark_light.x, bark_t))
-            let bg = asset_f32_to_u8(std.f32.lerp(bark_dark.y, bark_light.y, bark_t))
-            let bb = asset_f32_to_u8(std.f32.lerp(bark_dark.z, bark_light.z, bark_t))
-            let ao_b0 = asset_frac_to_u8(std.f32.clamp(0.24 + 0.24 * b_h_frac, 0.22, 0.76))
-            let ao_b2 = asset_frac_to_u8(std.f32.clamp(0.48 + 0.28 * b_h_frac, 0.40, 0.88))
-            let ao_b3 = asset_frac_to_u8(std.f32.clamp(0.64 + 0.26 * b_h_frac, 0.56, 0.95))
-
-            emit_tapered_bough_3seg(
-                mut out, b_p0, b_p1, b_p2, b_p3,
-                limb_r, limb_r * 0.62, limb_r * 0.32,
-                br, bg, bb, ao_b0, ao_b2, ao_b3, bend_base, bend_mid, bend_tip,
-            )
-
-            let vert_sun = 0.86 + 0.22 * b_h_frac
-            let fol_var = asset_rand_range(seed, salt + 11u32, -2.0, 2.0)
-            let ao_deep = std.f32.clamp(0.24 + 0.20 * b_h_frac, 0.24, 0.54)
-            let ao_mid = std.f32.clamp(0.52 + 0.24 * b_h_frac, 0.48, 0.82)
-            let ao_outer = std.f32.clamp(0.84 + 0.16 * b_h_frac, 0.82, 1.0)
-
-            // Secondary lateral sub-branches branching off the primary bough at +-35..55 deg.
-            let sub_pairs: u32 = if crown_t < 0.36 { 4u32 } else if crown_t < 0.72 { 3u32 } else { 2u32 }
-            for sp in 0u32..sub_pairs {
-                let sp_f = if sub_pairs == 1u32 { 0.5 } else { sp.to_f32() / (sub_pairs - 1u32).to_f32() }
-                let u_pair = std.f32.lerp(0.22, 0.82, sp_f)
-                let sub_env = std.f32.lerp(0.56, 0.28, sp_f)
-                for side_i in 0u32..2u32 {
-                    let side: f32 = if side_i == 0u32 { -1.0 } else { 1.0 }
-                    let s_salt = salt + 60u32 + sp * 29u32 + side_i * 13u32
-                    let u_sub = std.f32.clamp(u_pair + side * 0.025 + asset_rand_range(seed, s_salt, -0.02, 0.02), 0.16, 0.88)
-                    let sub_origin = bough_spline_point(b_p0, b_p1, b_p2, b_p3, u_sub)
-                    let sub_yaw = side * asset_rand_range(seed, s_salt + 1u32, 0.61, 0.96)
-                    let sub_pitch = slope_y * 0.65 - 0.14 * (1.0 - u_sub) + 0.10 * u_sub + asset_rand_range(seed, s_salt + 2u32, -0.08, 0.08)
-                    let sub_dir = spray_dir_from_branch(rad_dir, sub_yaw, sub_pitch)
-                    let sub_len = std.f32.max(0.22, b_len * sub_env * asset_rand_range(seed, s_salt + 3u32, 0.82, 1.16))
-                    let sub_tip = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len))
-                    let sub_bend = asset_frac_to_u8(std.f32.clamp(bend_base_f + 0.06 + 0.14 * u_sub, 0.0, 1.0))
-
-                    if crown_t < 0.72 {
-                        let sub_r = std.f32.max(0.009, limb_r * std.f32.lerp(0.46, 0.24, u_sub))
-                        emit_woody_limb(mut out, sub_origin, sub_tip, sub_tip, sub_r, sub_r * 0.45, false, br, bg, bb, ao_b0, ao_b3, bend_mid, sub_bend)
-                    }
-
-                    // 3 dense folded V-section needle-spray ribbons clothing each secondary sub-branch.
-                    let radial_sun = std.f32.clamp(u_sub * 0.78 + 0.22 * b_h_frac, 0.0, 1.0)
-                    let c_in = hero_fir_tint(
-                        (std.f32.lerp(35.0, 49.0, radial_sun) + fol_var) * vert_sun,
-                        (std.f32.lerp(55.0, 68.0, radial_sun) + fol_var) * vert_sun,
-                        (std.f32.lerp(38.0, 45.0, radial_sun) + fol_var * 0.5) * vert_sun,
-                    )
-                    let c_out = hero_fir_tint(
-                        (std.f32.lerp(47.0, 60.0, radial_sun) + fol_var) * vert_sun,
-                        (std.f32.lerp(66.0, 78.0, radial_sun) + fol_var) * vert_sun,
-                        (std.f32.lerp(44.0, 51.0, radial_sun) + fol_var * 0.5) * vert_sun,
-                    )
-                    let sub_ao0 = std.f32.lerp(ao_deep, ao_mid, u_sub)
-                    let sub_ao1 = std.f32.lerp(ao_mid, ao_outer, std.f32.clamp(u_sub + 0.25, 0.0, 1.0))
-                    let sub_horiz = safe_normalize_up(core.vec3(sub_dir.x, 0.0, sub_dir.z))
-                    let sub_mid_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.36))
-                    let sub_out_p = core.vec3_add(sub_origin, core.vec3_scale(sub_dir, sub_len * 0.64))
-
-                    let lat_len = std.f32.max(0.18, sub_len * asset_rand_range(seed, s_salt + 4u32, 0.54, 0.72))
-                    let lat_hw = std.f32.max(0.055, lat_len * asset_rand_range(seed, s_salt + 5u32, 0.34, 0.44))
-                    let roll_s = asset_rand_range(seed, s_salt + 6u32, 0.24, 0.48)
-                    let fl0 = std.f32.clamp(0.14 + 0.32 * u_sub, 0.12, 0.58)
-                    let fl1 = std.f32.clamp(0.56 + 0.42 * u_sub, 0.52, 0.98)
-
-                    emit_folded_spray(
-                        mut out, sub_mid_p,
-                        spray_dir_from_branch(sub_horiz, -asset_rand_range(seed, s_salt + 7u32, 0.50, 0.78), sub_pitch - 0.08),
-                        -roll_s, lat_len, lat_hw, lat_len * 0.16, lat_len * 0.10, lat_hw * 0.44,
-                        c_in.x, c_in.y, c_in.z, 0u32, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
-                    )
-                    emit_folded_spray(
-                        mut out, sub_mid_p,
-                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 8u32, 0.50, 0.78), sub_pitch - 0.06),
-                        roll_s, lat_len * asset_rand_range(seed, s_salt + 9u32, 0.90, 1.10), lat_hw,
-                        lat_len * 0.16, lat_len * 0.12, lat_hw * 0.44,
-                        c_in.x, c_in.y, c_in.z, 0u32, sub_ao0, sub_ao1, sub_bend, fl0, fl1,
-                    )
-
-                    let tip_len = std.f32.max(0.20, sub_len * asset_rand_range(seed, s_salt + 10u32, 0.62, 0.80))
-                    let tip_hw = std.f32.max(0.058, tip_len * asset_rand_range(seed, s_salt + 11u32, 0.32, 0.42))
-                    emit_folded_spray(
-                        mut out, sub_out_p,
-                        spray_dir_from_branch(sub_horiz, asset_rand_range(seed, s_salt + 12u32, -0.16, 0.16), sub_pitch + 0.14),
-                        asset_rand_range(seed, s_salt + 13u32, -0.22, 0.22), tip_len, tip_hw,
-                        tip_len * 0.12, tip_len * 0.22, tip_hw * 0.46,
-                        c_out.x, c_out.y, c_out.z, 0u32, sub_ao1 * 0.92, ao_outer, sub_bend, fl0 + 0.16, 1.0,
-                    )
-                }
-            }
-
-            // 3 spine sprays clothing the primary bough (deep inner shade -> mid tuft -> sunlit leader).
-            let c_spine_in = hero_fir_tint((34.0 + fol_var) * vert_sun, (54.0 + fol_var) * vert_sun, (37.0 + fol_var * 0.4) * vert_sun)
-            let c_spine_mid = hero_fir_tint((48.0 + fol_var) * vert_sun, (68.0 + fol_var) * vert_sun, (44.0 + fol_var * 0.4) * vert_sun)
-            let c_spine_tip = hero_fir_tint((59.0 + fol_var) * vert_sun, (78.0 + fol_var) * vert_sun, (51.0 + fol_var * 0.4) * vert_sun)
-
-            let sp_in_len = std.f32.max(0.24, b_len * 0.34)
-            emit_folded_spray(
-                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.18),
-                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 20u32, -0.20, 0.20), slope_y * 0.6 - 0.16),
-                asset_rand_range(seed, salt + 21u32, -0.26, 0.26), sp_in_len, sp_in_len * 0.38,
-                sp_in_len * 0.18, sp_in_len * 0.06, sp_in_len * 0.16,
-                c_spine_in.x, c_spine_in.y, c_spine_in.z, 0u32, ao_deep, ao_mid * 0.85, bend_base, 0.12, 0.50,
-            )
-            let sp_mid_len = std.f32.max(0.26, b_len * 0.38)
-            emit_folded_spray(
-                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.50),
-                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 22u32, -0.18, 0.18), slope_y * 0.5 + 0.04),
-                asset_rand_range(seed, salt + 23u32, -0.24, 0.24), sp_mid_len, sp_mid_len * 0.36,
-                sp_mid_len * 0.15, sp_mid_len * 0.16, sp_mid_len * 0.16,
-                c_spine_mid.x, c_spine_mid.y, c_spine_mid.z, 0u32, ao_mid * 0.88, ao_outer * 0.94, bend_mid, 0.26, 0.78,
-            )
-            let sp_tip_len = std.f32.max(0.26, b_len * 0.42)
-            emit_folded_spray(
-                mut out, bough_spline_point(b_p0, b_p1, b_p2, b_p3, 0.82),
-                spray_dir_from_branch(rad_dir, asset_rand_range(seed, salt + 24u32, -0.14, 0.14), slope_y * 0.4 + 0.20),
-                asset_rand_range(seed, salt + 25u32, -0.20, 0.20), sp_tip_len, sp_tip_len * 0.34,
-                sp_tip_len * 0.12, sp_tip_len * 0.24, sp_tip_len * 0.15,
-                c_spine_tip.x, c_spine_tip.y, c_spine_tip.z, 0u32, ao_mid, ao_outer, bend_tip, 0.44, 1.0,
-            )
-        }
-    }
-
-    // 4-tier feathery sunlit crown apex leader.
-    let apex_h: [f32; 4] = [0.944, 0.966, 0.984, 0.996]
-    let apex_n: [u32; 4] = [7u32, 6u32, 5u32, 4u32]
-    let apex_tilt: [f32; 4] = [0.74, 0.54, 0.36, 0.20]
-    let apex_len: [f32; 4] = [0.98, 0.82, 0.66, 0.50]
-    for t_idx in 0u64..4u64 {
-        let origin = trunk_centerline(apex_h[t_idx], total_h, lean_x, lean_z, sway_x, sway_z)
-        let n_sprays = apex_n[t_idx]
-        let tilt = apex_tilt[t_idx]
-        let base_l = apex_len[t_idx] * (total_h / 16.8)
-        for c in 0u32..n_sprays {
-            let salt = 9500u32 + t_idx.to_u32() * 64u32 + c * 9u32
-            let ang = (c.to_f32() / n_sprays.to_f32()) * std.f32.TAU + t_idx.to_f32() * 0.86 +
-                asset_rand_range(seed, salt, -0.22, 0.22)
+    let ring_r: [f32; 3] = [0.38, 0.74, 1.00]
+    let ring_h: [f32; 3] = [0.84, 0.42, -0.08]
+    for ring in 0u32..3u32 {
+        let rf = ring_r[ring.to_u64()]
+        let hf = ring_h[ring.to_u64()]
+        for s in 0u32..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
             let (sn, cs) = std.f32.sin_cos(ang)
-            let fl = base_l * asset_rand_range(seed, salt + 1u32, 0.86, 1.16)
-            let apex_t = asset_rand_range(seed, salt + 2u32, 0.55, 1.0)
-            let col = hero_fir_tint(
-                std.f32.lerp(48.0, 60.0, apex_t),
-                std.f32.lerp(68.0, 79.0, apex_t),
-                std.f32.lerp(44.0, 52.0, apex_t),
-            )
-            emit_folded_spray(
-                mut out, origin, core.vec3_normalize(core.vec3(cs * tilt, 1.0, sn * tilt)),
-                asset_rand_range(seed, salt + 3u32, -0.22, 0.22),
-                fl, fl * 0.40, fl * 0.08, fl * 0.16, fl * 0.18,
-                col.x, col.y, col.z, 0u32, 0.62 + 0.10 * t_idx.to_f32(), 1.0, 255u8, 0.52, 1.0,
+            let lobe = 1.0 + 0.16 * std.f32.cos(ang * 3.0 + phase1)
+            let lx = cs * rad_w * rf * lobe
+            let lz = sn * rad_d * rf * lobe
+            let px = center.x + right.x * lx + fwd.x * lz
+            let pz = center.z + right.z * lx + fwd.z * lz
+            let hump = 0.84 + 0.30 * value_noise_3d(px * 9.0 + 1.3, ring.to_f32() * 1.5, pz * 9.0 - 2.1, moss_seed)
+            let py = center.y + height * hf * (if ring == 2u32 { 1.0 } else { hump })
+            let sun_t = std.f32.clamp(0.18 + 0.56 * std.f32.max(0.0, hf) + 0.24 * (hump - 0.84) * 2.8, 0.0, 1.0)
+            let ao = std.f32.clamp(0.24 + 0.64 * std.f32.max(0.0, hf), 0.22, 0.94)
+            push_vert(
+                mut out,
+                core.vec3(px, py, pz),
+                core.vec3(0.0, 1.0, 0.0),
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(46.0, 98.0, sun_t)),
+                    asset_f32_to_u8(std.f32.lerp(59.0, 110.0, sun_t)),
+                    asset_f32_to_u8(std.f32.lerp(27.0, 51.0, sun_t)),
+                    asset_frac_to_u8(ao),
+                ),
+                mw_moss,
             )
         }
     }
+
+    let r0 = apex_idx + 1u32
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        push_tri(mut out, apex_idx, r0 + next, r0 + s)
+    }
+    for ring in 0u32..2u32 {
+        let ra = r0 + ring * segs
+        let rb = ra + segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, ra + s, ra + next, rb + s)
+            push_tri(mut out, ra + next, rb + next, rb + s)
+        }
+    }
+    recompute_smooth_normals(mut out, v_start, out.positions.len(), i_start, out.indices.len())
+}
+
+/// M11 Weathered old-growth conifer stump (~680-720 tris, 0.7-1.2m tall, 0.55-0.85m radius)
+/// with 5-7 flared gnarled root buttresses, jagged splintered rim + slightly cupped ring-shaded
+/// heartwood top (`MAT_BARK`), and an organic mossy cap (`MAT_MOSS`, `sub = 0`) clinging to the
+/// upper north-facing rim and root crevices (`bend = 0, flutter = 0`).
+pub fn gen_mossy_stump(seed: u32) -> RawMesh {
+    let segs: u32 = 24u32
+    let rings: u32 = 9u32
+    let total_h = asset_rand_range(seed, 1u32, 0.74, 1.16)
+    let body_r = asset_rand_range(seed, 2u32, 0.44, 0.56)
+    let buttress_lobes: f32 = 5.0 + std.f32.floor(asset_rand01(seed, 3u32) * 3.0)
+    let buttress_phase = asset_rand01(seed, 4u32) * std.f32.TAU
+    let furrow_phase = asset_rand01(seed, 5u32) * std.f32.TAU
+    let splinter_phase = asset_rand01(seed, 6u32) * std.f32.TAU
+    let bark_seed = asset_mix_seed(seed, 17u32)
+    let moss_seed = asset_mix_seed(seed, 31u32)
+    let bark_dark = core.vec3(38.0, 30.0, 25.0)
+    let bark_light = core.vec3(84.0, 64.0, 48.0)
+
+    let out = raw_mesh_new(460u64, 2400u64, false)
+    let rim_pts: Vec<core.Vec3> = Vec.with_capacity(segs.to_u64())
+    let rim_rads: Vec<f32> = Vec.with_capacity(segs.to_u64())
+    let rim_heights: Vec<f32> = Vec.with_capacity(segs.to_u64())
+
+    // Precompute jagged splintered rim heights per radial segment.
+    for s in 0u32..segs {
+        let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+        let macro_wave = 0.08 * std.f32.sin(ang * 2.0 + splinter_phase) + 0.05 * std.f32.cos(ang * 3.0 - splinter_phase)
+        let tooth = (if (s % 2u32) == 0u32 { 1.0 } else { -0.7 }) * asset_rand_range(seed, 90u32 + s, 0.02, 0.075)
+        let peak_boost = if asset_rand01(seed, 140u32 + s) > 0.84 {
+            asset_rand_range(seed, 170u32 + s, 0.06, 0.15)
+        } else {
+            0.0
+        }
+        rim_heights.push(std.f32.max(total_h * 0.72, total_h * (1.0 + macro_wave) + tooth + peak_boost))
+    }
+
+    // 1. Furrowed barrel with 5-7 flared gnarled root buttresses (384 tris).
+    let barrel_v_start = out.positions.len()
+    let barrel_i_start = out.indices.len()
+    for ring in 0u32..rings {
+        let rf = ring.to_f32() / (rings - 1u32).to_f32()
+        let root_env = 1.0 - geom_smoothstep(0.0, 0.58, rf)
+        let root_flare = root_env * root_env * 0.58
+        let taper = std.f32.lerp(1.06, 0.88, rf)
+        for s in 0u32..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let flute_raw = 0.5 + 0.5 * std.f32.cos(ang * buttress_lobes + buttress_phase)
+            let flute = flute_raw * flute_raw
+            let furrow = 0.055 * std.f32.cos(ang * 12.0 + rf * 2.8 + furrow_phase) +
+                0.028 * std.f32.cos(ang * 24.0 - rf * 4.2 + furrow_phase * 1.5)
+            let gnarl = (value_noise_3d(cs * 2.8 + 1.1, rf * 4.5, sn * 2.8 - 2.3, bark_seed) - 0.5) * 0.11
+            let rad = body_r * taper * (1.0 + root_flare * (0.28 + 1.08 * flute) + furrow + gnarl)
+            let y_top = rim_heights[s.to_u64()]
+            let y_pos = if ring == 0u32 { -0.10 } else { std.f32.lerp(0.0, y_top, rf) }
+            let p = core.vec3(cs * rad, y_pos, sn * rad)
+            push_vert(mut out, p, core.vec3(cs, 0.0, sn), 0u32, 0u32)
+            if ring == rings - 1u32 {
+                rim_pts.push(p)
+                rim_rads.push(rad)
+            }
+        }
+    }
+    let barrel_base = barrel_v_start.to_u32()
+    for ring in 0u32..(rings - 1u32) {
+        let r0 = barrel_base + ring * segs
+        let r1 = r0 + segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, r0 + s, r1 + s, r0 + next)
+            push_tri(mut out, r0 + next, r1 + s, r1 + next)
+        }
+    }
+    let barrel_v_end = out.positions.len()
+    recompute_smooth_normals(mut out, barrel_v_start, barrel_v_end, barrel_i_start, out.indices.len())
+
+    // Shade barrel with wet bark ridges, crevice AO, and creeping north-side/root-crevice moss.
+    for ring in 0u32..rings {
+        let rf = ring.to_f32() / (rings - 1u32).to_f32()
+        for s in 0u32..segs {
+            let vi = barrel_v_start + (ring * segs + s).to_u64()
+            let p = out.positions[vi]
+            let n = out.normals[vi]
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let flute = 0.5 + 0.5 * std.f32.cos(ang * buttress_lobes + buttress_phase)
+            let b_n = value_noise_3d(p.x * 3.4, p.y * 5.2, p.z * 3.4, bark_seed)
+            let m_n = value_noise_3d(p.x * 3.2 + 2.4, p.y * 3.6, p.z * 3.2 - 1.9, moss_seed)
+
+            let north_bias = std.f32.max(0.0, -n.z)
+            let crevice_moss = (1.0 - flute) * (1.0 - geom_smoothstep(0.18, 0.56, rf))
+            let upper_north_moss = north_bias * geom_smoothstep(0.45, 0.88, rf)
+            let moss_mask = upper_north_moss * 0.72 + crevice_moss * 0.62 + m_n * 0.42
+            let moss_t = geom_smoothstep(0.56, 0.74, moss_mask)
+
+            let ridge_t = std.f32.clamp(0.16 + 0.36 * flute + 0.36 * b_n + 0.14 * rf, 0.0, 1.0)
+            let br = std.f32.lerp(bark_dark.x, bark_light.x, ridge_t)
+            let bg = std.f32.lerp(bark_dark.y, bark_light.y, ridge_t)
+            let bb = std.f32.lerp(bark_dark.z, bark_light.z, ridge_t)
+            let m_sun = std.f32.clamp(m_n * 0.62 + rf * 0.38, 0.0, 1.0)
+            let mr = std.f32.lerp(46.0, 98.0, m_sun)
+            let mg = std.f32.lerp(58.0, 110.0, m_sun)
+            let mb = std.f32.lerp(27.0, 52.0, m_sun)
+
+            let ao = std.f32.clamp(
+                (0.22 + 0.72 * geom_smoothstep(0.0, 0.52, rf)) * (0.66 + 0.34 * flute),
+                0.20, 0.94,
+            )
+            out.tint_ao[vi] = core.pack_tint_ao(
+                asset_f32_to_u8(std.f32.lerp(br, mr, moss_t)),
+                asset_f32_to_u8(std.f32.lerp(bg, mg, moss_t)),
+                asset_f32_to_u8(std.f32.lerp(bb, mb, moss_t)),
+                asset_frac_to_u8(ao),
+            )
+            out.material_wind[vi] = core.pack_material_wind(
+                if moss_t >= 0.5 { core.MAT_MOSS } else { core.MAT_BARK },
+                0u32, 0u8, 0u8,
+            )
+        }
+    }
+
+    // 2. Slightly cupped, concentric growth-ring shaded top (3 rings + center = 120 tris).
+    let top_v_start = out.positions.len()
+    let top_i_start = out.indices.len()
+    let bark_mw = core.pack_material_wind(core.MAT_BARK, 0u32, 0u8, 0u8)
+    let mean_rim_y: f32 = 0.0
+    for s in 0u32..segs {
+        mean_rim_y += rim_pts[s.to_u64()].y
+    }
+    mean_rim_y = mean_rim_y / segs.to_f32()
+    let cup_depth = asset_rand_range(seed, 22u32, 0.065, 0.105)
+
+    // Outer top ring matching barrel rim seamlessly.
+    for s in 0u32..segs {
+        let rp = rim_pts[s.to_u64()]
+        let tone = asset_rand_range(seed, 300u32 + s, 0.72, 1.0)
+        push_vert(
+            mut out, rp, core.vec3(0.0, 1.0, 0.0),
+            core.pack_tint_ao(
+                asset_f32_to_u8(std.f32.lerp(74.0, 96.0, tone)),
+                asset_f32_to_u8(std.f32.lerp(58.0, 76.0, tone)),
+                asset_f32_to_u8(std.f32.lerp(43.0, 56.0, tone)),
+                214u8,
+            ),
+            bark_mw,
+        )
+    }
+    // Sapwood ring (r = 0.66).
+    for s in 0u32..segs {
+        let rp = rim_pts[s.to_u64()]
+        let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+        let ring_band = 0.5 + 0.5 * std.f32.sin(ang * 5.0 + 1.2)
+        let y = std.f32.lerp(mean_rim_y, rp.y, 0.45) - cup_depth * 0.34
+        push_vert(
+            mut out, core.vec3(rp.x * 0.66, y, rp.z * 0.66), core.vec3(0.0, 1.0, 0.0),
+            core.pack_tint_ao(
+                asset_f32_to_u8(std.f32.lerp(82.0, 100.0, ring_band)),
+                asset_f32_to_u8(std.f32.lerp(64.0, 79.0, ring_band)),
+                asset_f32_to_u8(std.f32.lerp(47.0, 58.0, ring_band)),
+                192u8,
+            ),
+            bark_mw,
+        )
+    }
+    // Heartwood ring (r = 0.32).
+    for s in 0u32..segs {
+        let rp = rim_pts[s.to_u64()]
+        let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+        let check_crack = 0.5 + 0.5 * std.f32.cos(ang * 7.0 - 0.8)
+        let y = std.f32.lerp(mean_rim_y, rp.y, 0.16) - cup_depth * 0.76
+        push_vert(
+            mut out, core.vec3(rp.x * 0.32, y, rp.z * 0.32), core.vec3(0.0, 1.0, 0.0),
+            core.pack_tint_ao(
+                asset_f32_to_u8(std.f32.lerp(58.0, 74.0, check_crack)),
+                asset_f32_to_u8(std.f32.lerp(45.0, 57.0, check_crack)),
+                asset_f32_to_u8(std.f32.lerp(34.0, 43.0, check_crack)),
+                156u8,
+            ),
+            bark_mw,
+        )
+    }
+    // Cupped dark pith center.
+    let ctr_idx = out.positions.len().to_u32()
+    push_vert(
+        mut out,
+        core.vec3(0.0, mean_rim_y - cup_depth, 0.0),
+        core.vec3(0.0, 1.0, 0.0),
+        core.pack_tint_ao(52u8, 40u8, 31u8, 118u8),
+        bark_mw,
+    )
+
+    let t_r0 = top_v_start.to_u32()
+    let t_r1 = t_r0 + segs
+    let t_r2 = t_r1 + segs
+    for s in 0u32..segs {
+        let next = (s + 1u32) % segs
+        // CCW around +Y: next -> cur -> inner (since ang increases clockwise from +Y).
+        push_tri(mut out, t_r0 + next, t_r0 + s, t_r1 + s)
+        push_tri(mut out, t_r0 + next, t_r1 + s, t_r1 + next)
+        push_tri(mut out, t_r1 + next, t_r1 + s, t_r2 + s)
+        push_tri(mut out, t_r1 + next, t_r2 + s, t_r2 + next)
+        push_tri(mut out, ctr_idx, t_r2 + next, t_r2 + s)
+    }
+    recompute_smooth_normals(mut out, top_v_start, out.positions.len(), top_i_start, out.indices.len())
+
+    // 3. Organic velvet mossy cap draping over the north-facing (-Z) upper rim (96 tris).
+    let cap_u_segs: u32 = 12u32
+    let cap_v_segs: u32 = 4u32
+    let cap_v_verts: u32 = cap_v_segs + 1u32
+    let north_ang: f32 = -std.f32.HALF_PI + asset_rand_range(seed, 40u32, -0.22, 0.22)
+    let cap_half_span: f32 = asset_rand_range(seed, 41u32, 1.35, 1.72)
+    let cap_v_start = out.positions.len()
+    let cap_i_start = out.indices.len()
+    let mw_moss = core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8)
+
+    for u in 0u32..=cap_u_segs {
+        let uf = u.to_f32() / cap_u_segs.to_f32()
+        let arc_env = std.f32.sin(uf * std.f32.PI)
+        let ang = north_ang + (uf - 0.5) * 2.0 * cap_half_span
+        let (sn, cs) = std.f32.sin_cos(ang)
+
+        // Interpolate the stump's rim radius and height at azimuth `ang`.
+        let wrap_ang = ang - std.f32.floor(ang / std.f32.TAU) * std.f32.TAU
+        let seg_f = (wrap_ang / std.f32.TAU) * segs.to_f32()
+        let s0 = std.f32.floor(seg_f).to_u32() % segs
+        let s1 = (s0 + 1u32) % segs
+        let frac = seg_f - std.f32.floor(seg_f)
+        let r_rim = std.f32.lerp(rim_rads[s0.to_u64()], rim_rads[s1.to_u64()], frac)
+        let h_rim = std.f32.lerp(rim_heights[s0.to_u64()], rim_heights[s1.to_u64()], frac)
+        let drip_depth = total_h * (0.18 + 0.24 * arc_env) * asset_rand_range(seed, 500u32 + u, 0.78, 1.24)
+        let puff = (0.042 + 0.036 * arc_env) * (0.76 + 0.48 * value_noise_3d(cs * 4.2 + 2.0, uf * 5.0, sn * 4.2 - 1.5, moss_seed))
+
+        // 5 profile stations: inner tucked lip -> inner crest -> outer rim crest -> flank bulge -> tucked hem.
+        let r_prof: [f32; 5] = [r_rim * 0.54, r_rim * 0.78, r_rim + puff * 0.65, r_rim + puff * 0.85, r_rim - 0.015]
+        let y_prof: [f32; 5] = [
+            std.f32.lerp(mean_rim_y - cup_depth * 0.48, h_rim, 0.35) - 0.018,
+            std.f32.lerp(mean_rim_y - cup_depth * 0.20, h_rim, 0.72) + puff * 0.92,
+            h_rim + puff * 0.85,
+            h_rim - drip_depth * 0.56,
+            h_rim - drip_depth,
+        ]
+        for v in 0u32..cap_v_verts {
+            let vi = v.to_u64()
+            let edge_tuck = if u == 0u32 || u == cap_u_segs { 0.022 } else { 0.0 }
+            let rr = std.f32.max(0.10, r_prof[vi] - edge_tuck)
+            let py = y_prof[vi] - edge_tuck * 0.8
+            let p = core.vec3(cs * rr, py, sn * rr)
+            let sun_n = value_noise_3d(p.x * 6.5 + 1.0, p.y * 6.5, p.z * 6.5 - 2.0, moss_seed ^ 0x5A5Au32)
+            let crest_t: f32 = if v == 1u32 || v == 2u32 { 0.86 } else if v == 3u32 { 0.54 } else { 0.24 }
+            let m_sun = std.f32.clamp(crest_t * 0.65 + sun_n * 0.35, 0.0, 1.0)
+            let ao = std.f32.clamp(0.32 + 0.62 * crest_t * (0.55 + 0.45 * arc_env), 0.26, 0.96)
+            push_vert(
+                mut out, p, core.vec3(0.0, 1.0, 0.0),
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(45.0, 102.0, m_sun)),
+                    asset_f32_to_u8(std.f32.lerp(58.0, 113.0, m_sun)),
+                    asset_f32_to_u8(std.f32.lerp(27.0, 53.0, m_sun)),
+                    asset_frac_to_u8(ao),
+                ),
+                mw_moss,
+            )
+        }
+    }
+    let cap_base = cap_v_start.to_u32()
+    for u in 0u32..cap_u_segs {
+        let ru0 = cap_base + u * cap_v_verts
+        let ru1 = ru0 + cap_v_verts
+        for v in 0u32..cap_v_segs {
+            push_tri(mut out, ru0 + v, ru1 + v, ru0 + v + 1u32)
+            push_tri(mut out, ru1 + v, ru1 + v + 1u32, ru0 + v + 1u32)
+        }
+    }
+    recompute_smooth_normals(mut out, cap_v_start, out.positions.len(), cap_i_start, out.indices.len())
+
+    // 4. 2-3 bumpy moss pillows nestled in the shaded crevices between flared root buttresses (80-120 tris).
+    let cushion_count: u32 = 2u32 + (asset_mix_seed(seed, 60u32) % 2u32)
+    let lobes_u32 = buttress_lobes.to_u32()
+    for c in 0u32..cushion_count {
+        let c_salt = 620u32 + c * 43u32
+        let slot = (c * 2u32 + (asset_mix_seed(seed, 61u32) % lobes_u32)) % lobes_u32
+        // Midpoint between two buttress crests where cos(ang * lobes + phase) == -1.
+        let crev_ang = ((slot.to_f32() + 0.5) * std.f32.TAU - buttress_phase) / buttress_lobes
+        let (sn, cs) = std.f32.sin_cos(crev_ang)
+        let dist = body_r * asset_rand_range(seed, c_salt + 1u32, 0.94, 1.12)
+        let ctr = core.vec3(cs * dist, asset_rand_range(seed, c_salt + 2u32, 0.01, 0.06), sn * dist)
+        let rw = body_r * asset_rand_range(seed, c_salt + 3u32, 0.34, 0.46)
+        let rd = body_r * asset_rand_range(seed, c_salt + 4u32, 0.28, 0.40)
+        let ch = asset_rand_range(seed, c_salt + 5u32, 0.14, 0.24)
+        emit_stump_moss_cushion(mut out, seed, c_salt + 10u32, ctr, core.vec3(cs, 0.0, sn), rw, rd, ch)
+    }
+    out
+}
+
+/// Emits one miniature sprouting sword-fern frond (34 tris: 8 rachis + 24 pinnae + 2 apex tip)
+/// growing from `origin` on a mossy nurse log (`MAT_FERN`, `sub = 0`, progressive wind).
+priv fn emit_mini_fern_frond(
+    mut out: RawMesh,
+    seed: u32,
+    salt: u32,
+    origin: core.Vec3,
+    az: f32,
+    reach: f32,
+    peak_h: f32,
+) {
+    let (sn, cs) = std.f32.sin_cos(az)
+    let rad_dir = core.vec3(cs, 0.0, sn)
+    let right = core.vec3(-sn, 0.0, cs)
+    let arch_drop = asset_rand_range(seed, salt + 1u32, 1.52, 2.02)
+    let curl = asset_rand_range(seed, salt + 2u32, -0.14, 0.14)
+    let twist_max = asset_rand_range(seed, salt + 3u32, -0.26, 0.26)
+    let max_pinna = reach * asset_rand_range(seed, salt + 4u32, 0.20, 0.26)
+    let tone_var = asset_rand_range(seed, salt + 5u32, 0.92, 1.08)
+
+    let spine: Vec<core.Vec3> = Vec.with_capacity(5)
+    for s in 0u32..5u32 {
+        let pt_local = fern_spine_point(rad_dir, right, reach, peak_h, arch_drop, curl, s.to_f32() / 4.0)
+        spine.push(core.vec3_add(origin, core.vec3(pt_local.x, pt_local.y - 0.02, pt_local.z)))
+    }
+
+    // Central rachis ribbon (4 segments = 8 tris).
+    let stem_base_v = out.positions.len().to_u32()
+    for s in 0u32..5u32 {
+        let t = s.to_f32() / 4.0
+        let p_s = spine[s.to_u64()]
+        let tan_v = if s < 4u32 { core.vec3_sub(spine[(s + 1u32).to_u64()], p_s) } else { core.vec3_sub(p_s, spine[(s - 1u32).to_u64()]) }
+        let (l_right, l_up, _) = rolled_frame(tan_v, twist_max * t)
+        let stem_hw = std.f32.lerp(0.010, 0.003, t)
+        let ao_s = std.f32.clamp(0.32 + 0.68 * geom_smoothstep(0.0, 0.78, t), 0.28, 1.0)
+        let sr = std.f32.clamp(std.f32.lerp(36.0, 74.0, t) * tone_var, 34.0, 86.0)
+        let sg = std.f32.clamp(std.f32.lerp(58.0, 100.0, t) * tone_var, 54.0, 108.0)
+        let sb = std.f32.clamp(std.f32.lerp(28.0, 44.0, t) * tone_var, 26.0, 49.0)
+        let tint = core.pack_tint_ao(asset_f32_to_u8(sr), asset_f32_to_u8(sg), asset_f32_to_u8(sb), asset_frac_to_u8(ao_s))
+        let mw = core.pack_material_wind(core.MAT_FERN, 0u32, asset_frac_to_u8(t * t * 0.72), asset_frac_to_u8(std.f32.clamp(0.10 + 0.90 * t * t, 0.0, 1.0)))
+        push_vert(mut out, core.vec3_sub(p_s, core.vec3_scale(l_right, stem_hw)), l_up, tint, mw)
+        push_vert(mut out, core.vec3_add(p_s, core.vec3_scale(l_right, stem_hw)), l_up, tint, mw)
+    }
+    for s in 0u32..4u32 {
+        let r0 = stem_base_v + s * 2u32
+        push_tri(mut out, r0, r0 + 2u32, r0 + 1u32)
+        push_tri(mut out, r0 + 1u32, r0 + 2u32, r0 + 3u32)
+    }
+
+    // 6 pairs of miniature sword-fern pinnae (24 tris).
+    for p_idx in 0u32..6u32 {
+        let u = 0.14 + (p_idx.to_f32() / 5.4) * 0.76
+        let seg_f = u * 4.0
+        let seg_i = std.f32.floor(seg_f).to_u32()
+        let seg = if seg_i > 3u32 { 3u32 } else { seg_i }
+        let pa = spine[seg.to_u64()]
+        let seg_vec = core.vec3_sub(spine[(seg + 1u32).to_u64()], pa)
+        let seg_len = core.vec3_len(seg_vec)
+        let (l_right, l_up, l_fwd) = rolled_frame(seg_vec, twist_max * u)
+
+        let p_stem = core.vec3_add(pa, core.vec3_scale(seg_vec, seg_f - seg.to_f32()))
+        let env = std.f32.sin(std.f32.clamp(u * std.f32.PI, 0.22, std.f32.PI - 0.18))
+        let pinna_len = max_pinna * (0.38 + 0.80 * env)
+        let pw = std.f32.max(0.012, seg_len * 0.22 * (0.68 + 0.32 * env))
+        let cup = pinna_len * 0.16
+        let ao_r = std.f32.clamp(0.32 + 0.62 * u, 0.28, 0.94)
+        let r_root = std.f32.clamp(std.f32.lerp(36.0, 74.0, u) * tone_var, 34.0, 86.0)
+        let g_root = std.f32.clamp(std.f32.lerp(60.0, 102.0, u) * tone_var, 56.0, 108.0)
+        let b_root = std.f32.clamp(std.f32.lerp(29.0, 46.0, u) * tone_var, 27.0, 49.0)
+        let t_root = core.pack_tint_ao(asset_f32_to_u8(r_root), asset_f32_to_u8(g_root), asset_f32_to_u8(b_root), asset_frac_to_u8(ao_r))
+        let t_tip = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.clamp(r_root + 8.0, 38.0, 92.0)),
+            asset_f32_to_u8(std.f32.clamp(g_root + 7.0, 62.0, 110.0)),
+            asset_f32_to_u8(std.f32.clamp(b_root + 3.0, 29.0, 50.0)),
+            asset_frac_to_u8(std.f32.clamp(ao_r + 0.14, 0.34, 1.0)),
+        )
+        let mw_r = core.pack_material_wind(core.MAT_FERN, 0u32, asset_frac_to_u8(u * u * 0.68), asset_frac_to_u8(std.f32.clamp(0.14 + 0.80 * u * u, 0.0, 1.0)))
+        let mw_t = core.pack_material_wind(core.MAT_FERN, 0u32, asset_frac_to_u8(u * u * 0.78), asset_frac_to_u8(std.f32.clamp(0.26 + 0.74 * u, 0.0, 1.0)))
+        let p_b0 = core.vec3_sub(p_stem, core.vec3_scale(l_fwd, pw * 0.45))
+        let p_b1 = core.vec3_add(p_stem, core.vec3_scale(l_fwd, pw * 0.45))
+        emit_fern_pinna(mut out, p_stem, p_b0, p_b1, l_right, l_up, l_fwd, -1.0, pinna_len, pw, cup, t_root, t_tip, mw_r, mw_t)
+        emit_fern_pinna(mut out, p_stem, p_b0, p_b1, l_right, l_up, l_fwd, 1.0, pinna_len, pw, cup, t_root, t_tip, mw_r, mw_t)
+    }
+
+    // Terminal apex tip (2 tris).
+    let p_a = spine[3u64]
+    let p_tip = spine[4u64]
+    let tip_vec = core.vec3_sub(p_tip, p_a)
+    let (t_right, t_up, _) = rolled_frame(tip_vec, twist_max)
+    let tip_w = max_pinna * 0.16
+    let p_mid_tip = core.vec3_add(p_a, core.vec3_scale(tip_vec, 0.32))
+    let tint_end = core.pack_tint_ao(
+        asset_f32_to_u8(std.f32.clamp(80.0 * tone_var, 68.0, 92.0)),
+        asset_f32_to_u8(std.f32.clamp(106.0 * tone_var, 88.0, 110.0)),
+        asset_f32_to_u8(std.f32.clamp(47.0 * tone_var, 38.0, 50.0)),
+        255u8,
+    )
+    let mw_tb = core.pack_material_wind(core.MAT_FERN, 0u32, 152u8, 210u8)
+    let mw_te = core.pack_material_wind(core.MAT_FERN, 0u32, 214u8, 255u8)
+    let vt = out.positions.len().to_u32()
+    push_vert(mut out, p_a, t_up, tint_end, mw_tb)
+    push_vert(mut out, core.vec3_sub(p_mid_tip, core.vec3_scale(t_right, tip_w)), t_up, tint_end, mw_te)
+    push_vert(mut out, core.vec3_add(p_mid_tip, core.vec3_scale(t_right, tip_w)), t_up, tint_end, mw_te)
+    push_vert(mut out, p_tip, t_up, tint_end, mw_te)
+    push_tri(mut out, vt, vt + 1u32, vt + 3u32)
+    push_tri(mut out, vt, vt + 3u32, vt + 2u32)
+}
+
+/// Emits one tiny sprouting Blue Spruce sapling (~113 tris: 9-tri woody stem + 13 folded
+/// needle sprays in `MAT_FOLIAGE`, `sub = 1`) growing atop a mossy nurse log.
+priv fn emit_tiny_spruce_sapling(
+    mut out: RawMesh,
+    seed: u32,
+    salt: u32,
+    origin: core.Vec3,
+    sap_h: f32,
+) {
+    let lean_x = asset_rand_range(seed, salt + 1u32, -0.06, 0.06)
+    let lean_z = asset_rand_range(seed, salt + 2u32, -0.06, 0.06)
+    let p_base = core.vec3(origin.x, origin.y - 0.025, origin.z)
+    let p_mid = core.vec3(origin.x + lean_x * 0.45, origin.y + sap_h * 0.50, origin.z + lean_z * 0.45)
+    let p_tip = core.vec3(origin.x + lean_x, origin.y + sap_h, origin.z + lean_z)
+    let stem_r = std.f32.max(0.012, sap_h * 0.024)
+    emit_woody_limb(mut out, p_base, p_mid, p_tip, stem_r, stem_r * 0.52, true, 64u8, 49u8, 37u8, 86u8, 198u8, 18u8, 118u8)
+
+    let az0 = asset_rand01(seed, salt + 3u32) * std.f32.TAU
+    let tier_h: [f32; 3] = [0.30, 0.56, 0.78]
+    let tier_n: [u32; 3] = [4u32, 3u32, 3u32]
+    let tier_len: [f32; 3] = [0.32, 0.25, 0.18]
+
+    for t in 0u64..3u64 {
+        let hf = tier_h[t]
+        let pt = core.vec3(
+            origin.x + lean_x * hf,
+            origin.y + sap_h * hf,
+            origin.z + lean_z * hf,
+        )
+        let n_sp = tier_n[t]
+        let base_l = sap_h * tier_len[t]
+        let bend_u8 = asset_frac_to_u8(std.f32.clamp(0.18 + 0.65 * hf, 0.0, 1.0))
+        for k in 0u32..n_sp {
+            let ks = salt + 20u32 + t.to_u32() * 31u32 + k * 7u32
+            let ang = az0 + t.to_f32() * 1.15 + (k.to_f32() / n_sp.to_f32()) * std.f32.TAU +
+                asset_rand_range(seed, ks, -0.22, 0.22)
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let rad_dir = core.vec3(cs, 0.0, sn)
+            let fl = base_l * asset_rand_range(seed, ks + 1u32, 0.86, 1.16)
+            let pitch = std.f32.lerp(-0.24, 0.18, hf) + asset_rand_range(seed, ks + 2u32, -0.08, 0.08)
+            let col = hero_spruce_tint(
+                std.f32.lerp(58.0, 82.0, hf),
+                std.f32.lerp(78.0, 100.0, hf),
+                std.f32.lerp(72.0, 93.0, hf),
+            )
+            emit_folded_spray(
+                mut out, pt, spray_dir_from_branch(rad_dir, 0.0, pitch),
+                asset_rand_range(seed, ks + 3u32, -0.24, 0.24),
+                fl, fl * 0.42, fl * 0.14, fl * 0.16, fl * 0.18,
+                col.x, col.y, col.z, 1u32,
+                0.38 + 0.26 * hf, 0.84 + 0.16 * hf, bend_u8, 0.26, 0.92,
+            )
+        }
+    }
+
+    // 3 tiny upright sunlit leader sprays at the sapling crown.
+    let apex_pt = core.vec3(origin.x + lean_x * 0.92, origin.y + sap_h * 0.92, origin.z + lean_z * 0.92)
+    for k in 0u32..3u32 {
+        let ks = salt + 140u32 + k * 7u32
+        let ang = az0 + (k.to_f32() / 3.0) * std.f32.TAU + asset_rand_range(seed, ks, -0.20, 0.20)
+        let (sn, cs) = std.f32.sin_cos(ang)
+        let fl = sap_h * asset_rand_range(seed, ks + 1u32, 0.17, 0.22)
+        let col = hero_spruce_tint(80.0, 99.0, 92.0)
+        emit_folded_spray(
+            mut out, apex_pt, core.vec3_normalize(core.vec3(cs * 0.34, 1.0, sn * 0.34)),
+            asset_rand_range(seed, ks + 2u32, -0.18, 0.18),
+            fl, fl * 0.38, fl * 0.06, fl * 0.12, fl * 0.16,
+            col.x, col.y, col.z, 1u32, 0.72, 1.0, 224u8, 0.56, 1.0,
+        )
+    }
+}
+
+/// M11 Old-growth decaying nurse log (~940-1,160 tris, `length` meters, 0.48-0.65m radius)
+/// with cracked furrowed bark segments & two hollow broken ends (`MAT_BARK`), thick draped
+/// velvet moss blanket along the top (`MAT_MOSS`), 2 shaded bracket fungi (`MAT_BARK`, `sub = 1`),
+/// 3-5 miniature sprouting fern fronds (`MAT_FERN`), and 1-2 tiny Blue Spruce saplings
+/// (`MAT_FOLIAGE`, `sub = 1`) growing along the mossy spine.
+pub fn gen_nurse_log(seed: u32, length: f32) -> RawMesh {
+    let safe_len = std.f32.max(length, 1.4)
+    let splinter_scale = std.f32.min(1.0, safe_len / 2.4)
+    let segs: u32 = 16u32
+    let rings: u32 = 14u32
+
+    let base_r = asset_rand_range(seed, 1u32, 0.48, 0.65)
+    let curve_z = asset_rand_range(seed, 2u32, -0.32, 0.32) * (safe_len / 4.5)
+    let arch_y = asset_rand_range(seed, 3u32, -0.04, 0.06)
+    let root_phase = asset_rand01(seed, 4u32) * std.f32.TAU
+    let furrow_phase = asset_rand01(seed, 5u32) * std.f32.TAU
+    let bark_seed = asset_mix_seed(seed, 19u32)
+    let moss_seed = asset_mix_seed(seed, 43u32)
+
+    let out = raw_mesh_new(820u64, 3800u64, true)
+    let root_rim: Vec<core.Vec3> = Vec.with_capacity(segs.to_u64())
+    let far_rim: Vec<core.Vec3> = Vec.with_capacity(segs.to_u64())
+    let root_center = core.vec3_zero()
+    let far_center = core.vec3_zero()
+    let max_root_x: f32 = std.f32.NEG_INFINITY
+    let min_far_x: f32 = std.f32.INFINITY
+
+    // 1. Thick decaying cracked-bark barrel (16 x 14 -> 416 tris).
+    for ring in 0u32..rings {
+        let t = ring.to_f32() / (rings - 1u32).to_f32()
+        let (center, log_rad) = log_centerline(t, safe_len, base_r, curve_z, arch_y)
+        let root_env = 1.0 - geom_smoothstep(0.0, 0.24, t)
+        let root_flare = root_env * root_env * 0.42
+        if ring == 0u32 { root_center = center }
+        if ring == rings - 1u32 { far_center = center }
+
+        for s in 0u32..segs {
+            let ang = (s.to_f32() / segs.to_f32()) * std.f32.TAU
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let lobe = 0.5 + 0.5 * std.f32.cos(ang * 5.0 + root_phase)
+            let ridge_n = value_noise_3d(center.x * 2.2, cs * 3.8 + 3.0, sn * 3.8 - 1.5, bark_seed)
+            let crack_n = value_noise_3d(center.x * 4.8 + 7.1, cs * 2.4, sn * 2.4 - 4.0, bark_seed ^ 0x3C6Eu32)
+            let slough = if crack_n < 0.28 { -0.075 } else { 0.0 }
+            let furrow = (ridge_n - 0.5) * 0.18 + 0.072 * std.f32.cos(ang * 14.0 + t * 2.4 + furrow_phase) + slough
+            let rad = log_rad * (1.0 + root_flare * (0.30 + 0.92 * lobe) + furrow)
+
+            // Slightly settle bottom into the forest floor.
+            let y_rad = if cs < -0.55 { rad * 0.88 } else { rad }
+            let splinter_dx: f32 = if ring == 0u32 {
+                ((if (s % 2u32) == 0u32 { -1.0 } else { 1.0 }) * asset_rand_range(seed, 500u32 + s, 0.04, 0.14) +
+                    (asset_rand01(seed, 530u32 + s) - 0.5) * 0.06) * splinter_scale
+            } else if ring == rings - 1u32 {
+                ((if (s % 2u32) == 0u32 { 1.0 } else { -1.0 }) * asset_rand_range(seed, 600u32 + s, 0.04, 0.15) +
+                    (asset_rand01(seed, 630u32 + s) - 0.5) * 0.06) * splinter_scale
+            } else {
+                0.0
+            }
+            let px = center.x + splinter_dx
+            let p = core.vec3(px, center.y + cs * y_rad - 0.06, center.z + sn * rad)
+            push_vert(mut out, p, core.vec3(0.0, cs, sn), 0u32, 0u32)
+            if ring == 0u32 {
+                root_rim.push(p)
+                if px > max_root_x { max_root_x = px }
+            }
+            if ring == rings - 1u32 {
+                far_rim.push(p)
+                if px < min_far_x { min_far_x = px }
+            }
+        }
+    }
+
+    for ring in 0u32..(rings - 1u32) {
+        let r0 = ring * segs
+        let r1 = (ring + 1u32) * segs
+        for s in 0u32..segs {
+            let next = (s + 1u32) % segs
+            push_tri(mut out, r0 + s, r0 + next, r1 + s)
+            push_tri(mut out, r0 + next, r1 + next, r1 + s)
+        }
+    }
+    let barrel_verts = (rings * segs).to_u64()
+    recompute_smooth_normals(mut out, 0u64, barrel_verts, 0u64, out.indices.len())
+
+    let bark_mw = core.pack_material_wind(core.MAT_BARK, 0u32, 0u8, 0u8)
+    for v in 0u64..barrel_verts {
+        let p = out.positions[v]
+        let n = out.normals[v]
+        let b_n = value_noise_3d(p.x * 2.6, p.y * 4.2, p.z * 4.2, bark_seed)
+        let rot_n = value_noise_3d(p.x * 4.2 + 5.3, p.y * 3.1, p.z * 3.1 - 2.2, bark_seed ^ 0x9E37u32)
+        let m_n = value_noise_3d(p.x * 2.4 + 2.0, p.y * 2.8, p.z * 2.8 - 1.4, moss_seed)
+        let moss_t = geom_smoothstep(0.50, 0.68, n.y * 0.66 + m_n * 0.46)
+        let rot_t = geom_smoothstep(0.58, 0.80, rot_n)
+
+        let br = std.f32.lerp(std.f32.lerp(36.0, 80.0, b_n), 70.0, rot_t * 0.55)
+        let bg = std.f32.lerp(std.f32.lerp(29.0, 61.0, b_n), 46.0, rot_t * 0.55)
+        let bb = std.f32.lerp(std.f32.lerp(24.0, 46.0, b_n), 32.0, rot_t * 0.55)
+        let mr = std.f32.lerp(46.0, 98.0, m_n)
+        let mg = std.f32.lerp(58.0, 110.0, m_n)
+        let mb = std.f32.lerp(27.0, 52.0, m_n)
+        let ground_ao = 0.18 + 0.80 * geom_smoothstep(-0.40, 0.65, n.y)
+
+        out.tint_ao[v] = core.pack_tint_ao(
+            asset_f32_to_u8(std.f32.lerp(br, mr, moss_t)),
+            asset_f32_to_u8(std.f32.lerp(bg, mg, moss_t)),
+            asset_f32_to_u8(std.f32.lerp(bb, mb, moss_t)),
+            asset_frac_to_u8(ground_ao),
+        )
+        out.material_wind[v] = if n.y > 0.34 && moss_t >= 0.52 {
+            core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8)
+        } else {
+            bark_mw
+        }
+    }
+
+    // 2. Two hollow broken ends (48 tris each = 96 tris).
+    let wood_outer = core.pack_tint_ao(78u8, 60u8, 45u8, 152u8)
+    let hollow_lip = core.pack_tint_ao(44u8, 34u8, 27u8, 82u8)
+    let hollow_core = core.pack_tint_ao(30u8, 24u8, 20u8, 52u8)
+    let hollow_depth = std.f32.min(0.32, safe_len * 0.12)
+    emit_hollow_log_end(
+        mut out, root_rim, root_center.y - 0.06, root_center.z, max_root_x,
+        -1.0, hollow_depth, 0.58, wood_outer, hollow_lip, hollow_core, bark_mw,
+    )
+    emit_hollow_log_end(
+        mut out, far_rim, far_center.y - 0.06, far_center.z, min_far_x,
+        1.0, hollow_depth, 0.58, wood_outer, hollow_lip, hollow_core, bark_mw,
+    )
+
+    // 3. Thick draped velvet moss blanket along the top spine (12 x 9 grid = 176 tris, `MAT_MOSS`).
+    let m_u_rings: u32 = 12u32
+    let m_v_segs: u32 = 8u32
+    let m_v_verts: u32 = m_v_segs + 1u32
+    let moss_v_start = out.positions.len()
+    let moss_i_start = out.indices.len()
+    let mw_moss = core.pack_material_wind(core.MAT_MOSS, 0u32, 0u8, 0u8)
+
+    for u in 0u32..m_u_rings {
+        let uf = u.to_f32() / (m_u_rings - 1u32).to_f32()
+        let t = std.f32.lerp(0.08, 0.92, uf)
+        let (center, log_rad) = log_centerline(t, safe_len, base_r, curve_z, arch_y)
+        let end_env = std.f32.sin(uf * std.f32.PI)
+        let span_ang = (1.10 + 0.24 * end_env) * (0.86 + 0.28 * value_noise_3d(center.x * 1.6, 1.2, center.z * 1.6, moss_seed))
+        for v in 0u32..m_v_verts {
+            let vf = v.to_f32() / m_v_segs.to_f32()
+            let side_env = std.f32.sin(vf * std.f32.PI)
+            let ang = (vf - 0.5) * 2.0 * span_ang
+            let (sn, cs) = std.f32.sin_cos(ang)
+            let bump = value_noise_3d(center.x * 3.8 + 1.7, cs * 3.8, sn * 3.8 - 2.4, moss_seed ^ 0x55AAu32)
+            let is_border = u == 0u32 || u == m_u_rings - 1u32 || v == 0u32 || v == m_v_segs
+            let thick = if is_border {
+                -0.024
+            } else {
+                0.032 + (0.048 + 0.042 * bump) * side_env * (0.45 + 0.55 * end_env)
+            }
+            let rad = log_rad * 1.03 + thick
+            let p = core.vec3(center.x, center.y + cs * rad - 0.06, center.z + sn * rad)
+            let m_sun = std.f32.clamp(0.20 + 0.48 * side_env + 0.32 * bump, 0.0, 1.0)
+            let ao = std.f32.clamp(0.30 + 0.66 * side_env * (0.60 + 0.40 * end_env), 0.24, 0.96)
+            push_vert(
+                mut out, p, core.vec3(0.0, cs, sn),
+                core.pack_tint_ao(
+                    asset_f32_to_u8(std.f32.lerp(44.0, 104.0, m_sun)),
+                    asset_f32_to_u8(std.f32.lerp(58.0, 114.0, m_sun)),
+                    asset_f32_to_u8(std.f32.lerp(26.0, 54.0, m_sun)),
+                    asset_frac_to_u8(ao),
+                ),
+                mw_moss,
+            )
+        }
+    }
+    let moss_base = moss_v_start.to_u32()
+    for u in 0u32..(m_u_rings - 1u32) {
+        let r0 = moss_base + u * m_v_verts
+        let r1 = r0 + m_v_verts
+        for v in 0u32..m_v_segs {
+            push_tri(mut out, r0 + v, r0 + v + 1u32, r1 + v)
+            push_tri(mut out, r0 + v + 1u32, r1 + v + 1u32, r1 + v)
+        }
+    }
+    recompute_smooth_normals(mut out, moss_v_start, out.positions.len(), moss_i_start, out.indices.len())
+
+    // 4. 2 ochre-cream bracket fungi tiered along the damp shaded flank (40 tris).
+    let shade_side: f32 = if (asset_mix_seed(seed, 821u32) % 2u32) == 0u32 { -1.0 } else { 1.0 }
+    let f_scale = std.f32.min(1.0, safe_len / 2.6)
+    for fi in 0u32..2u32 {
+        let f_salt = 840u32 + fi * 53u32
+        let ft = if fi == 0u32 { asset_rand_range(seed, f_salt, 0.34, 0.48) } else { asset_rand_range(seed, f_salt, 0.50, 0.64) }
+        let (fc, fr) = log_centerline(ft, safe_len, base_r, curve_z, arch_y)
+        let root_pos = core.vec3(fc.x, fc.y - 0.06 + (if fi == 0u32 { 0.04 } else { -0.05 }) * fr, fc.z + shade_side * fr * 0.90)
+        let out_dir = core.vec3_normalize(core.vec3(asset_rand_range(seed, f_salt + 2u32, -0.14, 0.14), 0.04, shade_side))
+        let fw = std.f32.max(0.06, asset_rand_range(seed, f_salt + 4u32, 0.10, 0.16) * f_scale)
+        emit_bracket_mushroom(mut out, seed, f_salt + 10u32, root_pos, out_dir, fw, fw * 0.80, fw * 0.32)
+    }
+
+    // 5. 3-5 miniature sprouting fern fronds along the mossy spine (102-170 tris, `MAT_FERN`).
+    let fern_count: u32 = 3u32 + (asset_mix_seed(seed, 900u32) % 3u32)
+    for fi in 0u32..fern_count {
+        let f_salt = 920u32 + fi * 41u32
+        let slot = (fi.to_f32() + 0.5) / fern_count.to_f32()
+        let ft = std.f32.clamp(std.f32.lerp(0.16, 0.84, slot) + asset_rand_range(seed, f_salt, -0.04, 0.04), 0.14, 0.86)
+        let (fc, fr) = log_centerline(ft, safe_len, base_r, curve_z, arch_y)
+        let lat_ang = asset_rand_range(seed, f_salt + 1u32, -0.34, 0.34)
+        let (lsn, lcs) = std.f32.sin_cos(lat_ang)
+        let fern_origin = core.vec3(fc.x, fc.y - 0.06 + lcs * (fr + 0.055), fc.z + lsn * (fr + 0.055))
+        let f_az = asset_rand01(seed, f_salt + 2u32) * std.f32.TAU
+        let reach = asset_rand_range(seed, f_salt + 3u32, 0.30, 0.48)
+        let peak_h = asset_rand_range(seed, f_salt + 4u32, 0.24, 0.38)
+        emit_mini_fern_frond(mut out, seed, f_salt + 10u32, fern_origin, f_az, reach, peak_h)
+    }
+
+    // 6. 1-2 tiny Blue Spruce saplings growing out of the mossy spine (113-226 tris, `MAT_FOLIAGE`, `sub = 1`).
+    let sap_count: u32 = 1u32 + (asset_mix_seed(seed, 980u32) % 2u32)
+    for si in 0u32..sap_count {
+        let s_salt = 1020u32 + si * 73u32
+        let st = if sap_count == 1u32 {
+            asset_rand_range(seed, s_salt, 0.36, 0.64)
+        } else if si == 0u32 {
+            asset_rand_range(seed, s_salt, 0.24, 0.44)
+        } else {
+            asset_rand_range(seed, s_salt, 0.58, 0.78)
+        }
+        let (sc, sr) = log_centerline(st, safe_len, base_r, curve_z, arch_y)
+        let lat_z = asset_rand_range(seed, s_salt + 1u32, -0.14, 0.14) * sr
+        let sap_origin = core.vec3(sc.x, sc.y - 0.06 + sr + 0.05, sc.z + lat_z)
+        let sap_h = asset_rand_range(seed, s_salt + 2u32, 0.56, 0.90)
+        emit_tiny_spruce_sapling(mut out, seed, s_salt + 10u32, sap_origin, sap_h)
+    }
+
     out
 }

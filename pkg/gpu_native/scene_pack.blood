@@ -1,11 +1,15 @@
 namespace gpu_native
 
 // Pure-Blood GPU Forest Packer (zero unsafe).
-// Cooks procedural PNW woodland assets (terrain, Hero/Standard Douglas Fir, Blue Spruce,
-// boulders, ferns, logs, 5 single-cluster micro-groundcover species, and 4^3 voxel GI bricks)
-// into contiguous C23-ABI buffers ready for direct Metal 3 / Vulkan 1.3 upload.
+// Cooks procedural PNW woodland assets (terrain, Hero/Standard Douglas Fir & Blue Spruce,
+// boulders, ferns, logs, mossy stumps, nurse logs, 5 single-cluster micro-groundcover species,
+// and 4^3 voxel GI bricks) into contiguous C23-ABI buffers ready for direct Metal 3 / Vulkan 1.3 upload.
 
 pub const GPU_FOREST_TERRAIN_SEED: u32 = 101u32
+pub const GPU_ASSET_HERO_DOUGLAS_FIR: u32 = 1u32
+pub const GPU_ASSET_HERO_BLUE_SPRUCE: u32 = 12u32
+pub const GPU_ASSET_MOSSY_STUMP: u32 = 13u32
+pub const GPU_ASSET_NURSE_LOG: u32 = 14u32
 const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
 
 @derive(Copy, Eq)
@@ -591,6 +595,35 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
         mut clusters, mut vertices, mut triangles,
     )
 
+    // 12..14: M11 Hero Botanical Assets (Hero Blue Spruce CLOD + 4^3 voxels, Mossy Stump, Nurse Log).
+    let hero_spruce_raw = geom.gen_hero_spruce_tree(77u32)
+    let hero_spruce_tris = hero_spruce_raw.indices.len() / 3u64
+    let hero_spruce_vox = geom.voxelize_mesh_to_bricks(hero_spruce_raw, 0.65)
+    let hero_spruce_dag = geom.clod_build(hero_spruce_raw, 5u32)
+    let range_hero_spruce = append_mesh_buffers(
+        GPU_ASSET_HERO_BLUE_SPRUCE, core.MAT_FOLIAGE, hero_spruce_tris,
+        hero_spruce_dag.clusters, hero_spruce_dag.vertices, hero_spruce_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let stump_raw = geom.gen_mossy_stump(88u32)
+    let stump_tris = stump_raw.indices.len() / 3u64
+    let stump_dag = geom.clod_build(stump_raw, 4u32)
+    let range_stump = append_mesh_buffers(
+        GPU_ASSET_MOSSY_STUMP, core.MAT_BARK, stump_tris,
+        stump_dag.clusters, stump_dag.vertices, stump_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let nurse_log_raw = geom.gen_nurse_log(66u32, 4.6)
+    let nurse_log_tris = nurse_log_raw.indices.len() / 3u64
+    let nurse_log_dag = geom.clod_build(nurse_log_raw, 4u32)
+    let range_nurse_log = append_mesh_buffers(
+        GPU_ASSET_NURSE_LOG, core.MAT_BARK, nurse_log_tris,
+        nurse_log_dag.clusters, nurse_log_dag.vertices, nurse_log_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
     let groundcover_species: Vec<NativeGroundcoverSpecies> = [
         NativeGroundcoverSpecies {
             asset_id: range_gc_grass.asset_id,
@@ -664,6 +697,22 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
             }
 
+            // 4 Hero Blue Spruces framing the sunlit clearing alongside the Hero Douglas Firs.
+            let hero_spruce_coords: [(f32, f32, f32, f32, f32); 4] = [
+                (-14.6, -16.8, 1.35, 1.04, 1.08),
+                (13.8, -16.5, 4.45, 1.02, 1.10),
+                (-5.2, -26.8, 2.75, 1.06, 1.12),
+                (4.8, -27.4, 5.30, 1.04, 1.08),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = hero_spruce_coords[i]
+                let pos = place_on_terrain(
+                    range_hero_spruce, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 140u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 3u32, pos, yaw, sxz, eye)
+            }
+
             // 116 surrounding Douglas Firs & Blue Spruces across the 150m x 150m hillside.
             let placed_trees: u32 = 0u32
             let attempt: u32 = 0u32
@@ -704,7 +753,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 placed_trees += 1u32
             }
 
-            // Foreground boulders, logs, and sword ferns matching the clearing diorama.
+            // Foreground boulders, logs, mossy old-growth stumps, nurse logs, and sword ferns.
             let boulders: [(f32, f32, f32, f32, f32); 4] = [
                 (-4.6, -11.2, 0.65, 1.12, 1.02),
                 (5.2, -12.4, 2.40, 1.08, 0.96),
@@ -724,6 +773,27 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             )
             let _ = place_on_terrain(
                 range_log, terrain_field, terrain_meta, 2.6, -15.4, -0.62, 1.05, 1.05, -0.02, 501u32,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            // 3 mossy old-growth stumps & 2 sprouting nurse logs in the sunlit clearing.
+            let clearing_stumps: [(f32, f32, f32, f32, f32); 3] = [
+                (-6.8, -14.8, 0.85, 1.06, 1.04),
+                (3.4, -7.4, 2.55, 0.96, 0.98),
+                (1.6, -20.6, 4.20, 1.10, 1.08),
+            ]
+            for i in 0u64..3u64 {
+                let (x, z, yaw, sxz, sy) = clearing_stumps[i]
+                let _ = place_on_terrain(
+                    range_stump, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.04, 520u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
+            let _ = place_on_terrain(
+                range_nurse_log, terrain_field, terrain_meta, -3.8, -16.8, 0.52, 1.04, 1.04, -0.02, 540u32,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            let _ = place_on_terrain(
+                range_nurse_log, terrain_field, terrain_meta, 6.4, -15.8, -0.78, 1.00, 1.00, -0.02, 541u32,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
             let ferns: [(f32, f32, f32, f32); 12] = [
@@ -747,17 +817,17 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                     mut instances, mut work_items, mut total_raw_triangles,
                 )
             }
-            // Extra woodland floor scatter (8 boulders, 2 logs, 16 ferns).
+            // Extra woodland floor scatter (8 boulders, 2 logs, 16 ferns, 4 stumps, 3 nurse logs).
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 origin_x + 12.0, origin_z + 12.0, patch_size - 24.0,
-                8u32, 2u32, 16u32, 0xC1EA_7000u32,
-                range_boulder, range_log, range_fern,
+                8u32, 2u32, 16u32, 4u32, 3u32, 0xC1EA_7000u32,
+                range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
         }
         .Dense => {
-            // 4 Hero Douglas Firs in the near foreground framing the eye-level dense forest view.
+            // 4 Hero Douglas Firs + 4 Hero Blue Spruces in the near foreground framing the dense forest view.
             let hero_coords: [(f32, f32, f32, f32, f32); 4] = [
                 (-9.5, -10.0, 0.45, 1.04, 1.08),
                 (8.8, -11.5, 2.30, 1.02, 1.06),
@@ -772,6 +842,20 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 )
                 maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
             }
+            let hero_spruce_coords: [(f32, f32, f32, f32, f32); 4] = [
+                (-12.2, -16.5, 1.15, 1.04, 1.10),
+                (11.2, -17.2, 4.10, 1.02, 1.08),
+                (-6.8, -29.0, 2.65, 1.06, 1.12),
+                (7.4, -28.5, 5.20, 1.05, 1.10),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = hero_spruce_coords[i]
+                let pos = place_on_terrain(
+                    range_hero_spruce, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 240u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 3u32, pos, yaw, sxz, eye)
+            }
 
             // ~2,400 dense conifers across 320m x 320m hillside (uniformly stratified 50x50 jittered grid).
             scatter_conifer_grid(
@@ -784,25 +868,28 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 -90.0, -140.0, 180.0,
-                48u32, 16u32, 120u32, 0xDE15_7000u32,
-                range_boulder, range_log, range_fern,
+                48u32, 16u32, 120u32, 24u32, 14u32, 0xDE15_7000u32,
+                range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
         }
         .Aerial => {
-            // 8 Hero Douglas Firs along the central ridge.
-            for i in 0u32..8u32 {
+            // 10 Hero conifers along the central ridge mixing Hero Douglas Firs and Hero Blue Spruces.
+            for i in 0u32..10u32 {
                 let h = core.hash_u32(0xAE12_0001u32 ^ i.wrapping_mul(1664525u32))
-                let x = -48.0 + i.to_f32() * 14.0 + (core.hash_to_f32_01(h) - 0.5) * 6.0
+                let x = -54.0 + i.to_f32() * 12.0 + (core.hash_to_f32_01(h) - 0.5) * 6.0
                 let z = -90.0 + (core.hash_to_f32_01(h ^ 0x517Cu32) - 0.5) * 40.0
                 let yaw = core.hash_to_f32_01(h ^ 0x9E37u32) * std.f32.TAU
                 let sxz = 1.02 + core.hash_to_f32_01(h ^ 0x1357u32) * 0.22
                 let sy = 1.06 + core.hash_to_f32_01(h ^ 0x2468u32) * 0.28
+                let is_hero_spruce = (i & 1u32) == 1u32
+                let h_range = if is_hero_spruce { range_hero_spruce } else { range_hero }
+                let h_sp = if is_hero_spruce { 3u32 } else { 0u32 }
                 let pos = place_on_terrain(
-                    range_hero, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h,
+                    h_range, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h,
                     mut instances, mut work_items, mut total_raw_triangles,
                 )
-                maybe_push_tree_voxel(mut tree_voxels, 0u32, pos, yaw, sxz, eye)
+                maybe_push_tree_voxel(mut tree_voxels, h_sp, pos, yaw, sxz, eye)
             }
 
             // ~4,500 conifers across 480m x 480m alpine valley (uniformly stratified 68x68 jittered grid).
@@ -816,8 +903,8 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 -150.0, -240.0, 300.0,
-                64u32, 24u32, 80u32, 0xAE12_7000u32,
-                range_boulder, range_log, range_fern,
+                64u32, 24u32, 80u32, 32u32, 20u32, 0xAE12_7000u32,
+                range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
         }
@@ -837,24 +924,17 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     )
     for i in 0u64..tree_voxels.len() {
         let tv = tree_voxels[i]
-        let needed = if tv.species == 0u32 {
-            hero_vox.bricks.len()
+        let emitted = if tv.species == 0u32 {
+            try_emit_tree_voxels(hero_vox, tv, mut voxel_bricks, mut voxel_attrs)
         } else if tv.species == 1u32 {
-            fir_vox.bricks.len()
+            try_emit_tree_voxels(fir_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        } else if tv.species == 2u32 {
+            try_emit_tree_voxels(spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
         } else {
-            spruce_vox.bricks.len()
+            try_emit_tree_voxels(hero_spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
         }
-        if voxel_bricks.len() + needed > MAX_VOXEL_GI_BRICKS {
-            if voxel_bricks.len() > 0u64 {
-                break
-            }
-        }
-        if tv.species == 0u32 {
-            emit_transformed_voxels(hero_vox, tv, mut voxel_bricks, mut voxel_attrs)
-        } else if tv.species == 1u32 {
-            emit_transformed_voxels(fir_vox, tv, mut voxel_bricks, mut voxel_attrs)
-        } else {
-            emit_transformed_voxels(spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        if !emitted {
+            break
         }
     }
 
@@ -939,6 +1019,54 @@ priv fn scatter_conifer_grid(
     }
 }
 
+priv fn try_emit_tree_voxels(
+    vox: geom.CookedVoxels,
+    tv: TreeVoxelPlacement,
+    mut voxel_bricks: Vec<NativeVoxelBrickHeader>,
+    mut voxel_attrs: Vec<u64>,
+) -> bool {
+    if voxel_bricks.len() + vox.bricks.len() > MAX_VOXEL_GI_BRICKS && voxel_bricks.len() > 0u64 {
+        return false
+    }
+    emit_transformed_voxels(vox, tv, mut voxel_bricks, mut voxel_attrs)
+    true
+}
+
+priv fn scatter_prop_kind(
+    terrain_field: [f32],
+    terrain_meta: TerrainGridMeta,
+    origin_x: f32,
+    origin_z: f32,
+    area_size: f32,
+    count: u32,
+    seed: u32,
+    mul_i: u32,
+    xor_h1: u32,
+    xor_yaw: u32,
+    xor_scale: u32,
+    scale_base: f32,
+    scale_span: f32,
+    scale_y_mul: f32,
+    y_offset: f32,
+    range: PackedAssetRange,
+    mut instances: Vec<NativeInstanceGpu>,
+    mut work_items: Vec<NativeCullWorkItem>,
+    mut total_raw_triangles: u64,
+) {
+    for i in 0u32..count {
+        let h0 = core.hash_u32(seed ^ i.wrapping_mul(mul_i))
+        let h1 = core.hash_u32(h0 ^ xor_h1)
+        let x = origin_x + core.hash_to_f32_01(h0) * area_size
+        let z = origin_z + core.hash_to_f32_01(h1) * area_size
+        let yaw = core.hash_to_f32_01(h0 ^ xor_yaw) * std.f32.TAU
+        let s = scale_base + core.hash_to_f32_01(h1 ^ xor_scale) * scale_span
+        let _ = place_on_terrain(
+            range, terrain_field, terrain_meta, x, z, yaw, s, s * scale_y_mul, y_offset, h0,
+            mut instances, mut work_items, mut total_raw_triangles,
+        )
+    }
+}
+
 priv fn scatter_floor_props(
     terrain_field: [f32],
     terrain_meta: TerrainGridMeta,
@@ -948,50 +1076,48 @@ priv fn scatter_floor_props(
     boulders: u32,
     logs: u32,
     ferns: u32,
+    stumps: u32,
+    nurse_logs: u32,
     seed: u32,
     range_boulder: PackedAssetRange,
     range_log: PackedAssetRange,
     range_fern: PackedAssetRange,
+    range_stump: PackedAssetRange,
+    range_nurse_log: PackedAssetRange,
     mut instances: Vec<NativeInstanceGpu>,
     mut work_items: Vec<NativeCullWorkItem>,
     mut total_raw_triangles: u64,
 ) {
-    for i in 0u32..boulders {
-        let h0 = core.hash_u32(seed ^ i.wrapping_mul(73856093u32))
-        let h1 = core.hash_u32(h0 ^ 0x9E37_79B9u32)
-        let x = origin_x + core.hash_to_f32_01(h0) * area_size
-        let z = origin_z + core.hash_to_f32_01(h1) * area_size
-        let yaw = core.hash_to_f32_01(h0 ^ 0x1234u32) * std.f32.TAU
-        let s = 0.78 + core.hash_to_f32_01(h1 ^ 0x5678u32) * 0.56
-        let _ = place_on_terrain(
-            range_boulder, terrain_field, terrain_meta, x, z, yaw, s, s * 0.92, -0.10, h0,
-            mut instances, mut work_items, mut total_raw_triangles,
-        )
-    }
-    for i in 0u32..logs {
-        let h0 = core.hash_u32((seed + 0x1000u32) ^ i.wrapping_mul(19349663u32))
-        let h1 = core.hash_u32(h0 ^ 0x85EB_CA6Bu32)
-        let x = origin_x + core.hash_to_f32_01(h0) * area_size
-        let z = origin_z + core.hash_to_f32_01(h1) * area_size
-        let yaw = core.hash_to_f32_01(h0 ^ 0x2222u32) * std.f32.TAU
-        let s = 0.85 + core.hash_to_f32_01(h1 ^ 0x3333u32) * 0.35
-        let _ = place_on_terrain(
-            range_log, terrain_field, terrain_meta, x, z, yaw, s, s, -0.02, h0,
-            mut instances, mut work_items, mut total_raw_triangles,
-        )
-    }
-    for i in 0u32..ferns {
-        let h0 = core.hash_u32((seed + 0x2000u32) ^ i.wrapping_mul(83492791u32))
-        let h1 = core.hash_u32(h0 ^ 0xC2B2_AE35u32)
-        let x = origin_x + core.hash_to_f32_01(h0) * area_size
-        let z = origin_z + core.hash_to_f32_01(h1) * area_size
-        let yaw = core.hash_to_f32_01(h0 ^ 0x4444u32) * std.f32.TAU
-        let s = 0.85 + core.hash_to_f32_01(h1 ^ 0x5555u32) * 0.45
-        let _ = place_on_terrain(
-            range_fern, terrain_field, terrain_meta, x, z, yaw, s, s * 0.95, -0.04, h0,
-            mut instances, mut work_items, mut total_raw_triangles,
-        )
-    }
+    scatter_prop_kind(
+        terrain_field, terrain_meta, origin_x, origin_z, area_size,
+        boulders, seed, 73856093u32, 0x9E37_79B9u32, 0x1234u32, 0x5678u32,
+        0.78, 0.56, 0.92, -0.10, range_boulder,
+        mut instances, mut work_items, mut total_raw_triangles,
+    )
+    scatter_prop_kind(
+        terrain_field, terrain_meta, origin_x, origin_z, area_size,
+        logs, seed + 0x1000u32, 19349663u32, 0x85EB_CA6Bu32, 0x2222u32, 0x3333u32,
+        0.85, 0.35, 1.0, -0.02, range_log,
+        mut instances, mut work_items, mut total_raw_triangles,
+    )
+    scatter_prop_kind(
+        terrain_field, terrain_meta, origin_x, origin_z, area_size,
+        ferns, seed + 0x2000u32, 83492791u32, 0xC2B2_AE35u32, 0x4444u32, 0x5555u32,
+        0.85, 0.45, 0.95, -0.04, range_fern,
+        mut instances, mut work_items, mut total_raw_triangles,
+    )
+    scatter_prop_kind(
+        terrain_field, terrain_meta, origin_x, origin_z, area_size,
+        stumps, seed + 0x3000u32, 49979687u32, 0x7F4A_7C15u32, 0x6666u32, 0x7777u32,
+        0.86, 0.34, 0.98, -0.04, range_stump,
+        mut instances, mut work_items, mut total_raw_triangles,
+    )
+    scatter_prop_kind(
+        terrain_field, terrain_meta, origin_x, origin_z, area_size,
+        nurse_logs, seed + 0x4000u32, 67867967u32, 0x517C_C1B7u32, 0x8888u32, 0x9999u32,
+        0.88, 0.30, 1.0, -0.02, range_nurse_log,
+        mut instances, mut work_items, mut total_raw_triangles,
+    )
 }
 
 priv fn mat4_to_col_major(m: core.Mat4) -> [f32; 16] {

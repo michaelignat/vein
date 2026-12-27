@@ -647,6 +647,13 @@ int main(int argc, char **argv) {
         assert((bu_mip1.destination_size[1] & VEIN_BLOOM_KARIS_FLAG) == 0u);
         assert(bu_mip1.destination_size[1] == 180u);
 
+        // Coarsest bloom upsample pass sets bit 31 (VEIN_BLOOM_AUTO_EXPOSURE_FLAG) for zero-pass EV reduction.
+        VeinBloomUniforms bu_up_coarsest;
+        vein_fill_bloom_uniforms(&bu_up_coarsest, 80u, 45u, 160u, 90u, 1u);
+        assert(bu_up_coarsest.destination_size[0] == 160u);
+        assert((bu_up_coarsest.destination_size[1] & VEIN_BLOOM_AUTO_EXPOSURE_FLAG) != 0u);
+        assert((bu_up_coarsest.destination_size[1] & 0x7FFFFFFFu) == 90u);
+
         // Voxel GI lookup builder + upload validation unit tests.
         uint32_t *lookup = (uint32_t *)malloc((size_t)VEIN_VOXEL_GI_CELLS * sizeof(uint32_t));
         assert(lookup != NULL);

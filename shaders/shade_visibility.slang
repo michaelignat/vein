@@ -2,9 +2,9 @@ import abi;
 
 // Visibility buffer deferred shading with analytical perspective-correct barycentrics,
 // GPU wind sync, 2-fetch dominant-axis GPU-synthesized PBR texture arrays (layers 0..5),
-// energy-conserving GGX BRDF, 3-cascade Reverse-Z CSM with 8-tap rotated Poisson PCF,
-// 6-step Reverse-Z screen-space contact shadows, backlit foliage SSS,
-// Reverse-Z SSAO x baked vertex AO x micro-AO, 5-cone diffuse Voxel GI clipmap,
+// energy-conserving GGX BRDF, 3-cascade Reverse-Z CSM with 4-tap IGN-rotated Vogel PCF,
+// 3-step Reverse-Z screen-space contact shadows, backlit foliage SSS,
+// Reverse-Z SSAO x baked vertex AO x micro-AO, 3-cone IGN-rotated diffuse Voxel GI clipmap,
 // Rayleigh+Mie+Ozone physical sky, 160x90x64 froxel volumetrics / analytic height fog,
 // linear RGBA16F HDR output + analytical wind-aware RG16F motion vectors (for TAA + AgX),
 // and 6 agent diagnostic views (0=shaded, 1=clusterId, 2=lodLevel, 3=depth, 4=normals, 5=vertexAO).
@@ -44,25 +44,22 @@ float det2(float2 u, float2 v) {
     return u.x * v.y - u.y * v.x;
 }
 
-float hash21(float2 p) {
-    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
+// Fast-math-safe per-channel HDR sanitization: rejects NaN/negative to 0.0 and clamps
+// values >= 32000.0 (including +Inf) well below FP16 max (65504.0).
+float sanitizeHdrChannel(float x) {
+    uint bits = asuint(x);
+    uint absBits = bits & 0x7FFFFFFFu;
+    bool isNegOrNaN = ((bits & 0x80000000u) != 0u) || (absBits > 0x7F800000u);
+    bool isHugeOrInf = absBits >= 0x46FA0000u; // 32000.0f
+    return isNegOrNaN ? 0.0 : (isHugeOrInf ? 32000.0 : x);
 }
 
-float valueNoise2D(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + float2(1.0, 0.0));
-    float c = hash21(i + float2(0.0, 1.0));
-    float d = hash21(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
-
-float fbm2D(float2 p) {
-    return 0.65 * valueNoise2D(p) + 0.35 * valueNoise2D(p * 2.13 + float2(17.3, 9.7));
+float3 sanitizeHdr3(float3 c) {
+    return float3(
+        sanitizeHdrChannel(c.x),
+        sanitizeHdrChannel(c.y),
+        sanitizeHdrChannel(c.z)
+    );
 }
 
 // Fast 4-tap screen-space ambient occlusion in Reverse-Z depth buffer.
@@ -82,26 +79,38 @@ float computeScreenSpaceAO(uint2 px, float centerDepth) {
     return 1.0 - occ * 0.65;
 }
 
-// Six-step Reverse-Z screen-space contact shadows reusing gDepth (biased along geometric normal).
-float computeContactShadow(uint2 px, float3 P, float3 geomN, float3 L, float dist) {
-    float geomNL = saturate(dot(geomN, L));
-    if (dist > 30.0 || geomNL <= 0.0) {
+// Three-step Reverse-Z screen-space contact shadows reusing gDepth (biased along geometric normal).
+float computeContactShadow(
+    uint2 px,
+    float3 P,
+    float3 geomN,
+    float3 L,
+    float dist,
+    float nL,
+    float csmShadow,
+    float j
+) {
+    if (csmShadow <= 0.01 || dist > 30.0 || nL <= 0.0 || dot(geomN, L) <= 0.0) {
         return 1.0;
     }
 
     float nearZ = max(uShade.nearPlane, 1e-4);
-    float j = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
-
     float4 C = mul(uShade.viewProj, float4(P + geomN * 0.008, 1.0));
-    float4 S = mul(uShade.viewProj, float4(L * 0.10, 0.0));
-    float maxDz = max(0.085, abs(S.w) * 1.35);
+    float4 S = mul(uShade.viewProj, float4(L, 0.0));
     float2 res = float2(float(uShade.screenWidth), float(uShade.screenHeight));
     int2 maxPx = int2(int(uShade.screenWidth) - 1, int(uShade.screenHeight) - 1);
 
+    // Near-receiver-biased steps (0.05, 0.20, 0.50 m) with bounded ±35% span jitter.
+    static const float STEP_BASE[3] = { 0.05, 0.20, 0.50 };
+    static const float STEP_SPAN[3] = { 0.05, 0.15, 0.30 };
+    static const float STEP_MIN_MAX_DZ[3] = { 0.08, 0.14, 0.24 };
+    float jSigned = (j - 0.5) * 0.70;
+
     float occ = 0.0;
     [unroll]
-    for (int i = 0; i < 6; ++i) {
-        float4 Q = C + S * (float(i) + 0.5 + j);
+    for (int i = 0; i < 3; ++i) {
+        float t = STEP_BASE[i] + STEP_SPAN[i] * jSigned;
+        float4 Q = C + S * t;
         if (Q.w <= nearZ) {
             break;
         }
@@ -115,16 +124,17 @@ float computeContactShadow(uint2 px, float3 P, float3 geomN, float3 L, float dis
         }
         float d = gDepth.Load(int3(p, 0));
         float dz = Q.w - nearZ / max(d, 1e-8);
+        float maxDz = max(STEP_MIN_MAX_DZ[i], abs(S.w) * STEP_SPAN[i] * 1.35);
         if (dz > 0.012 && dz < maxDz) {
-            occ = 1.0 - float(i) * 0.12;
+            occ = 1.0 - float(i) * 0.24;
             break;
         }
     }
     return 1.0 - 0.85 * occ * (1.0 - smoothstep(18.0, 30.0, dist));
 }
 
-// 8-tap rotated Poisson PCF lookup into Reverse-Z CSM cascade c.
-float sampleCascadePcf(uint2 px, float3 P, float nL, int c) {
+// 4-tap IGN-rotated Vogel disk PCF lookup into Reverse-Z CSM cascade c.
+float sampleCascadePcf(float3 P, float nL, int c, float sinA, float cosA) {
     float4 lc = mul(uShade.lightVP[c], float4(P, 1.0));
     float3 lndc = lc.xyz / max(abs(lc.w), 1e-6);
     float2 uv = lndc.xy * float2(0.5, -0.5) + 0.5;
@@ -139,36 +149,30 @@ float sampleCascadePcf(uint2 px, float3 P, float nL, int c) {
     float bias = texelDepthScale * (1.25 + 1.5 * slopeBias);
     float zCmp = saturate(lndc.z + bias);
 
-    float angle = 6.2831853 * frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
-    float sa = sin(angle);
-    float ca = cos(angle);
     float invMapSize = 1.0 / max(uShade.cascadeTexelDepthScale.w, 1.0);
     float filterRadius = ((c == 0) ? 1.8 : ((c == 1) ? 2.0 : 2.2)) * invMapSize;
 
-    static const float2 POISSON_8[8] = {
-        float2(-0.7071,  0.7071),
-        float2( 0.0000, -0.8750),
-        float2( 0.5303,  0.5303),
-        float2(-0.6250,  0.0000),
-        float2( 0.3536, -0.3536),
-        float2( 0.0000,  0.3750),
-        float2(-0.1768, -0.1768),
-        float2( 0.8660, -0.5000),
+    // r = sqrt((i + 0.5) / 4.0), theta = i * 2.39996323 (golden angle).
+    static const float2 VOGEL_4[4] = {
+        float2( 0.35355339,  0.00000000),
+        float2(-0.45154438,  0.41365164),
+        float2( 0.06911610, -0.78754236),
+        float2( 0.56914244,  0.74234553),
     };
 
     float vis = 0.0;
     [unroll]
-    for (int i = 0; i < 8; ++i) {
-        float2 o = POISSON_8[i];
-        float2 rotOffset = float2(ca * o.x - sa * o.y, sa * o.x + ca * o.y) * filterRadius;
+    for (int i = 0; i < 4; ++i) {
+        float2 o = VOGEL_4[i];
+        float2 rotOffset = float2(cosA * o.x - sinA * o.y, sinA * o.x + cosA * o.y) * filterRadius;
         vis += gShadowMap.SampleCmpLevelZero(gShadowCmp, float3(uv + rotOffset, float(c)), zCmp);
     }
-    return vis * 0.125;
+    return vis * 0.25;
 }
 
 // 3-cascade Reverse-Z CSM with smooth 0.9*split..split overlap blending and far fade to 1.0.
 // Slope-scale depth bias uses the unperturbed geometric normal so normal-map ripples never cause acne.
-float computeCsmShadow(uint2 px, float3 P, float3 geomN, float3 L, float depth) {
+float computeCsmShadow(float3 P, float3 geomN, float3 L, float depth, float sinA, float cosA) {
     if (uShade.cascadeSplits.w < 0.5) {
         return 1.0;
     }
@@ -183,13 +187,13 @@ float computeCsmShadow(uint2 px, float3 P, float3 geomN, float3 L, float depth) 
 
     float geomNL = saturate(dot(geomN, L));
     int c = (d < s0) ? 0 : ((d < s1) ? 1 : 2);
-    float shadow = sampleCascadePcf(px, P, geomNL, c);
+    float shadow = sampleCascadePcf(P, geomNL, c, sinA, cosA);
 
     if (c == 0 && d > s0 * 0.9) {
-        float nextShadow = sampleCascadePcf(px, P, geomNL, 1);
+        float nextShadow = sampleCascadePcf(P, geomNL, 1, sinA, cosA);
         shadow = lerp(shadow, nextShadow, smoothstep(s0 * 0.9, s0, d));
     } else if (c == 1 && d > s1 * 0.9) {
-        float nextShadow = sampleCascadePcf(px, P, geomNL, 2);
+        float nextShadow = sampleCascadePcf(P, geomNL, 2, sinA, cosA);
         shadow = lerp(shadow, nextShadow, smoothstep(s1 * 0.9, s1, d));
     } else if (c == 2 && d > s2 * 0.9) {
         shadow = lerp(shadow, 1.0, smoothstep(s2 * 0.9, s2, d));
@@ -310,12 +314,15 @@ float4 sampleVoxelGiCoarse(
     return s1 * (1.0 - smoothstep(0.85, 1.0, maxEdge1));
 }
 
-// 5-cone diffuse Voxel Cone Tracing: returns (indirectBounce.rgb, skyTransmittance).
-// Fine steps (0.5..2.75m) sample cascade 0 with smooth cross-cascade blend into cascade 1;
-// coarse steps (3.5..9.0m) sample cascade 1 to match wider cone footprints without popping.
+// 3-cone IGN-rotated diffuse Voxel Cone Tracing: returns (indirectBounce.rgb, skyTransmittance).
+// Fine steps (0.625, 1.875m * jitter) sample cascade 0 with smooth cross-cascade blend into cascade 1;
+// coarse steps (4.0, 8.0m * jitter) sample cascade 1, terminating early once coneAlpha > 0.95.
 float4 evaluateVoxelGI(
     float3 worldPos,
     float3 geomN,
+    float j,
+    float sinA,
+    float cosA,
     M9Uniforms m9,
     Texture3D<float4> clipmap,
     SamplerState linearClamp
@@ -323,42 +330,55 @@ float4 evaluateVoxelGI(
     float3 up = (abs(geomN.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 T = normalize(cross(up, geomN));
     float3 B = cross(geomN, T);
+    float3 D = T * cosA + B * sinA;
 
-    float3 dirs[5] = {
+    float3 dirs[3] = {
         geomN,
-        normalize(geomN + T),
-        normalize(geomN - T),
-        normalize(geomN + B),
-        normalize(geomN - B),
+        normalize(geomN + D),
+        normalize(geomN - D),
     };
-    static const float WEIGHTS[5] = { 1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0 };
-    static const float FINE_DISTS[4] = { 0.5, 1.0, 1.75, 2.75 };
-    static const float COARSE_DISTS[3] = { 3.5, 6.0, 9.0 };
+    static const float FINE_DISTS[2] = { 0.625, 1.875 };
+    static const float COARSE_DISTS[2] = { 4.0, 8.0 };
 
+    float distScale = 0.90 + 0.20 * j;
     float3 startPos = worldPos + geomN * (max(m9.originSize[0].w, 0.25) * 0.5);
     float3 giC = float3(0.0, 0.0, 0.0);
     float giT = 0.0;
 
     [unroll]
-    for (int c = 0; c < 5; ++c) {
+    for (int c = 0; c < 3; ++c) {
         float3 coneColor = float3(0.0, 0.0, 0.0);
         float coneAlpha = 0.0;
         [unroll]
-        for (int s = 0; s < 4; ++s) {
-            float4 samp = sampleVoxelGiBlended(startPos + dirs[c] * FINE_DISTS[s], m9, clipmap, linearClamp);
-            float a = saturate(samp.a);
-            coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
-            coneAlpha += (1.0 - coneAlpha) * a;
+        for (int s = 0; s < 2; ++s) {
+            if (coneAlpha <= 0.95) {
+                float4 samp = sampleVoxelGiBlended(
+                    startPos + dirs[c] * (FINE_DISTS[s] * distScale),
+                    m9,
+                    clipmap,
+                    linearClamp
+                );
+                float a = saturate(samp.a);
+                coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
+                coneAlpha += (1.0 - coneAlpha) * a;
+            }
         }
         [unroll]
-        for (int s = 0; s < 3; ++s) {
-            float4 samp = sampleVoxelGiCoarse(startPos + dirs[c] * COARSE_DISTS[s], m9, clipmap, linearClamp);
-            float a = saturate(samp.a);
-            coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
-            coneAlpha += (1.0 - coneAlpha) * a;
+        for (int s = 0; s < 2; ++s) {
+            if (coneAlpha <= 0.95) {
+                float4 samp = sampleVoxelGiCoarse(
+                    startPos + dirs[c] * (COARSE_DISTS[s] * distScale),
+                    m9,
+                    clipmap,
+                    linearClamp
+                );
+                float a = saturate(samp.a);
+                coneColor += (1.0 - coneAlpha) * max(samp.rgb, float3(0.0, 0.0, 0.0));
+                coneAlpha += (1.0 - coneAlpha) * a;
+            }
         }
-        giC += coneColor * WEIGHTS[c];
-        giT += (1.0 - coneAlpha) * WEIGHTS[c];
+        giC += coneColor * (1.0 / 3.0);
+        giT += (1.0 - coneAlpha) * (1.0 / 3.0);
     }
 
     return float4(giC, saturate(giT));
@@ -395,7 +415,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         } else {
             skyHdr = applyAtmosphere(physSky, R, -1.0, L, sunLight);
         }
-        gOutHdr[tid.xy] = float4(skyHdr, 1.0);
+        gOutHdr[tid.xy] = float4(sanitizeHdr3(skyHdr), 1.0);
 
         // Reconstruct far world ray via uTaa.invVP and project with uTaa.prevVP for sky velocity.
         float2 skyNdc = float2(pixelUv.x * 2.0 - 1.0, 1.0 - pixelUv.y * 2.0);
@@ -464,18 +484,19 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 lp1 = float3(v1.px, v1.py, v1.pz) * rawScale;
     float3 lp2 = float3(v2.px, v2.py, v2.pz) * rawScale;
 
-    float3 w0 = applyWindWithBendPhase(
-        rotateByQuat(q, lp0) + instPos,
-        v0.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
-    );
-    float3 w1 = applyWindWithBendPhase(
-        rotateByQuat(q, lp1) + instPos,
-        v1.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
-    );
-    float3 w2 = applyWindWithBendPhase(
-        rotateByQuat(q, lp2) + instPos,
-        v2.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi
-    );
+    float3 baseW0 = rotateByQuat(q, lp0) + instPos;
+    float3 baseW1 = rotateByQuat(q, lp1) + instPos;
+    float3 baseW2 = rotateByQuat(q, lp2) + instPos;
+
+    float3 w0 = hasWind
+        ? applyWindWithBendPhase(baseW0, v0.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi)
+        : baseW0;
+    float3 w1 = hasWind
+        ? applyWindWithBendPhase(baseW1, v1.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi)
+        : baseW1;
+    float3 w2 = hasWind
+        ? applyWindWithBendPhase(baseW2, v2.materialWind, uShade.windDirAndStrength, timeSec, bendWave, phi)
+        : baseW2;
 
     float4 c0 = mul(uShade.viewProj, float4(w0, 1.0));
     float4 c1 = mul(uShade.viewProj, float4(w1, 1.0));
@@ -607,27 +628,27 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         microAO = texMicroAO;
         rough = texRough;
 
-        // Height-based crevice moss/wetness and per-material macro accents.
-        float crevice = 1.0 - smoothstep(0.14, 0.54, texHeight);
+        // Height-driven crevice moss and single-application slope-gated puddle wetness.
+        float c = 1.0 - smoothstep(0.18, 0.38, texHeight);
+        float m = c * smoothstep(-0.15, 0.65, geomN.y);
+        float w = c * smoothstep(0.65, 0.94, geomN.y);
         if (matId == MAT_TERRAIN) {
-            float macroPatch = fbm2D(worldPos.xz * 0.28);
-            float slopeSoil = smoothstep(0.65, 0.92, worldN.y);
-            float3 patchTint = lerp(float3(1.06, 0.96, 0.86), float3(0.84, 1.06, 0.84), macroPatch * slopeSoil);
-            albedo *= patchTint * lerp(1.0, 0.84, crevice * 0.5);
-            rough = lerp(texRough, max(texRough - 0.18, 0.45), crevice * 0.45);
+            albedo *= lerp(1.0, 0.55, w);
+            rough = lerp(rough, 0.18, w);
+            worldN = normalize(lerp(worldN, geomN, w * 0.92));
             F0 = 0.030;
         } else if (matId == MAT_BARK) {
-            float upMoss = crevice * smoothstep(0.42, 0.85, worldN.y);
             if (subMat == 1u) {
                 albedo *= lerp(0.94, 1.06, instVar);
                 rough = max(texRough, 0.58);
                 F0 = 0.035;
             } else {
                 albedo *= lerp(0.92, 1.08, instVar);
-                albedo = lerp(albedo, float3(0.045, 0.095, 0.024), upMoss * 0.45);
-                // Damp rain-forest bark crevices get tighter wet specular.
-                rough = lerp(texRough, max(texRough * 0.65, 0.18), crevice * 0.55);
                 F0 = 0.025;
+                if (subMat == 0u) {
+                    albedo = lerp(albedo, float3(0.042, 0.088, 0.022), m);
+                    rough = lerp(rough, 0.90, m);
+                }
             }
         } else if (isTwoSidedFoliage) {
             bool isFern = (matId == MAT_FERN);
@@ -639,14 +660,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             }
             F0 = 0.035;
         } else if (matId == MAT_ROCK) {
-            float lichenWave = 0.5 + 0.5 * sin(worldPos.x * 2.1 + 1.3) * cos(worldPos.z * 1.9 + worldPos.y * 1.1);
-            float mossMask = smoothstep(0.48, 0.85, worldN.y) * saturate(crevice * 0.75 + lichenWave * 0.35);
-            float rockLuma = max(dot(albedo, float3(0.299, 0.587, 0.114)), 0.03);
-            float3 mossAlbedo = float3(0.042, 0.088, 0.022) * clamp(rockLuma * 5.0, 0.65, 1.35);
-            albedo = lerp(albedo, mossAlbedo, mossMask * 0.52);
-            // Damp rock fractures darken slightly and sharpen specular; mossy tops stay matte.
-            rough = lerp(texRough, max(texRough * 0.68, 0.24), crevice * 0.45);
-            rough = lerp(rough, 0.90, mossMask * 0.52);
+            albedo = lerp(albedo, float3(0.042, 0.088, 0.022), m);
+            rough = lerp(texRough, 0.90, m);
             F0 = 0.040;
         } else if (matId == MAT_MOSS) {
             float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0) * lerp(0.65, 1.25, texHeight);
@@ -683,8 +698,19 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
     float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
 
-    float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist);
-    float csmShadow = computeCsmShadow(tid.xy, worldPos, geomN, L, depth);
+    // Decoupled temporal interleaved gradient noise (IGN) across CSM, contact shadows, and VCT.
+    float ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))
+        + float(uM9.control.x & 15u) * 0.618034);
+    float ignContact = frac(ign + 0.381966);
+    float ignGiRot = frac(ign + 0.618034);
+    float ignGiDist = frac(ign + 0.754877);
+
+    float csmAngle = 6.2831853 * ign;
+    float csmSin = sin(csmAngle);
+    float csmCos = cos(csmAngle);
+
+    float csmShadow = computeCsmShadow(worldPos, geomN, L, depth, csmSin, csmCos);
+    float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
     float shadow = contactShadow * csmShadow;
 
     float ssao = computeScreenSpaceAO(tid.xy, depth);
@@ -697,13 +723,14 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         sss = leafTint * sunLight * sssTerm * lerp(0.45, 1.0, vertexAO);
     }
 
-    // Indirect ambient: 5-cone Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
+    // Indirect ambient: 3-cone IGN-rotated Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
     float skyFactor = saturate(worldN.y * 0.5 + 0.5);
     float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
     float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
     float3 ambient;
     if (uM9.control.y != 0u) {
-        float4 gi = evaluateVoxelGI(worldPos, geomN, uM9, gVoxelGiClipmap, gLinearClamp);
+        float giAngle = 6.2831853 * ignGiRot;
+        float4 gi = evaluateVoxelGI(worldPos, geomN, ignGiDist, sin(giAngle), cos(giAngle), uM9, gVoxelGiClipmap, gLinearClamp);
         ambient = albedo * ao * (gi.rgb + gi.a * skyBounce);
     } else {
         ambient = albedo * (skyBounce + groundBounce) * ao;
@@ -727,13 +754,20 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
     }
 
-    // Analytical wind-aware motion vector: replay previous-frame wind only for animated vertices.
+    // Analytical wind-aware motion vector: reuse previous-frame wind bend phase across all 3 vertices.
     float3 prevWorldPos = worldPos;
     if (hasAnimWeights) {
-        float3 pw0 = transformClusterVertex(v0, inst, uTaa.prevWind, uTaa.prevTimeSec);
-        float3 pw1 = transformClusterVertex(v1, inst, uTaa.prevWind, uTaa.prevTimeSec);
-        float3 pw2 = transformClusterVertex(v2, inst, uTaa.prevWind, uTaa.prevTimeSec);
-        prevWorldPos = beta.x * pw0 + beta.y * pw1 + beta.z * pw2;
+        if (uTaa.prevWind.w > 1e-4) {
+            float prevPhi;
+            float prevBendWave;
+            computeWindPhase(inst.variationSeed, uTaa.prevTimeSec, prevPhi, prevBendWave);
+            float3 pw0 = applyWindWithBendPhase(baseW0, v0.materialWind, uTaa.prevWind, uTaa.prevTimeSec, prevBendWave, prevPhi);
+            float3 pw1 = applyWindWithBendPhase(baseW1, v1.materialWind, uTaa.prevWind, uTaa.prevTimeSec, prevBendWave, prevPhi);
+            float3 pw2 = applyWindWithBendPhase(baseW2, v2.materialWind, uTaa.prevWind, uTaa.prevTimeSec, prevBendWave, prevPhi);
+            prevWorldPos = beta.x * pw0 + beta.y * pw1 + beta.z * pw2;
+        } else {
+            prevWorldPos = beta.x * baseW0 + beta.y * baseW1 + beta.z * baseW2;
+        }
     }
     float4 prevClip = mul(uTaa.prevVP, float4(prevWorldPos, 1.0));
     float2 velocity = float2(-2.0, -2.0);
@@ -743,6 +777,6 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     // Linear HDR output (a = 1.0) and RG16F screen-space motion vector for taa_resolve.slang.
-    gOutHdr[tid.xy] = float4(hdrColor, 1.0);
+    gOutHdr[tid.xy] = float4(sanitizeHdr3(hdrColor), 1.0);
     gMotion[tid.xy] = velocity;
 }

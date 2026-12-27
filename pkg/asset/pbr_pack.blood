@@ -1,0 +1,776 @@
+namespace asset
+
+// M11 External Photogrammetry PBR Material Pack Loader, Pure-Blood CPU Material Synthesizer,
+// and 6x2 PBR Swatch Contact-Sheet Renderer.
+//
+// Canonical 6-layer material order matching `shaders/synth_pbr_textures.slang` and `core.MAT_*`:
+//   0 = terrain (forest floor duff: overlapping pine needles + clodded humus + micro-puddles)
+//   1 = bark    (Douglas Fir warped vertical furrows + scaly plates + horizontal flakes + lichen)
+//   2 = needles (criss-crossing conifer needle bundles + dark twigs)
+//   3 = granite (Voronoi cleavage + strata + quartz speckle + mineral veins)
+//   4 = moss    (velvety inverted-Voronoi cushion domes + dense micro-tufts)
+//   5 = fern    (ribbed central rachis + chevron pinnae + fine veinlets)
+
+pub const PBR_PACK_LAYER_COUNT: u32 = 6u32
+const PBR_PACK_MIN_DIM: u32 = 4u32
+const PBR_PACK_MAX_DIM: u32 = 4096u32
+const PBR_SYNTH_MAX_DIM: u32 = 1024u32
+pub const PBR_SWATCH_MAX_TILE: u32 = 256u32
+
+/// Contiguous 6-layer GPU-ready PBR material pack (`width * height * 6 * 4` bytes per array),
+/// matching `gpu_native.upload_pbr_textures_checked`:
+/// - `albedo_ao_rgba8`: linear `albedoMod * 0.5` in RGB (neutral 1.0 => 128/255), linear micro-AO in A.
+/// - `normal_rh_rgba8`: tangent normal XY (`n * 0.5 + 0.5`) in RG, linear roughness in B, normalized height in A.
+pub struct PbrMaterialPack {
+    pub width: u32
+    pub height: u32
+    pub layer_count: u32
+    pub albedo_ao_rgba8: Vec<u8>
+    pub normal_rh_rgba8: Vec<u8>
+}
+
+/// Encoded PNG byte buffers for one PBR material layer.
+/// `albedo_png` is required; `normal_png`, `roughness_png`, and `height_png` are optional
+/// (empty vectors fall back to neutral flat normal, calibrated woodland roughness, and 128 height).
+pub struct PbrLayerPngs {
+    pub albedo_png: Vec<u8>
+    pub normal_png: Vec<u8>
+    pub roughness_png: Vec<u8>
+    pub height_png: Vec<u8>
+}
+
+@derive(Copy)
+struct PbrLayerSample {
+    height: f32
+    mod_r: f32
+    mod_g: f32
+    mod_b: f32
+    micro_ao: f32
+    roughness: f32
+}
+
+@inline(always)
+priv fn pbr_sat(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+@inline(always)
+priv fn pbr_f32_to_u8(x: f32) -> u8 {
+    let q = std.f32.round(pbr_sat(x) * 255.0).to_i32()
+    if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+@inline(always)
+priv fn pbr_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+@inline(always)
+priv fn pbr_linear_to_srgb_u8(x: f32) -> u8 {
+    let c = pbr_sat(x)
+    let srgb = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        let s1 = std.f32.sqrt(c)
+        let s2 = std.f32.sqrt(s1)
+        let s3 = std.f32.sqrt(s2)
+        pbr_sat(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3)
+    }
+    pbr_f32_to_u8(srgb)
+}
+
+priv fn build_srgb_to_half_linear_u8_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [0u8; 256]
+    let inv255: f32 = 1.0 / 255.0
+    for i in 0u64..256u64 {
+        let lin = pbr_srgb_to_linear(i.to_f32() * inv255)
+        lut[i] = pbr_f32_to_u8(lin * 0.5)
+    }
+    lut
+}
+
+priv fn default_woodland_roughness_u8(layer: u64) -> u8 {
+    if layer == 0u64 {
+        224u8 // terrain duff (~0.88)
+    } else if layer == 1u64 {
+        122u8 // wet rain-forest bark (~0.48)
+    } else if layer == 2u64 {
+        112u8 // conifer needles (~0.44)
+    } else if layer == 3u64 {
+        179u8 // slate granite (~0.70)
+    } else if layer == 4u64 {
+        230u8 // woodland moss (~0.90)
+    } else {
+        107u8 // sword fern (~0.42)
+    }
+}
+
+priv fn pbr_layer_name(layer: u64) -> str {
+    if layer == 0u64 {
+        "terrain"
+    } else if layer == 1u64 {
+        "bark"
+    } else if layer == 2u64 {
+        "needles"
+    } else if layer == 3u64 {
+        "granite"
+    } else if layer == 4u64 {
+        "moss"
+    } else {
+        "fern"
+    }
+}
+
+/// Pure PBR material pack decoder from 6 layers of encoded PNG byte buffers
+/// (`0=terrain, 1=bark, 2=needles, 3=granite, 4=moss, 5=fern`).
+/// Linearizes sRGB8 albedo (`albedo_lin * 0.5`) into `albedo_ao_rgba8` while preserving linear
+/// alpha as micro-AO, and falls back cleanly for omitted optional normal/roughness/height maps.
+pub fn pbr_pack_from_png_buffers(layers: [PbrLayerPngs]) -> PbrMaterialPack fails { PngDecodeError } {
+    if layers.len() != PBR_PACK_LAYER_COUNT.to_u64() {
+        fail PngDecodeError.UnsupportedFormat
+    }
+
+    let half_lin_lut = build_srgb_to_half_linear_u8_lut()
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let albedo_out = std.bytes.Bytes.new()
+    let normal_out = std.bytes.Bytes.new()
+
+    for layer_idx in 0u64..PBR_PACK_LAYER_COUNT.to_u64() {
+        let (aw, ah, albedo_rgba) = png_decode_rgba8(layers[layer_idx].albedo_png)?
+        if aw < PBR_PACK_MIN_DIM || ah < PBR_PACK_MIN_DIM || aw > PBR_PACK_MAX_DIM || ah > PBR_PACK_MAX_DIM {
+            fail PngDecodeError.UnsupportedFormat
+        }
+        if layer_idx == 0u64 {
+            width = aw
+            height = ah
+            let total_bytes = width.to_u64() * height.to_u64() * PBR_PACK_LAYER_COUNT.to_u64() * 4u64
+            albedo_out = std.bytes.Bytes.with_capacity(total_bytes)
+            normal_out = std.bytes.Bytes.with_capacity(total_bytes)
+        } else if aw != width || ah != height {
+            fail PngDecodeError.UnsupportedFormat
+        }
+
+        let has_normal = layers[layer_idx].normal_png.len() > 0u64
+        let normal_rgba: Vec<u8> = if has_normal {
+            let (nw, nh, npx) = png_decode_rgba8(layers[layer_idx].normal_png)?
+            if nw != width || nh != height {
+                fail PngDecodeError.UnsupportedFormat
+            }
+            move npx
+        } else {
+            []
+        }
+
+        let has_rough = layers[layer_idx].roughness_png.len() > 0u64
+        let rough_rgba: Vec<u8> = if has_rough {
+            let (rw, rh, rpx) = png_decode_rgba8(layers[layer_idx].roughness_png)?
+            if rw != width || rh != height {
+                fail PngDecodeError.UnsupportedFormat
+            }
+            move rpx
+        } else {
+            []
+        }
+
+        let has_height = layers[layer_idx].height_png.len() > 0u64
+        let height_rgba: Vec<u8> = if has_height {
+            let (hw, hh, hpx) = png_decode_rgba8(layers[layer_idx].height_png)?
+            if hw != width || hh != height {
+                fail PngDecodeError.UnsupportedFormat
+            }
+            move hpx
+        } else {
+            []
+        }
+
+        let default_rough = default_woodland_roughness_u8(layer_idx)
+        let n_pixels = width.to_u64() * height.to_u64()
+        for p in 0u64..n_pixels {
+            let off4 = p * 4u64
+            albedo_out.push_byte(half_lin_lut[albedo_rgba[off4].to_u64()])
+            albedo_out.push_byte(half_lin_lut[albedo_rgba[off4 + 1u64].to_u64()])
+            albedo_out.push_byte(half_lin_lut[albedo_rgba[off4 + 2u64].to_u64()])
+            albedo_out.push_byte(albedo_rgba[off4 + 3u64])
+
+            if has_normal {
+                normal_out.push_byte(normal_rgba[off4])
+                normal_out.push_byte(normal_rgba[off4 + 1u64])
+            } else {
+                normal_out.push_byte(128u8)
+                normal_out.push_byte(128u8)
+            }
+            let r_val = if has_rough { rough_rgba[off4] } else { default_rough }
+            let h_val = if has_height { height_rgba[off4] } else { 128u8 }
+            normal_out.push_byte(r_val)
+            normal_out.push_byte(h_val)
+        }
+    }
+
+    PbrMaterialPack {
+        width: width,
+        height: height,
+        layer_count: PBR_PACK_LAYER_COUNT,
+        albedo_ao_rgba8: std.bytes.Bytes.into_vec(move albedo_out),
+        normal_rh_rgba8: std.bytes.Bytes.into_vec(move normal_out),
+    }
+}
+
+priv fn read_optional_png_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+/// Loads a 6-layer external photogrammetry PBR pack from `dir`:
+/// - Required: `<dir>/{terrain,bark,needles,granite,moss,fern}_albedo.png`
+/// - Optional: `<dir>/<layer>_{normal,roughness,height}.png` (missing files fall back cleanly).
+pub fn load_pbr_pack_from_dir(
+    dir: str,
+) -> PbrMaterialPack needs { std.sys.Fs } fails { std.sys.IoError, PngDecodeError } {
+    let layers: Vec<PbrLayerPngs> = Vec.with_capacity(PBR_PACK_LAYER_COUNT.to_u64())
+    for i in 0u64..PBR_PACK_LAYER_COUNT.to_u64() {
+        let name = pbr_layer_name(i)
+        let albedo_png = std.sys.Fs.read("${dir}/${name}_albedo.png")?
+        let normal_png = read_optional_png_file("${dir}/${name}_normal.png")
+        let roughness_png = read_optional_png_file("${dir}/${name}_roughness.png")
+        let height_png = read_optional_png_file("${dir}/${name}_height.png")
+        layers.push(PbrLayerPngs {
+            albedo_png: move albedo_png,
+            normal_png: move normal_png,
+            roughness_png: move roughness_png,
+            height_png: move height_png,
+        })
+    }
+    pbr_pack_from_png_buffers(layers)?
+}
+
+// ============================================================================
+// Pure-Blood Tileable Periodic Noise + 6-Layer Photogrammetry-Grade CPU PBR Synth
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn pcg_hash(v: u32) -> u32 {
+    let state = v * 747796405u32 + 2891336453u32
+    let word = ((state >> ((state >> 28u32) + 4u32)) ^ state) * 277803737u32
+    (word >> 22u32) ^ word
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_u2(px: u32, py: u32, seed: u32) -> f32 {
+    let h = pcg_hash(px + pcg_hash(py + pcg_hash(seed)))
+    (h & 0x00FF_FFFFu32).to_f32() * (1.0 / 16777216.0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_u2_vec(px: u32, py: u32, seed: u32) -> (f32, f32) {
+    let h0 = pcg_hash(px + pcg_hash(py + pcg_hash(seed)))
+    let h1 = pcg_hash(h0 ^ 0x9E37_79B9u32)
+    let inv: f32 = 1.0 / 16777216.0
+    ((h0 & 0x00FF_FFFFu32).to_f32() * inv, (h1 & 0x00FF_FFFFu32).to_f32() * inv)
+}
+
+@inline(always)
+priv fn wrap_i32_mod(v: i32, per: i32) -> u32 {
+    let m = v % per
+    (if m < 0 { m + per } else { m }).to_u32()
+}
+
+@inline(always)
+priv fn frac_f32(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@inline(always)
+priv fn tile_value_noise(u: f32, v: f32, per_x: u32, per_y: u32, seed: u32) -> f32 {
+    let px = frac_f32(u) * per_x.to_f32()
+    let py = frac_f32(v) * per_y.to_f32()
+    let fx = std.f32.floor(px)
+    let fy = std.f32.floor(py)
+    let tx = px - fx
+    let ty = py - fy
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+
+    let px_i = per_x.to_i32()
+    let py_i = per_y.to_i32()
+    let ix0 = wrap_i32_mod(fx.to_i32(), px_i)
+    let iy0 = wrap_i32_mod(fy.to_i32(), py_i)
+    let ix1 = if ix0 + 1u32 < per_x { ix0 + 1u32 } else { 0u32 }
+    let iy1 = if iy0 + 1u32 < per_y { iy0 + 1u32 } else { 0u32 }
+
+    let a = hash_u2(ix0, iy0, seed)
+    let b = hash_u2(ix1, iy0, seed)
+    let c = hash_u2(ix0, iy1, seed)
+    let d = hash_u2(ix1, iy1, seed)
+    std.f32.lerp(std.f32.lerp(a, b, ux), std.f32.lerp(c, d, ux), uy)
+}
+
+priv fn tile_fbm(u: f32, v: f32, base_per_x: u32, base_per_y: u32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let px = base_per_x
+    let py = base_per_y
+    for i in 0u32..4u32 {
+        sum += amp * tile_value_noise(u, v, px, py, seed + i * 97u32)
+        norm += amp
+        px *= 2u32
+        py *= 2u32
+        amp *= 0.5
+    }
+    sum / norm
+}
+
+/// Seamless periodic cellular Voronoi returning `(f1, f2 - f1, cell_id)`.
+priv fn tile_voronoi(u: f32, v: f32, per_x: u32, per_y: u32, seed: u32) -> (f32, f32, f32) {
+    let px = frac_f32(u) * per_x.to_f32()
+    let py = frac_f32(v) * per_y.to_f32()
+    let bx = std.f32.floor(px).to_i32()
+    let by = std.f32.floor(py).to_i32()
+    let lx = px - bx.to_f32()
+    let ly = py - by.to_f32()
+
+    let px_i = per_x.to_i32()
+    let py_i = per_y.to_i32()
+    let d1: f32 = 8.0
+    let d2: f32 = 8.0
+    let cell_id: f32 = 0.0
+
+    for dy_u in 0u32..3u32 {
+        let dy = dy_u.to_i32() - 1
+        let wy = wrap_i32_mod(by + dy, py_i)
+        let dy_f = dy.to_f32()
+        for dx_u in 0u32..3u32 {
+            let dx = dx_u.to_i32() - 1
+            let wx = wrap_i32_mod(bx + dx, px_i)
+            let (jx, jy) = hash_u2_vec(wx, wy, seed)
+            let rx = dx.to_f32() + jx - lx
+            let ry = dy_f + jy - ly
+            let d = rx * rx + ry * ry
+            if d < d1 {
+                d2 = d1
+                d1 = d
+                cell_id = hash_u2(wx, wy, seed + 53u32)
+            } else if d < d2 {
+                d2 = d
+            }
+        }
+    }
+    let f1 = std.f32.sqrt(d1)
+    let f2 = std.f32.sqrt(d2)
+    (f1, f2 - f1, cell_id)
+}
+
+@inline(always)
+priv fn lerp3(ar: f32, ag: f32, ab: f32, br: f32, bg: f32, bb: f32, t: f32) -> (f32, f32, f32) {
+    (std.f32.lerp(ar, br, t), std.f32.lerp(ag, bg, t), std.f32.lerp(ab, bb, t))
+}
+
+@inline(always)
+priv fn periodic_ridge(t: f32) -> f32 {
+    1.0 - std.f32.abs(frac_f32(t) * 2.0 - 1.0)
+}
+
+priv fn synth_layer_relief_scale(layer: u32) -> f32 {
+    if layer == core.MAT_TERRAIN {
+        0.026
+    } else if layer == core.MAT_BARK {
+        0.044
+    } else if layer == core.MAT_FOLIAGE {
+        0.028
+    } else if layer == core.MAT_ROCK {
+        0.038
+    } else if layer == core.MAT_MOSS {
+        0.032
+    } else {
+        0.024
+    }
+}
+
+priv fn synth_eval_terrain(u: f32, v: f32) -> PbrLayerSample {
+    // 3-orientation overlapping dry pine-needle terrain duff + mid-scale humus + flat puddle
+    // depression in height (kept dry in baked albedo/roughness so runtime wetness applies cleanly).
+    let macro_humus = tile_fbm(u, v, 6u32, 6u32, 101u32)
+    let mid_humus = tile_fbm(u, v, 18u32, 18u32, 113u32)
+    let (grit_f1, _, _) = tile_voronoi(u, v, 24u32, 24u32, 137u32)
+    let raw_na = 1.0 - std.f32.abs(tile_value_noise(u + v, u - v, 192u32, 8u32, 173u32) * 2.0 - 1.0)
+    let raw_nb = 1.0 - std.f32.abs(tile_value_noise(u - v, u + v, 192u32, 8u32, 211u32) * 2.0 - 1.0)
+    let raw_nc = 1.0 - std.f32.abs(tile_value_noise(u * 2.0 + v, u - v, 192u32, 8u32, 229u32) * 2.0 - 1.0)
+    let needles = std.f32.max(
+        std.f32.max(std.f32.pow(raw_na, 5.0), std.f32.pow(raw_nb, 5.0)),
+        std.f32.pow(raw_nc, 5.5),
+    )
+    let fine_grain = tile_value_noise(u, v, 256u32, 256u32, 251u32)
+
+    let h_raw = pbr_sat(
+        0.38 * macro_humus +
+            0.16 * mid_humus +
+            0.16 * (1.0 - pbr_sat(grit_f1)) +
+            0.22 * needles +
+            0.08 * fine_grain,
+    )
+    let puddle_basin = 1.0 - geom.geom_smoothstep(0.14, 0.22, h_raw)
+    let h = std.f32.lerp(h_raw, 0.16, puddle_basin * 0.85)
+
+    let (r0, g0, b0) = lerp3(
+        0.48, 0.42, 0.36, 0.98, 0.90, 0.80,
+        geom.geom_smoothstep(0.18, 0.78, 0.65 * macro_humus + 0.35 * mid_humus),
+    )
+    let (r1, g1, b1) = lerp3(r0, g0, b0, 1.26, 1.02, 0.74, needles * 0.75)
+    let moss_w = geom.geom_smoothstep(0.68, 0.90, macro_humus) * (1.0 - needles) * 0.30
+    let (r2, g2, b2) = lerp3(r1, g1, b1, 0.74, 1.08, 0.66, moss_w)
+    let detail_s = std.f32.lerp(0.86, 1.10, fine_grain) *
+        std.f32.lerp(0.74, 1.0, geom.geom_smoothstep(0.16, 0.48, h_raw))
+
+    PbrLayerSample {
+        height: h,
+        mod_r: r2 * detail_s,
+        mod_g: g2 * detail_s,
+        mod_b: b2 * detail_s,
+        micro_ao: std.f32.lerp(0.54, 1.0, geom.geom_smoothstep(0.14, 0.74, h_raw)),
+        roughness: std.f32.lerp(0.78, 0.95, pbr_sat(0.55 * needles + 0.45 * fine_grain)),
+    }
+}
+
+priv fn synth_eval_bark(u: f32, v: f32) -> PbrLayerSample {
+    let warp = 0.055 * (tile_fbm(u, v, 6u32, 3u32, 307u32) - 0.5)
+    let wu = u + warp
+
+    let furrow = tile_fbm(wu, v, 24u32, 4u32, 331u32)
+    let (_, plate_edge, plate_id) = tile_voronoi(wu, v, 18u32, 5u32, 389u32)
+    let plate_mask = geom.geom_smoothstep(0.015, 0.10, plate_edge)
+    let scale_flake = geom.geom_smoothstep(0.76, 0.86, tile_value_noise(wu, v, 12u32, 112u32, 419u32))
+    let lichen_noise = tile_fbm(u, v, 32u32, 32u32, 433u32)
+    let lichen_mask = geom.geom_smoothstep(0.66, 0.76, lichen_noise) * plate_mask
+    let fine_fiber = tile_value_noise(wu, v, 128u32, 32u32, 443u32)
+
+    let bark_plate = furrow * plate_mask
+    let h = pbr_sat(bark_plate * 0.82 - scale_flake * 0.18 + 0.12 * fine_fiber + 0.06 * plate_id * plate_mask)
+
+    let plate_var = std.f32.lerp(0.86, 1.14, plate_id)
+    let (r0, g0, b0) = lerp3(
+        0.42, 0.35, 0.30,
+        1.16 * plate_var, 0.98 * plate_var, 0.84 * plate_var,
+        geom.geom_smoothstep(0.10, 0.68, h),
+    )
+    let flake_s = std.f32.lerp(1.0, 0.72, scale_flake * 0.75)
+    let (r1, g1, b1) = lerp3(r0 * flake_s, g0 * flake_s, b0 * flake_s, 0.82, 1.08, 0.66, lichen_mask * 0.34)
+    let f_scale = std.f32.lerp(0.90, 1.08, fine_fiber)
+
+    let base_rough = std.f32.lerp(
+        0.30, 0.64,
+        pbr_sat(0.50 * fine_fiber + 0.50 * (1.0 - geom.geom_smoothstep(0.30, 0.82, h))),
+    )
+    PbrLayerSample {
+        height: h,
+        mod_r: r1 * f_scale,
+        mod_g: g1 * f_scale,
+        mod_b: b1 * f_scale,
+        micro_ao: std.f32.lerp(0.42, 1.0, geom.geom_smoothstep(0.06, 0.68, h) * std.f32.lerp(0.60, 1.0, plate_mask)),
+        roughness: std.f32.lerp(base_rough, 0.86, pbr_sat(lichen_mask * 0.45)),
+    }
+}
+
+priv fn synth_eval_needles(u: f32, v: f32) -> PbrLayerSample {
+    let r_a = 1.0 - std.f32.abs(tile_value_noise(u + v, v - u, 128u32, 6u32, 503u32) * 2.0 - 1.0)
+    let r_b = 1.0 - std.f32.abs(tile_value_noise(u - v, u + v, 128u32, 6u32, 541u32) * 2.0 - 1.0)
+    let r_c = 1.0 - std.f32.abs(tile_value_noise(u * 2.0 + v, v - u, 128u32, 6u32, 563u32) * 2.0 - 1.0)
+    let needles = std.f32.max(
+        std.f32.max(std.f32.pow(r_a, 2.5), std.f32.pow(r_b, 2.5)),
+        std.f32.pow(r_c, 2.8),
+    )
+
+    let (clump_f1, _, clump_id) = tile_voronoi(u, v, 12u32, 12u32, 577u32)
+    let twig_ridge = periodic_ridge(12.0 * u + 0.16 * (tile_value_noise(u, v, 4u32, 8u32, 593u32) - 0.5))
+    let twig_mask = (1.0 - geom.geom_smoothstep(0.040, 0.068, twig_ridge)) *
+        (1.0 - geom.geom_smoothstep(0.48, 0.82, needles))
+    let fine = tile_value_noise(u, v, 128u32, 128u32, 607u32)
+
+    let h = pbr_sat(0.48 * needles + 0.28 * (1.0 - pbr_sat(clump_f1)) + 0.14 * twig_mask + 0.10 * fine)
+
+    let (r0, g0, b0) = lerp3(0.58, 0.68, 0.56, 1.18, 1.26, 0.86, geom.geom_smoothstep(0.18, 0.82, h))
+    let c_var = std.f32.lerp(0.90, 1.10, clump_id)
+    let (r1, g1, b1) = lerp3(r0 * c_var, g0 * c_var, b0 * c_var, 0.54, 0.42, 0.32, twig_mask * 0.85)
+
+    let needle_rough = std.f32.lerp(0.56, 0.26, pbr_sat(geom.geom_smoothstep(0.25, 0.85, needles)))
+    PbrLayerSample {
+        height: h,
+        mod_r: r1,
+        mod_g: g1,
+        mod_b: b1,
+        micro_ao: std.f32.lerp(0.50, 1.0, geom.geom_smoothstep(0.10, 0.74, h)),
+        roughness: std.f32.lerp(needle_rough, 0.78, pbr_sat(twig_mask)),
+    }
+}
+
+priv fn synth_eval_granite(u: f32, v: f32) -> PbrLayerSample {
+    // Periodic low-frequency domain distortion breaks polygonal Voronoi regularity.
+    let warp_x = (tile_fbm(u, v, 4u32, 4u32, 719u32) - 0.5) * 0.065
+    let warp_y = (tile_fbm(u, v, 4u32, 4u32, 727u32) - 0.5) * 0.065
+    let wu = u + warp_x
+    let wv = v + warp_y
+
+    let strata = tile_fbm(wu, wv, 6u32, 18u32, 701u32)
+    let (_, macro_edge, macro_id) = tile_voronoi(wu, wv, 9u32, 9u32, 733u32)
+    let (sub_f1, sub_edge, _) = tile_voronoi(wu, wv, 22u32, 22u32, 769u32)
+    let sparkle = tile_value_noise(u, v, 384u32, 384u32, 809u32)
+
+    let cleavage = geom.geom_smoothstep(0.015, 0.095, macro_edge)
+    let sub_cleavage = geom.geom_smoothstep(0.02, 0.16, sub_edge)
+    let vein_mask = 1.0 - geom.geom_smoothstep(0.008, 0.024, std.f32.abs(strata - 0.5))
+    let mica_mask = geom.geom_smoothstep(0.82, 0.90, sparkle)
+
+    let h = pbr_sat(
+        (0.42 * strata + 0.34 * sub_cleavage + 0.18 * (1.0 - pbr_sat(sub_f1)) + 0.06 * vein_mask) *
+            std.f32.lerp(0.38, 1.0, cleavage),
+    )
+
+    let (sr, sg, sb) = lerp3(0.80, 0.84, 0.88, 1.12, 1.10, 1.06, macro_id)
+    let (r0, g0, b0) = lerp3(0.46, 0.48, 0.51, sr, sg, sb, cleavage * std.f32.lerp(0.68, 1.0, strata))
+    let (r1, g1, b1) = lerp3(r0, g0, b0, 1.28, 1.26, 1.20, vein_mask * cleavage * 0.55)
+    let (r2, g2, b2) = lerp3(r1, g1, b1, 1.34, 1.32, 1.28, mica_mask * 0.42)
+
+    let base_rough = std.f32.lerp(0.56, 0.84, pbr_sat(0.55 * strata + 0.45 * (1.0 - sub_cleavage)))
+    PbrLayerSample {
+        height: h,
+        mod_r: r2,
+        mod_g: g2,
+        mod_b: b2,
+        micro_ao: std.f32.lerp(0.44, 1.0, geom.geom_smoothstep(0.08, 0.62, h) * std.f32.lerp(0.54, 1.0, cleavage)),
+        roughness: std.f32.lerp(base_rough, 0.22, pbr_sat(mica_mask * 0.75)),
+    }
+}
+
+priv fn synth_eval_moss(u: f32, v: f32) -> PbrLayerSample {
+    let (tuft_f1, tuft_edge, tuft_id) = tile_voronoi(u, v, 18u32, 18u32, 907u32)
+    let mid_fluff = tile_fbm(u, v, 48u32, 48u32, 941u32)
+    let micro_fiber = tile_value_noise(u, v, 256u32, 256u32, 977u32)
+
+    let cushion = pbr_sat(1.0 - tuft_f1)
+    let h = pbr_sat(0.55 * cushion + 0.30 * mid_fluff + 0.15 * micro_fiber)
+    let crevice_mask = geom.geom_smoothstep(0.04, 0.24, tuft_edge) * geom.geom_smoothstep(0.18, 0.55, cushion)
+
+    let (r0, g0, b0) = lerp3(
+        0.40, 0.52, 0.34, 1.20, 1.30, 0.82,
+        geom.geom_smoothstep(0.16, 0.84, h) * std.f32.lerp(0.55, 1.0, crevice_mask),
+    )
+    let t_var = std.f32.lerp(0.90, 1.10, tuft_id)
+
+    PbrLayerSample {
+        height: h,
+        mod_r: r0 * t_var,
+        mod_g: g0 * t_var,
+        mod_b: b0 * t_var,
+        micro_ao: std.f32.lerp(0.38, 1.0, geom.geom_smoothstep(0.12, 0.72, h) * std.f32.lerp(0.52, 1.0, crevice_mask)),
+        roughness: std.f32.lerp(0.88, 0.96, pbr_sat(0.55 * mid_fluff + 0.45 * micro_fiber)),
+    }
+}
+
+priv fn synth_eval_fern(u: f32, v: f32) -> PbrLayerSample {
+    let organic = tile_fbm(u, v, 12u32, 16u32, 1031u32)
+    let warp_u = (tile_fbm(u, v, 4u32, 4u32, 1049u32) - 0.5) * 0.035
+    let warp_v = (tile_fbm(u, v, 4u32, 6u32, 1061u32) - 0.5) * 0.025
+    let x = std.f32.abs(frac_f32((u + warp_u) * 2.0) * 2.0 - 1.0)
+    let wv = v + warp_v
+
+    let rachis = std.f32.exp(-180.0 * x * x)
+    let pinnae = periodic_ridge(24.0 * wv - 6.0 * x)
+    let veinlets = std.f32.pow(periodic_ridge(144.0 * wv - 36.0 * x), 6.0)
+
+    let h = pbr_sat(0.42 * pinnae + 0.26 * rachis + 0.18 * veinlets + 0.14 * organic)
+
+    let (r0, g0, b0) = lerp3(
+        0.68, 0.84, 0.62, 1.18, 1.24, 0.86,
+        geom.geom_smoothstep(0.16, 0.84, 0.60 * pinnae + 0.25 * organic + 0.15 * veinlets),
+    )
+    let (r1, g1, b1) = lerp3(r0, g0, b0, 1.24, 1.28, 0.82, pbr_sat(rachis * 0.60 + veinlets * 0.25))
+
+    PbrLayerSample {
+        height: h,
+        mod_r: r1,
+        mod_g: g1,
+        mod_b: b1,
+        micro_ao: std.f32.lerp(0.62, 1.0, geom.geom_smoothstep(0.10, 0.72, h)),
+        roughness: std.f32.lerp(0.44, 0.24, pbr_sat(0.55 * pinnae + 0.25 * rachis + 0.20 * veinlets)),
+    }
+}
+
+priv fn synth_eval_layer(u: f32, v: f32, layer: u32) -> PbrLayerSample {
+    if layer == core.MAT_TERRAIN {
+        synth_eval_terrain(u, v)
+    } else if layer == core.MAT_BARK {
+        synth_eval_bark(u, v)
+    } else if layer == core.MAT_FOLIAGE {
+        synth_eval_needles(u, v)
+    } else if layer == core.MAT_ROCK {
+        synth_eval_granite(u, v)
+    } else if layer == core.MAT_MOSS {
+        synth_eval_moss(u, v)
+    } else {
+        synth_eval_fern(u, v)
+    }
+}
+
+/// Pure-Blood CPU synthesizer mirroring M11's 6 photogrammetry-grade tileable woodland materials
+/// (`terrain`, `bark`, `needles`, `granite`, `moss`, `fern`) with wrapped finite-difference
+/// tangent-space normals. `size` is clamped to `4..=1024`.
+pub fn synth_pbr_pack_cpu(size: u32) -> PbrMaterialPack {
+    let dim = if size < PBR_PACK_MIN_DIM {
+        PBR_PACK_MIN_DIM
+    } else if size > PBR_SYNTH_MAX_DIM {
+        PBR_SYNTH_MAX_DIM
+    } else {
+        size
+    }
+
+    let dim_u64 = dim.to_u64()
+    let layer_texels = dim_u64 * dim_u64
+    let layer_bytes = layer_texels * 4u64
+    let total_bytes = layer_bytes * PBR_PACK_LAYER_COUNT.to_u64()
+
+    let albedo_ao: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let normal_rh: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let heights: Vec<f32> = Vec.filled(layer_texels, 0.0)
+    let inv_dim = 1.0 / dim.to_f32()
+
+    for layer in 0u32..PBR_PACK_LAYER_COUNT {
+        let base_off = layer.to_u64() * layer_bytes
+        let relief_scale = synth_layer_relief_scale(layer)
+
+        for y in 0u32..dim {
+            let v = (y.to_f32() + 0.5) * inv_dim
+            let row_t = y.to_u64() * dim_u64
+            for x in 0u32..dim {
+                let u = (x.to_f32() + 0.5) * inv_dim
+                let s = synth_eval_layer(u, v, layer)
+                let tidx = row_t + x.to_u64()
+                heights[tidx] = s.height
+
+                let out_off = base_off + tidx * 4u64
+                albedo_ao[out_off] = pbr_f32_to_u8(s.mod_r * 0.5)
+                albedo_ao[out_off + 1u64] = pbr_f32_to_u8(s.mod_g * 0.5)
+                albedo_ao[out_off + 2u64] = pbr_f32_to_u8(s.mod_b * 0.5)
+                albedo_ao[out_off + 3u64] = pbr_f32_to_u8(s.micro_ao)
+
+                normal_rh[out_off + 2u64] = pbr_f32_to_u8(s.roughness)
+                normal_rh[out_off + 3u64] = pbr_f32_to_u8(s.height)
+            }
+        }
+
+        // Wrapped central finite-difference tangent normals from the tileable heightfield.
+        let slope_scale = 0.5 * dim.to_f32() * relief_scale
+        for y in 0u32..dim {
+            let ym = if y == 0u32 { dim - 1u32 } else { y - 1u32 }
+            let yp = if y + 1u32 < dim { y + 1u32 } else { 0u32 }
+            let row_c = y.to_u64() * dim_u64
+            let row_m = ym.to_u64() * dim_u64
+            let row_p = yp.to_u64() * dim_u64
+            for x in 0u32..dim {
+                let xm = if x == 0u32 { dim - 1u32 } else { x - 1u32 }
+                let xp = if x + 1u32 < dim { x + 1u32 } else { 0u32 }
+                let dhdu = (heights[row_c + xp.to_u64()] - heights[row_c + xm.to_u64()]) * slope_scale
+                let dhdv = (heights[row_p + x.to_u64()] - heights[row_m + x.to_u64()]) * slope_scale
+                let nx = -dhdu
+                let ny = -dhdv
+                let inv_len = 1.0 / std.f32.sqrt(nx * nx + ny * ny + 1.0)
+                let out_off = base_off + (row_c + x.to_u64()) * 4u64
+                normal_rh[out_off] = pbr_f32_to_u8((nx * inv_len) * 0.5 + 0.5)
+                normal_rh[out_off + 1u64] = pbr_f32_to_u8((ny * inv_len) * 0.5 + 0.5)
+            }
+        }
+    }
+
+    PbrMaterialPack {
+        width: dim,
+        height: dim,
+        layer_count: PBR_PACK_LAYER_COUNT,
+        albedo_ao_rgba8: move albedo_ao,
+        normal_rh_rgba8: move normal_rh,
+    }
+}
+
+/// Renders a crisp `6*tile x 2*tile` RGBA8 contact sheet ready for `core.png_encode_rgba8`:
+/// - Top row (`y in 0..tile`): sRGB-encoded `albedo_ao.rgb * AO` visualization across all 6 layers
+///   (neutral `albedoMod = 1.0` => `0.5` linear => `~188` sRGB, full headroom up to `albedoMod = 2.0`).
+/// - Bottom row (`y in tile..2*tile`): tangent normal map RGB visualization with reconstructed `Z`.
+pub fn render_pbr_swatch_sheet(pack: PbrMaterialPack) -> (u32, u32, Vec<u8>) {
+    if pack.width == 0u32 || pack.height == 0u32 ||
+        pack.width > PBR_PACK_MAX_DIM || pack.height > PBR_PACK_MAX_DIM ||
+        pack.layer_count < PBR_PACK_LAYER_COUNT {
+        return (0u32, 0u32, [])
+    }
+    let layer_bytes = pack.width.to_u64() * pack.height.to_u64() * 4u64
+    let needed = layer_bytes * PBR_PACK_LAYER_COUNT.to_u64()
+    if pack.albedo_ao_rgba8.len() < needed || pack.normal_rh_rgba8.len() < needed {
+        return (0u32, 0u32, [])
+    }
+
+    let min_dim = if pack.width < pack.height { pack.width } else { pack.height }
+    let tile = if min_dim > PBR_SWATCH_MAX_TILE { PBR_SWATCH_MAX_TILE } else { min_dim }
+    let sheet_w = tile * PBR_PACK_LAYER_COUNT
+    let sheet_h = tile * 2u32
+    let sheet_stride = sheet_w.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled(sheet_w.to_u64() * sheet_h.to_u64() * 4u64, 255u8)
+
+    let tile_u64 = tile.to_u64()
+    let pw = pack.width.to_u64()
+    let ph = pack.height.to_u64()
+    let inv255: f32 = 1.0 / 255.0
+
+    for layer in 0u64..PBR_PACK_LAYER_COUNT.to_u64() {
+        let layer_off = layer * layer_bytes
+        let col_x_bytes = layer * tile_u64 * 4u64
+
+        for ty in 0u64..tile_u64 {
+            let sy = (ty * ph) / tile_u64
+            let src_row = layer_off + sy * pw * 4u64
+            let dst_top_row = ty * sheet_stride + col_x_bytes
+            let dst_bot_row = (tile_u64 + ty) * sheet_stride + col_x_bytes
+
+            for tx in 0u64..tile_u64 {
+                let sx = (tx * pw) / tile_u64
+                let soff = src_row + sx * 4u64
+                let dx = tx * 4u64
+
+                // Top row: sRGB-encoded linear (albedo_ao.rgb * AO) so neutral 1.0 maps to
+                // 0.5 linear (~188 sRGB) without clipping albedoMod > 1.0 highlights to flat white.
+                let ao = pack.albedo_ao_rgba8[soff + 3u64].to_f32() * inv255
+                let scale = ao * inv255
+                let lr = pack.albedo_ao_rgba8[soff].to_f32() * scale
+                let lg = pack.albedo_ao_rgba8[soff + 1u64].to_f32() * scale
+                let lb = pack.albedo_ao_rgba8[soff + 2u64].to_f32() * scale
+                out[dst_top_row + dx] = pbr_linear_to_srgb_u8(lr)
+                out[dst_top_row + dx + 1u64] = pbr_linear_to_srgb_u8(lg)
+                out[dst_top_row + dx + 2u64] = pbr_linear_to_srgb_u8(lb)
+                out[dst_top_row + dx + 3u64] = 255u8
+
+                // Bottom row: tangent normal map RGB with reconstructed unit Z.
+                let nx = (pack.normal_rh_rgba8[soff].to_f32() * inv255) * 2.0 - 1.0
+                let ny = (pack.normal_rh_rgba8[soff + 1u64].to_f32() * inv255) * 2.0 - 1.0
+                let xy_sq = nx * nx + ny * ny
+                let (ux, uy, uz) = if xy_sq < 1.0 {
+                    (nx, ny, std.f32.sqrt(1.0 - xy_sq))
+                } else {
+                    let inv_xy = 1.0 / std.f32.sqrt(xy_sq)
+                    (nx * inv_xy, ny * inv_xy, 0.0f32)
+                }
+                out[dst_bot_row + dx] = pbr_f32_to_u8(ux * 0.5 + 0.5)
+                out[dst_bot_row + dx + 1u64] = pbr_f32_to_u8(uy * 0.5 + 0.5)
+                out[dst_bot_row + dx + 2u64] = pbr_f32_to_u8(uz * 0.5 + 0.5)
+                out[dst_bot_row + dx + 3u64] = 255u8
+            }
+        }
+    }
+
+    (sheet_w, sheet_h, move out)
+}

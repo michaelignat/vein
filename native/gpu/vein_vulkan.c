@@ -3595,8 +3595,9 @@ int32_t vein_gpu_render_headless(
         }
         for (uint32_t m = 0u; m < VEIN_BLOOM_MIP_COUNT - 1u; ++m) {
             const uint32_t ubo_slot = VEIN_BLOOM_MIP_COUNT + (VEIN_BLOOM_MIP_COUNT - 2u - m);
+            const uint32_t compute_ev = (m == VEIN_BLOOM_MIP_COUNT - 2u) ? 1u : 0u;
             VeinBloomUniforms bu;
-            vein_fill_bloom_uniforms(&bu, dev->bloom_w[m + 1u], dev->bloom_h[m + 1u], dev->bloom_w[m], dev->bloom_h[m], 0u);
+            vein_fill_bloom_uniforms(&bu, dev->bloom_w[m + 1u], dev->bloom_h[m + 1u], dev->bloom_w[m], dev->bloom_h[m], compute_ev);
             vkCmdUpdateBuffer(cmd, dev->ubo_bloom.buffer, (VkDeviceSize)ubo_slot * dev->ubo_bloom_stride, sizeof(bu), &bu);
         }
     }

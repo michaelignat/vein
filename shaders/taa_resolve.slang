@@ -17,6 +17,32 @@ import abi;
 [[vk::binding(8, 0)]] Texture2D<float> gPrevDepth;
 [[vk::binding(9, 0)]] Texture2D<float4> gBloomTex;
 
+// Fast-math-safe per-channel HDR sanitization: rejects NaN/negative to 0.0 and clamps
+// values >= 32000.0 (including +Inf) well below FP16 max (65504.0).
+float sanitizeHdrChannel(float x) {
+    uint bits = asuint(x);
+    uint absBits = bits & 0x7FFFFFFFu;
+    bool isNegOrNaN = ((bits & 0x80000000u) != 0u) || (absBits > 0x7F800000u);
+    bool isHugeOrInf = absBits >= 0x46FA0000u; // 32000.0f
+    return isNegOrNaN ? 0.0 : (isHugeOrInf ? 32000.0 : x);
+}
+
+float3 sanitizeHdr3(float3 c) {
+    return float3(
+        sanitizeHdrChannel(c.x),
+        sanitizeHdrChannel(c.y),
+        sanitizeHdrChannel(c.z)
+    );
+}
+
+float sanitizeEV(float ev) {
+    uint absBits = asuint(ev) & 0x7FFFFFFFu;
+    if (absBits >= 0x7F800000u) {
+        return 0.0;
+    }
+    return clamp(ev, -3.0, 2.0);
+}
+
 float3 rgbToYCoCg(float3 rgb) {
     float y  =  0.25 * rgb.r + 0.50 * rgb.g + 0.25 * rgb.b;
     float co =  0.50 * rgb.r                - 0.50 * rgb.b;
@@ -120,7 +146,7 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    float3 curRgb = max(current.rgb, float3(0.0, 0.0, 0.0));
+    float3 curRgb = sanitizeHdr3(current.rgb);
     float3 resolved = curRgb;
 
     if (useHistory) {
@@ -132,7 +158,7 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
             [unroll]
             for (int dx = -1; dx <= 1; ++dx) {
                 int2 p = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), maxPx);
-                float3 c = rgbToYCoCg(max(gCurrentHdr.Load(int3(p, 0)).rgb, float3(0.0, 0.0, 0.0)));
+                float3 c = rgbToYCoCg(sanitizeHdr3(gCurrentHdr.Load(int3(p, 0)).rgb));
                 sum += c;
                 sumSq += c * c;
             }
@@ -142,17 +168,40 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
         float3 boxMin = mu - 1.25 * sigma;
         float3 boxMax = mu + 1.25 * sigma;
 
-        float3 histRgb = sampleHistoryCatmullRom5(histUV, texSize, invTexSize);
+        float3 histRgb = sanitizeHdr3(sampleHistoryCatmullRom5(histUV, texSize, invTexSize));
         float3 histClamped = yCoCgToRgb(clamp(rgbToYCoCg(histRgb), boxMin, boxMax));
         float alpha = lerp(0.08, 0.25, saturate(length(motion) * 40.0));
         resolved = lerp(histClamped, curRgb, alpha);
     }
 
-    gNextHistoryHdr[tid.xy] = float4(resolved, 1.0);
-    float3 finalHdr = resolved;
+    resolved = sanitizeHdr3(resolved);
+
+    float adaptedEV = 0.0;
     if (enableBloom) {
-        float3 bloom = max(gBloomTex.SampleLevel(gLinearClamp, uv, 0.0).rgb, float3(0.0, 0.0, 0.0));
-        finalHdr = lerp(resolved, bloom, 0.04);
+        float targetEV = sanitizeEV(gBloomTex.Load(int3(0, 0, 0)).a);
+        if (doReset) {
+            adaptedEV = targetEV;
+        } else {
+            float prevEV = sanitizeEV(gHistoryHdr.Load(int3(0, 0, 0)).a);
+            adaptedEV = lerp(prevEV, targetEV, 0.035);
+        }
     }
-    gOutDisplay[tid.xy] = float4(encodeDisplayColor(finalHdr), 1.0);
+    float nextHistAlpha = (tid.x == 0u && tid.y == 0u) ? adaptedEV : 1.0;
+    gNextHistoryHdr[tid.xy] = float4(resolved, nextHistAlpha);
+
+    float3 finalHdr = resolved;
+    float vig = 1.0;
+    if (enableBloom) {
+        float3 bloom = sanitizeHdr3(gBloomTex.SampleLevel(gLinearClamp, uv, 0.0).rgb);
+        finalHdr = lerp(resolved, bloom, 0.04);
+        float aspect = texSize.x / max(texSize.y, 1.0);
+        float2 aspectScale = (aspect >= 1.0)
+            ? float2(1.0, 1.0 / aspect)
+            : float2(aspect, 1.0);
+        float2 q = (uv * 2.0 - 1.0) * aspectScale;
+        float vDenom = 1.0 + 0.085 * dot(q, q);
+        vig = 1.0 / (vDenom * vDenom);
+    }
+    float3 exposedHdr = finalHdr * (exp2(adaptedEV) * vig);
+    gOutDisplay[tid.xy] = float4(encodeDisplayColor(exposedHdr), 1.0);
 }

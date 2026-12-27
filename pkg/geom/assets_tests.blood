@@ -626,3 +626,182 @@ test "gen_hero_douglas_fir produces 20k-42k tri botanical conifer with valid mes
         assert tc >= 20000u64 && tc <= 42000u64
     }
 }
+
+test "gen_hero_spruce_tree produces 18k-34k tri narrow blue-spruce spire with valid meshlets, CLOD, and voxels" {
+    let hero = gen_hero_spruce_tree(77u32)
+    let hero_dup = gen_hero_spruce_tree(77u32)
+    assert hero.positions.len() == hero_dup.positions.len()
+    assert hero.indices.len() == hero_dup.indices.len()
+
+    assert_valid_raw_asset(hero, true)
+    let tri_count = hero.indices.len() / 3u64
+    assert tri_count >= 18000u64 && tri_count <= 34000u64
+
+    let (box_all, _) = core.bounds_from_points(hero.positions)
+    assert box_all.max.y >= 15.0 && box_all.max.y <= 19.6
+    let fir = gen_hero_douglas_fir(77u32)
+    let (fir_box, _) = core.bounds_from_points(fir.positions)
+    assert (box_all.max.x - box_all.min.x) < (fir_box.max.x - fir_box.min.x)
+
+    let bark_verts: u64 = 0u64
+    let fol_verts: u64 = 0u64
+    let min_fol_ao: u8 = 255u8
+    let max_fol_ao: u8 = 0u8
+    let max_bend: u8 = 0u8
+    let max_flutter: u8 = 0u8
+    for i in 0u64..hero.positions.len() {
+        let (r, g, b, ao) = core.unpack_tint_ao(hero.tint_ao[i])
+        let (mat, sub, bend, flutter) = core.unpack_material_wind(hero.material_wind[i])
+        if mat == core.MAT_BARK {
+            bark_verts += 1u64
+            assert sub == 0u32 && flutter == 0u8
+            assert r >= 34u8 && r <= 82u8 && g >= 26u8 && g <= 65u8 && b >= 21u8 && b <= 50u8
+        } else if mat == core.MAT_FOLIAGE {
+            fol_verts += 1u64
+            assert sub == 1u32
+            assert r >= 44u8 && r <= 96u8 && g >= 62u8 && g <= 116u8 && b >= 58u8 && b <= 108u8
+            assert g >= b && b >= r
+            assert ao >= 45u8
+            if ao < min_fol_ao { min_fol_ao = ao }
+            if ao > max_fol_ao { max_fol_ao = ao }
+        }
+        if bend > max_bend { max_bend = bend }
+        if flutter > max_flutter { max_flutter = flutter }
+    }
+    assert bark_verts > 2000u64 && fol_verts > 16000u64
+    assert min_fol_ao <= 75u8 && max_fol_ao >= 235u8
+    assert max_bend > 220u8 && max_flutter > 240u8
+
+    let cooked = meshlet_build(hero, 0.01, 0.25, 0)
+    assert cooked.clusters.len() >= 200u64
+    let sum_tris: u32 = 0u32
+    for c in 0u64..cooked.clusters.len() {
+        let (vc, tc) = core.unpack_cluster_counts(cooked.clusters[c].counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        sum_tris += tc
+    }
+    assert sum_tris == tri_count.to_u32()
+
+    let dag = clod_build(hero, 5)
+    assert dag.level_count >= 2u32
+    assert dag.groups.len() >= 2u64
+    for i in 0u64..dag.clusters.len() {
+        let ch = dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+    }
+
+    let vox = voxelize_mesh_to_bricks(hero, 0.35)
+    assert vox.bricks.len() > 0u64 && vox.attrs.len() > 0u64
+    for i in 0u64..vox.attrs.len() {
+        let n = core.unpack_normal_snorm8x3(vox.attrs[i].packed_normal)
+        assert core.vec3_len(n) > 0.9
+    }
+
+    // Verify deterministic range across multiple seeds (28..32 whorls).
+    for s in 1u32..7u32 {
+        let h = gen_hero_spruce_tree(s * 29u32)
+        assert_valid_raw_asset(h, true)
+        let tc = h.indices.len() / 3u64
+        assert tc >= 18000u64 && tc <= 34000u64
+    }
+}
+
+test "gen_mossy_stump produces 500-900 tri old-growth bark stump with moss cap and valid CLOD" {
+    let stump = gen_mossy_stump(88u32)
+    let stump_dup = gen_mossy_stump(88u32)
+    assert stump.positions.len() == stump_dup.positions.len()
+    assert stump.indices.len() == stump_dup.indices.len()
+    assert !stump.two_sided
+    assert_valid_raw_asset(stump, true)
+
+    let tri_count = stump.indices.len() / 3u64
+    assert tri_count >= 500u64 && tri_count <= 900u64
+
+    let (box_all, _) = core.bounds_from_points(stump.positions)
+    assert box_all.max.y >= 0.68 && box_all.max.y <= 1.45
+    let span_x = box_all.max.x - box_all.min.x
+    assert span_x >= 1.1 && span_x <= 2.3
+
+    let bark_v: u64 = 0u64
+    let moss_v: u64 = 0u64
+    let moss_up_v: u64 = 0u64
+    let low_moss_v: u64 = 0u64
+    let low_moss_up_v: u64 = 0u64
+    for i in 0u64..stump.positions.len() {
+        let (mat, sub, bend, flutter) = core.unpack_material_wind(stump.material_wind[i])
+        assert sub == 0u32 && bend == 0u8 && flutter == 0u8
+        if mat == core.MAT_BARK { bark_v += 1u64 }
+        if mat == core.MAT_MOSS {
+            moss_v += 1u64
+            let n = stump.normals[i]
+            if n.y > 0.0 { moss_up_v += 1u64 }
+            if stump.positions[i].y < 0.35 {
+                low_moss_v += 1u64
+                if n.y > 0.0 { low_moss_up_v += 1u64 }
+            }
+        }
+    }
+    assert bark_v > 180u64 && moss_v > 80u64
+    assert moss_up_v * 2u64 > moss_v
+    assert low_moss_v >= 20u64 && low_moss_up_v * 2u64 > low_moss_v
+
+    let _ = assert_cooks_meshlets_and_clod(stump, 0.15)
+
+    for s in 1u32..7u32 {
+        let st = gen_mossy_stump(s * 37u32)
+        assert_valid_raw_asset(st, true)
+        let tc = st.indices.len() / 3u64
+        assert tc >= 500u64 && tc <= 900u64
+    }
+}
+
+test "gen_nurse_log produces 800-1400 tri decaying log with moss, sprouting ferns, spruce saplings, and valid CLOD" {
+    let log = gen_nurse_log(66u32, 4.5)
+    let log_dup = gen_nurse_log(66u32, 4.5)
+    assert log.positions.len() == log_dup.positions.len()
+    assert log.indices.len() == log_dup.indices.len()
+    assert log.two_sided
+    assert_valid_raw_asset(log, true)
+
+    let tri_count = log.indices.len() / 3u64
+    assert tri_count >= 800u64 && tri_count <= 1400u64
+
+    let (box_all, _) = core.bounds_from_points(log.positions)
+    let len_x = box_all.max.x - box_all.min.x
+    assert len_x >= 4.2 && len_x <= 5.2
+
+    let bark_v: u64 = 0u64
+    let moss_v: u64 = 0u64
+    let fern_v: u64 = 0u64
+    let sap_fol_v: u64 = 0u64
+    for i in 0u64..log.positions.len() {
+        let (mat, sub, _, _) = core.unpack_material_wind(log.material_wind[i])
+        if mat == core.MAT_BARK {
+            bark_v += 1u64
+        } else if mat == core.MAT_MOSS {
+            moss_v += 1u64
+        } else if mat == core.MAT_FERN {
+            fern_v += 1u64
+        } else if mat == core.MAT_FOLIAGE {
+            assert sub == 1u32
+            sap_fol_v += 1u64
+        }
+    }
+    assert bark_v > 200u64 && moss_v > 80u64 && fern_v > 100u64 && sap_fol_v > 80u64
+
+    let _ = assert_cooks_meshlets_and_clod(log, 0.18)
+
+    for s in 1u32..7u32 {
+        let nl = gen_nurse_log(s * 41u32, 4.2)
+        assert_valid_raw_asset(nl, true)
+        let tc = nl.indices.len() / 3u64
+        assert tc >= 800u64 && tc <= 1400u64
+    }
+
+    let short_nl = gen_nurse_log(66u32, 0.4)
+    assert_valid_raw_asset(short_nl, true)
+}

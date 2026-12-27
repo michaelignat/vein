@@ -105,6 +105,7 @@ priv struct GpuRunReport {
     taa_ms: f32
     total_ms: f32
     fps: f32
+    pbr_source: str
     output_path: str
 }
 
@@ -118,6 +119,7 @@ priv struct GpuRunConfig {
     frames_explicit: bool
     warmup_frames: u32
     shaders_dir: str
+    pbr_dir: str
     preset: gpu_native.GpuForestPreset
     debug_view: u32
 }
@@ -612,8 +614,9 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     let terrain_size: f32 = 110.0
     let terrain_res: u32 = 48u32
 
-    // Mesh catalogue: terrain hillside, 3 Douglas Firs (with 2 Hero 28k-tri foreground firs),
-    // 2 Norway Spruces, 2 Boulders, 2 Ferns, 2 Logs, and 5 M8 single-cluster groundcover species.
+    // Mesh catalogue: terrain hillside, 3 Douglas Firs (+ 2 Hero 28k-tri foreground firs),
+    // 2 Norway Spruces (+ 2 Hero 26k-tri Blue Spruces), 2 Boulders, 2 Ferns, 2 Logs,
+    // 5 M8 micro-groundcover species, plus M11 mossy stump and nurse log.
     let meshes: Vec<geom.RawMesh> = [
         geom.gen_terrain_patch(terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed),
         geom.gen_douglas_fir(42u32),
@@ -634,6 +637,10 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         geom.gen_pebble_cluster(331u32),
         geom.gen_hero_douglas_fir(42u32),
         geom.gen_hero_douglas_fir(137u32),
+        geom.gen_hero_spruce_tree(77u32),
+        geom.gen_hero_spruce_tree(211u32),
+        geom.gen_mossy_stump(88u32),
+        geom.gen_nurse_log(66u32, 4.4),
     ]
 
     let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(1024u64)
@@ -642,10 +649,10 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
     })
 
-    // 27 Douglas Firs & Norway Spruces framing a sunlit clearing and trailing into misty background hills.
-    // Foreground clearing-edge Hero Botanical Douglas Firs (28k-tri recursive branch + needle-spray silhouettes).
+    // 27 Douglas Firs & Norway/Blue Spruces framing a sunlit clearing and trailing into misty background hills.
+    // Foreground clearing-edge Hero Botanical Douglas Firs & Hero Blue Spruces (26k-28k-tri recursive silhouettes).
     instances.push(forest_place(17u32, -13.2, -10.8, 0.40, 1.04, 1.08, -0.22, t_seed))
-    instances.push(forest_place(4u32, -17.5, -16.8, 1.95, 0.98, 1.06, -0.22, t_seed))
+    instances.push(forest_place(19u32, -17.5, -16.8, 1.95, 0.98, 1.06, -0.22, t_seed))
     instances.push(forest_place(17u32, -10.8, -22.5, 3.10, 1.08, 1.12, -0.22, t_seed))
     instances.push(forest_place(5u32, -21.0, -26.5, 0.85, 1.02, 1.10, -0.22, t_seed))
     instances.push(forest_place(3u32, -13.8, -34.0, 4.20, 1.12, 1.15, -0.22, t_seed))
@@ -653,7 +660,7 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
 
     // Right clearing edge (filtering golden-hour sunbeams & casting dappled canopy shadows across the clearing).
     instances.push(forest_place(18u32, 11.4,  -10.2, 2.15, 1.00, 1.04, -0.22, t_seed))
-    instances.push(forest_place(5u32, 16.5,  -16.4, 4.60, 1.04, 1.12, -0.22, t_seed))
+    instances.push(forest_place(20u32, 16.5,  -16.4, 4.60, 1.04, 1.12, -0.22, t_seed))
     instances.push(forest_place(18u32, 9.8,   -23.2, 1.15, 1.06, 1.08, -0.22, t_seed))
     instances.push(forest_place(1u32, 20.2,  -28.5, 5.10, 1.10, 1.14, -0.22, t_seed))
     instances.push(forest_place(4u32, 13.8,  -36.0, 0.55, 1.02, 1.10, -0.22, t_seed))
@@ -682,9 +689,13 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     instances.push(forest_place(6u32, -2.0, -19.0, 4.10, 0.96, 0.90, -0.10, t_seed))
     instances.push(forest_place(7u32,  6.2, -18.2, 1.25, 1.18, 1.06, -0.08, t_seed))
 
-    // 2 Fallen Mossy Logs angling across the sunlit clearing catching golden rim light & cast shadows.
-    instances.push(forest_place(10u32, -2.0, -11.4,  0.38, 1.08, 1.08, -0.02, t_seed))
+    // Foreground Nurse Log (with moss blanket, sprouting ferns, and baby spruce saplings) + Fallen Mossy Log.
+    instances.push(forest_place(22u32, -2.0, -11.4,  0.38, 1.06, 1.06, -0.02, t_seed))
     instances.push(forest_place(11u32,  2.6, -15.4, -0.62, 1.05, 1.05, -0.02, t_seed))
+
+    // 2 Mossy Old-Growth Stumps anchoring the left and right edges of the clearing.
+    instances.push(forest_place(21u32, -7.2, -15.4, 1.10, 1.05, 1.04, -0.06, t_seed))
+    instances.push(forest_place(21u32,  7.4, -12.6, 3.85, 0.96, 1.00, -0.06, t_seed))
 
     // 12 Sword Fern Clumps framing the foreground boulders, logs, and clearing floor.
     instances.push(forest_place(8u32, -6.0,  -9.2, 0.30, 1.18, 1.12, -0.04, t_seed))
@@ -801,14 +812,20 @@ priv fn build_export_asset(asset_name: str) -> Option<geom.RawMesh> {
         .Some(geom.gen_douglas_fir(42u32))
     } else if asset_name == "hero-fir" {
         .Some(geom.gen_hero_douglas_fir(42u32))
+    } else if asset_name == "hero-spruce" {
+        .Some(geom.gen_hero_spruce_tree(77u32))
     } else if asset_name == "spruce" {
         .Some(geom.gen_spruce_tree(77u32))
     } else if asset_name == "boulder" {
         .Some(geom.gen_mossy_boulder(123u32, 1.4))
+    } else if asset_name == "stump" {
+        .Some(geom.gen_mossy_stump(88u32))
     } else if asset_name == "fern" {
         .Some(geom.gen_fern_clump(99u32))
     } else if asset_name == "log" {
         .Some(geom.gen_fallen_log(55u32, 4.2))
+    } else if asset_name == "nurse-log" {
+        .Some(geom.gen_nurse_log(66u32, 4.4))
     } else if asset_name == "grass" {
         .Some(geom.gen_grass_tuft(301u32))
     } else if asset_name == "needles" {
@@ -831,6 +848,20 @@ priv fn run_export_glb(asset_name: str, mesh: geom.RawMesh, path: str) -> str ne
         asset: asset_name.clone(),
         path: path.clone(),
         bytes: glb.len(),
+    })
+}
+
+priv fn run_preview_pbr(path: str, size: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clamped = if size > asset.PBR_SWATCH_MAX_TILE { asset.PBR_SWATCH_MAX_TILE } else { size }
+    let pack = asset.synth_pbr_pack_cpu(clamped)
+    let (sheet_w, sheet_h, rgba) = asset.render_pbr_swatch_sheet(pack)
+    let png = core.png_encode_rgba8(sheet_w, sheet_h, rgba)
+    std.sys.Fs.write(path, png)?
+    std.json.encode(PngWriteReport {
+        path: path.clone(),
+        width: sheet_w,
+        height: sheet_h,
+        bytes: png.len(),
     })
 }
 
@@ -912,6 +943,7 @@ priv fn is_known_gpu_flag(flag: str, allow_view: bool) -> bool {
         flag == "--height" ||
         flag == "--frames" ||
         flag == "--shaders" ||
+        flag == "--pbr-dir" ||
         flag == "--preset" ||
         (allow_view && flag == "--view")
 }
@@ -949,7 +981,15 @@ priv fn parse_gpu_flags(
             cfg.frames = n
             cfg.frames_explicit = true
         } else if flag == "--shaders" {
+            if val.len() == 0u64 {
+                return .Some("error: --shaders requires a non-empty directory")
+            }
             cfg.shaders_dir = val.clone()
+        } else if flag == "--pbr-dir" {
+            if val.len() == 0u64 {
+                return .Some("error: --pbr-dir requires a non-empty directory")
+            }
+            cfg.pbr_dir = val.clone()
         } else if flag == "--preset" {
             let .Some(p) = parse_gpu_preset(val) else {
                 return .Some("error: invalid --preset '${val}' (valid: clearing | dense | aerial)")
@@ -981,6 +1021,62 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         move queried
     } else {
         move caps
+    }
+
+    // Upload external photogrammetry PBR pack BEFORE loading shaders so `custom_pbr_loaded == 1`
+    // skips redundant GPU procedural PBR texture synthesis and invalid packs fail fast.
+    let pbr_source = if cfg.pbr_dir.len() > 0u64 {
+        let pack = try {
+            asset.load_pbr_pack_from_dir(cfg.pbr_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (2u8, "error: failed to read PBR pack PNGs from '${cfg.pbr_dir}'")
+            }
+            asset.PngDecodeError.BadSignature => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.BadSignature)}")
+            }
+            asset.PngDecodeError.BadChunk => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.BadChunk)}")
+            }
+            asset.PngDecodeError.BadCrc => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.BadCrc)}")
+            }
+            asset.PngDecodeError.UnsupportedFormat => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.UnsupportedFormat)}")
+            }
+            asset.PngDecodeError.BadZlib => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.BadZlib)}")
+            }
+            asset.PngDecodeError.BadAdler => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.BadAdler)}")
+            }
+            asset.PngDecodeError.Truncated => {
+                gpu_native.VeinGpuFfi.destroy(.Some(dev))
+                return (3u8, "error: invalid PNG in PBR pack '${cfg.pbr_dir}': ${png_error_message(.Truncated)}")
+            }
+        }
+        let pbr_rc = gpu_native.upload_pbr_textures_checked(
+            .Some(dev),
+            pack.width,
+            pack.height,
+            pack.layer_count,
+            pack.albedo_ao_rgba8,
+            pack.normal_rh_rgba8,
+        )
+        if pbr_rc != 0i32 {
+            gpu_native.VeinGpuFfi.destroy(.Some(dev))
+            return (2u8, "error: failed to upload external PBR textures from '${cfg.pbr_dir}' (code ${pbr_rc})")
+        }
+        cfg.pbr_dir.clone()
+    } else {
+        "synth"
     }
 
     let is_metal = active_caps.backend == gpu_native.NATIVE_BACKEND_METAL3
@@ -1153,13 +1249,26 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         taa_ms: taa_ms,
         total_ms: total_ms,
         fps: fps,
+        pbr_source: pbr_source,
         output_path: if cfg.write_png { cfg.out_path.clone() } else { "" },
     }
     (0u8, "${std.json.encode(report)}\n")
 }
 
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
+}
+
+priv fn png_error_message(e: asset.PngDecodeError) -> str {
+    match e {
+        .BadSignature => "bad PNG signature"
+        .BadChunk => "corrupt PNG chunk"
+        .BadCrc => "PNG chunk CRC mismatch"
+        .UnsupportedFormat => "unsupported PNG format (requires 8-bit RGB/RGBA non-interlaced)"
+        .BadZlib => "corrupt zlib/DEFLATE stream"
+        .BadAdler => "zlib Adler-32 checksum mismatch"
+        .Truncated => "truncated PNG file"
+    }
 }
 
 priv fn glb_error_message(e: asset.GlbError) -> str {
@@ -1198,7 +1307,7 @@ pub fn main() -> u8 {
             "${run_gpu_info()}\n"
         } else if cmd == "render-gpu" {
             if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
-                std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao]")
+                std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao]")
                 return 1u8
             }
             let cfg = GpuRunConfig {
@@ -1211,6 +1320,7 @@ pub fn main() -> u8 {
                 frames_explicit: false,
                 warmup_frames: 0u32,
                 shaders_dir: "",
+                pbr_dir: "",
                 preset: .Clearing,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
@@ -1241,6 +1351,7 @@ pub fn main() -> u8 {
                 frames_explicit: false,
                 warmup_frames: 2u32,
                 shaders_dir: "",
+                pbr_dir: "",
                 preset: .Dense,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
@@ -1300,11 +1411,11 @@ pub fn main() -> u8 {
             }
         } else if cmd == "export-glb" {
             if args.len() < 3u64 {
-                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|hero-fir|spruce|boulder|fern|log|grass|needles|clover|twigs|pebbles> <out.glb>")
+                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb>")
                 return 1u8
             }
             let .Some(mesh) = build_export_asset(args[1]) else {
-                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | hero-fir | spruce | boulder | fern | log | grass | needles | clover | twigs | pebbles)")
+                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | hero-fir | hero-spruce | spruce | boulder | stump | fern | log | nurse-log | grass | needles | clover | twigs | pebbles)")
                 return 1u8
             }
             try {
@@ -1335,6 +1446,31 @@ pub fn main() -> u8 {
             }
             try {
                 "${run_preview_forest(args[1])?}\n"
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
+                    return 2u8
+                }
+            }
+        } else if cmd == "preview-pbr" {
+            if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
+                std.sys.Stdio.eprintln("error: preview-pbr requires <path> [--size N]")
+                return 1u8
+            }
+            let pbr_size: u32 = 128u32
+            if args.len() > 2u64 {
+                if args.len() != 4u64 || args[2] != "--size" {
+                    std.sys.Stdio.eprintln("error: preview-pbr usage: preview-pbr <path> [--size N]")
+                    return 1u8
+                }
+                let .Some(sz) = parse_u32_positive(args[3]) else {
+                    std.sys.Stdio.eprintln("error: invalid --size '${args[3]}'")
+                    return 1u8
+                }
+                pbr_size = sz
+            }
+            try {
+                "${run_preview_pbr(args[1], pbr_size)?}\n"
             } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")

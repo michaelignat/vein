@@ -8,7 +8,7 @@ const CHUNK_PLTE: u32 = 0x504C_5445u32
 const CHUNK_IDAT: u32 = 0x4944_4154u32
 const CHUNK_IEND: u32 = 0x4945_4E44u32
 const PNG_MAX_DIM: u32 = 16384u32
-const PNG_MAX_RAW_BYTES: u64 = 67_108_864u64
+const PNG_MAX_RAW_BYTES: u64 = 67_112_960u64 // 4096 * (1 + 4096 * 4) for 4K RGBA8
 const PNG_MAX_CHUNK_LEN: u64 = 0x7FFF_FFFFu64
 
 /// Vein's packed 2-texture GPU PBR material layer:

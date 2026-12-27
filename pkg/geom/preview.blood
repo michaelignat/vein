@@ -906,6 +906,17 @@ priv fn preview_duff_height(x: f32, z: f32) -> f32 {
     fine_litter * 0.55 + needle_grain * 0.45
 }
 
+/// Astra's M11 height-driven crevice moss and terrain puddle wetness masks:
+/// - `m = (1 - smoothstep(0.18, 0.38, micro_height)) * smoothstep(-0.15, 0.65, geom_n_y)`
+/// - `w = (1 - smoothstep(0.18, 0.38, micro_height)) * smoothstep(0.65, 0.94, geom_n_y)`
+@inline(always)
+priv fn preview_crevice_masks(micro_height: f32, geom_n_y: f32) -> (f32, f32) {
+    let c = 1.0 - geom_smoothstep(0.18, 0.38, micro_height)
+    let m = c * geom_smoothstep(-0.15, 0.65, geom_n_y)
+    let w = c * geom_smoothstep(0.65, 0.94, geom_n_y)
+    (m, w)
+}
+
 /// Shadow-aware multi-bounce forest canopy GI replacing flat constant ground fill:
 /// - Sky dome attenuated by canopy sky visibility,
 /// - Warm emerald-ochre sunlit ground bounce upward into shadowed tree undersides, logs, and boulders,
@@ -1018,50 +1029,56 @@ priv fn preview_shade_surface(
                 let grad = core.vec3((hx - ridge) * inv_eps, (hy - ridge) * inv_eps, (hz - ridge) * inv_eps)
                 n = preview_perturb_normal(geo_n, grad, 0.018 * bump_fade)
             }
+            let (crevice_moss, _) = preview_crevice_masks(ridge, geo_n.y)
             albedo = core.vec3_scale(albedo, std.f32.lerp(0.46, 1.24, ridge))
+            albedo = preview_vec3_lerp(albedo, core.vec3(0.045, 0.095, 0.024), crevice_moss * 0.42)
             micro_ao = std.f32.lerp(0.62, 1.0, ridge)
-            roughness = 0.35
-            f0 = 0.020
+            roughness = std.f32.lerp(0.35, 0.88, crevice_moss * 0.42)
+            f0 = std.f32.lerp(0.020, 0.030, crevice_moss * 0.42)
         }
     } else if mat_id == core.MAT_ROCK {
         let macro_grain = preview_fbm_3d(world_pos.x * 3.4, world_pos.y * 3.4, world_pos.z * 3.4, 307u32)
         let fine_speckle = value_noise_3d(world_pos.x * 18.0, world_pos.y * 18.0, world_pos.z * 18.0, 409u32)
         let rock_mica = value_noise_3d(world_pos.x * 36.0, world_pos.y * 36.0, world_pos.z * 36.0, 503u32)
+        let h0 = macro_grain * 0.65 + fine_speckle * 0.35
         albedo = core.vec3_scale(albedo, std.f32.lerp(0.52, 0.96, macro_grain) * std.f32.lerp(0.72, 1.16, fine_speckle))
         let lichen_n = preview_fbm_3d(world_pos.x * 1.4 + 5.2, world_pos.y * 1.4, world_pos.z * 1.4 + 9.4, 601u32)
         let rock_lichen = geom_smoothstep(0.55, 0.88, geo_n.y) * geom_smoothstep(0.48, 0.76, lichen_n)
-        albedo = preview_vec3_lerp(albedo, core.vec3(0.042, 0.082, 0.020), rock_lichen * 0.38)
+        let (crevice_moss, _) = preview_crevice_masks(h0, geo_n.y)
+        let moss_blend = preview_sat(rock_lichen * 0.38 + crevice_moss * 0.50)
+        albedo = preview_vec3_lerp(albedo, core.vec3(0.042, 0.088, 0.022), moss_blend)
         if bump_fade > 1.0e-3 {
-            let h0 = macro_grain * 0.65 + fine_speckle * 0.35
             let eps: f32 = 0.020
             let inv_eps: f32 = 1.0 / eps
             let hx = preview_rock_height(core.vec3(world_pos.x + eps, world_pos.y, world_pos.z))
             let hy = preview_rock_height(core.vec3(world_pos.x, world_pos.y + eps, world_pos.z))
             let hz = preview_rock_height(core.vec3(world_pos.x, world_pos.y, world_pos.z + eps))
             let grad = core.vec3((hx - h0) * inv_eps, (hy - h0) * inv_eps, (hz - h0) * inv_eps)
-            n = preview_perturb_normal(geo_n, grad, 0.026 * (1.0 - rock_lichen * 0.55) * bump_fade)
+            n = preview_perturb_normal(geo_n, grad, 0.026 * (1.0 - moss_blend * 0.55) * bump_fade)
         }
         micro_ao = std.f32.lerp(0.76, 1.0, macro_grain)
-        roughness = std.f32.lerp(std.f32.lerp(0.76, 0.66, rock_mica), 0.90, rock_lichen)
-        f0 = std.f32.lerp(0.040, 0.030, rock_lichen)
+        roughness = std.f32.lerp(std.f32.lerp(0.76, 0.66, rock_mica), 0.90, moss_blend)
+        f0 = std.f32.lerp(0.040, 0.030, moss_blend)
     } else if mat_id == core.MAT_TERRAIN {
         let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
         let fine_litter = preview_value_noise_2d(world_pos.x * 1.8 + 3.7, world_pos.z * 1.8 + 11.2, 809u32)
         let needle_grain = preview_value_noise_2d(world_pos.x * 5.2 - 7.1, world_pos.z * 5.2 + 2.3, 863u32)
+        let h0 = fine_litter * 0.55 + needle_grain * 0.45
+        let (_, wetness) = preview_crevice_masks(h0, geo_n.y)
         let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, geo_n.y))
         albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
+        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, 0.46, wetness))
         if bump_fade > 1.0e-3 {
-            let h0 = fine_litter * 0.55 + needle_grain * 0.45
             let eps: f32 = 0.040
             let inv_eps: f32 = 1.0 / eps
             let hx = preview_duff_height(world_pos.x + eps, world_pos.z)
             let hz = preview_duff_height(world_pos.x, world_pos.z + eps)
             let grad = core.vec3((hx - h0) * inv_eps, 0.0, (hz - h0) * inv_eps)
-            n = preview_perturb_normal(geo_n, grad, 0.045 * bump_fade)
+            n = preview_perturb_normal(geo_n, grad, 0.045 * (1.0 - wetness * 0.82) * bump_fade)
         }
         micro_ao = std.f32.lerp(0.84, 1.0, fine_litter)
-        roughness = 0.90
-        f0 = 0.030
+        roughness = std.f32.lerp(0.90, 0.16, wetness)
+        f0 = std.f32.lerp(0.030, 0.040, wetness)
     } else if mat_id == core.MAT_MOSS {
         let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
         let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
@@ -2074,6 +2091,38 @@ priv fn preview_apply_karis_bloom(width: u32, height: u32, mut hdr: Vec<f32>) {
     }
 }
 
+/// Astra's subtle physical lens vignette `1.0 / pow(1.0 + 0.085 * dot(q, q), 2.0)`
+/// where `q = (2 * uv - 1) * (1.0, 0.5625)`.
+@inline(always)
+priv fn preview_lens_vignette_factor(u: f32, v: f32) -> f32 {
+    let qx = u * 2.0 - 1.0
+    let qy = (v * 2.0 - 1.0) * 0.5625
+    let d = 1.0 + 0.085 * (qx * qx + qy * qy)
+    1.0 / (d * d)
+}
+
+priv fn preview_apply_lens_vignette(width: u32, height: u32, mut hdr: Vec<f32>) {
+    let n_floats = width.to_u64() * height.to_u64() * 3u64
+    if width == 0u32 || height == 0u32 || hdr.len() < n_floats {
+        return
+    }
+    let inv_w = 1.0 / width.to_f32()
+    let inv_h = 1.0 / height.to_f32()
+    let w_u64 = width.to_u64()
+    for py in 0u32..height {
+        let v = (py.to_f32() + 0.5) * inv_h
+        let row = py.to_u64() * w_u64
+        for px in 0u32..width {
+            let u = (px.to_f32() + 0.5) * inv_w
+            let vig = preview_lens_vignette_factor(u, v)
+            let ho = (row + px.to_u64()) * 3u64
+            hdr[ho] *= vig
+            hdr[ho + 1u64] *= vig
+            hdr[ho + 2u64] *= vig
+        }
+    }
+}
+
 priv fn preview_finish_scene_hdr(
     ctx: PreviewRenderContext,
     ground_y: f32,
@@ -2082,13 +2131,14 @@ priv fn preview_finish_scene_hdr(
 ) -> Vec<u8> {
     preview_apply_volumetric_godrays(ctx, ground_y, zbuf, mut hdr)
     preview_apply_karis_bloom(ctx.width, ctx.height, mut hdr)
+    preview_apply_lens_vignette(ctx.width, ctx.height, mut hdr)
     preview_tonemap_hdr_to_rgba(hdr, ctx.width.to_u64() * ctx.height.to_u64(), 1.0)
 }
 
 /// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
 /// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
 /// GGX microfacet shading + forest canopy bounce GI + backlit foliage SSS, physical sky,
-/// 12-step volumetric light shafts, Karis 4-mip physical bloom, and AgX + IEC sRGB output.
+/// 16-step volumetric light shafts + physical lens vignette, Karis 4-mip physical bloom, and AgX + IEC sRGB output.
 pub fn render_scene_preview(
     meshes: [RawMesh],
     instances: [PreviewInstance],

@@ -843,6 +843,141 @@ test "preview_eval_forest_bounce_gi and volumetric light shafts respond to shado
     assert preview_sample_shadow_point(ctx_occ.shadow, core.vec3(nan_val, 2.0, -10.0)) == 1.0
 }
 
+test "M11 crevice moss/wetness masks and physical lens vignette stay within calibrated bounds" {
+    // 1) Crevice moss and puddle wetness mask bounds across heights & surface normals.
+    let (m_up, w_up) = preview_crevice_masks(0.10, 1.0)
+    assert m_up == 1.0 && w_up == 1.0
+
+    let (m_high, w_high) = preview_crevice_masks(0.50, 1.0)
+    assert m_high == 0.0 && w_high == 0.0
+
+    // Vertical rock wall (geom_n.y = 0) gets subtle moss in crevices but zero standing puddle wetness.
+    let (m_wall, w_wall) = preview_crevice_masks(0.10, 0.0)
+    assert m_wall > 0.05 && m_wall < 0.25 && w_wall == 0.0
+
+    // Underhang (geom_n.y = -0.5) gets neither moss nor puddles.
+    let (m_under, w_under) = preview_crevice_masks(0.10, -0.5)
+    assert m_under == 0.0 && w_under == 0.0
+
+    // End-to-end shading: upward-facing terrain hollow (damp puddle) is darkened relative to a steep slope
+    // at the same micro-height hollow, and upward rock crevices shift greener than downward crevices.
+    let cam = PreviewCamera { eye: core.vec3(0.0, 2.5, 4.0), target: core.vec3(0.0, 0.0, 0.0), fov_y_rad: 0.75 }
+    let light = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(2.5, 2.4, 2.2),
+        sky_color: core.vec3(0.5, 0.65, 0.9),
+        ground_color: core.vec3(0.12, 0.16, 0.08),
+    }
+    let ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    // Find a low-height terrain hollow point where preview_duff_height < 0.24.
+    let hollow_x: f32 = 0.0
+    let hollow_z: f32 = 0.0
+    let found_hollow = false
+    for iz in 0u32..40u32 {
+        for ix in 0u32..40u32 {
+            let x = ix.to_f32() * 0.25
+            let z = iz.to_f32() * 0.25
+            if preview_duff_height(x, z) < 0.24 {
+                hollow_x = x
+                hollow_z = z
+                found_hollow = true
+                break
+            }
+        }
+        if found_hollow { break }
+    }
+    assert found_hollow
+    // Under uniform isotropic ambient (sun=0, sky==ground), a flat terrain hollow is darkened by puddle wetness
+    // compared to a tilted slope at the exact same hollow point.
+    let iso_light = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(0.0, 0.0, 0.0),
+        sky_color: core.vec3(0.6, 0.6, 0.6),
+        ground_color: core.vec3(0.6, 0.6, 0.6),
+    }
+    let iso_ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let flat_duff = preview_shade_surface(
+        core.vec3(hollow_x, 0.0, hollow_z), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
+    )
+    let sloped_duff = preview_shade_surface(
+        core.vec3(hollow_x, 0.0, hollow_z), core.vec3_normalize(core.vec3(0.82, 0.57, 0.0)),
+        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
+    )
+    assert is_finite_f32(flat_duff.x) && flat_duff.x > 0.0
+    assert flat_duff.x < sloped_duff.x * 0.78
+
+    // Find a low-height rock crevice where preview_rock_height < 0.24 and confirm upward moss tinting.
+    let rock_x: f32 = 0.0
+    let rock_z: f32 = 0.0
+    let found_crevice = false
+    for iz in 0u32..40u32 {
+        for ix in 0u32..40u32 {
+            let x = ix.to_f32() * 0.22
+            let z = iz.to_f32() * 0.22
+            if preview_rock_height(core.vec3(x, 0.0, z)) < 0.24 {
+                rock_x = x
+                rock_z = z
+                found_crevice = true
+                break
+            }
+        }
+        if found_crevice { break }
+    }
+    assert found_crevice
+    let rock_up = preview_shade_surface(
+        core.vec3(rock_x, 0.0, rock_z), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.24, 0.24, 0.24), 1.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
+    )
+    let rock_under = preview_shade_surface(
+        core.vec3(rock_x, 0.0, rock_z), core.vec3(0.0, -0.5, 0.866),
+        core.vec3(0.24, 0.24, 0.24), 1.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
+    )
+    // Upward rock crevice shifts noticeably greener than neutral rock underhang at the same point.
+    assert rock_up.y / std.f32.max(rock_up.x, 1.0e-5) > rock_under.y / std.f32.max(rock_under.x, 1.0e-5) + 0.15
+
+    // Sanity check lit shading with non-zero sun too.
+    let lit_duff = preview_shade_surface(
+        core.vec3(hollow_x, 0.0, hollow_z), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    assert is_finite_f32(lit_duff.x) && lit_duff.x > 0.0
+
+    // 2) Physical lens vignette exact analytic bounds (1.0 at center, ~0.809 at corners).
+    let v_center = preview_lens_vignette_factor(0.5, 0.5)
+    let v_edge_x = preview_lens_vignette_factor(0.0, 0.5)
+    let v_edge_y = preview_lens_vignette_factor(0.5, 0.0)
+    let v_corner = preview_lens_vignette_factor(0.0, 0.0)
+    assert std.f32.abs(v_center - 1.0) < 1.0e-6
+    assert v_edge_x > 0.84 && v_edge_x < 0.86
+    assert v_edge_y > 0.94 && v_edge_y < 0.96
+    assert v_corner > 0.80 && v_corner < 0.82
+    assert v_center > v_edge_y && v_edge_y > v_edge_x && v_edge_x > v_corner
+
+    // Applying vignette to a uniform 1.0 HDR buffer leaves center near 1.0 and darkens corners gently.
+    let vw: u32 = 32u32
+    let vh: u32 = 18u32
+    let buf: Vec<f32> = Vec.filled(vw.to_u64() * vh.to_u64() * 3u64, 1.0)
+    preview_apply_lens_vignette(vw, vh, mut buf)
+    let c_off = ((vh / 2u32).to_u64() * vw.to_u64() + (vw / 2u32).to_u64()) * 3u64
+    assert buf[c_off] > 0.99 && buf[c_off] <= 1.0
+    assert buf[0u64] > 0.80 && buf[0u64] < 0.84
+    assert buf[c_off] > buf[0u64] + 0.14
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

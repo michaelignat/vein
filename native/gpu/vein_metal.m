@@ -1900,8 +1900,9 @@ int32_t vein_gpu_render_headless(
             }
 
             for (int32_t mip = (int32_t)VEIN_BLOOM_MIP_COUNT - 2; mip >= 0; --mip) {
+                const uint32_t compute_ev = (mip == (int32_t)VEIN_BLOOM_MIP_COUNT - 2) ? 1u : 0u;
                 VeinBloomUniforms bu;
-                vein_fill_bloom_uniforms(&bu, bw[mip + 1], bh[mip + 1], bw[mip], bh[mip], 0u);
+                vein_fill_bloom_uniforms(&bu, bw[mip + 1], bh[mip + 1], bw[mip], bh[mip], compute_ev);
                 id<MTLTexture> srcTex = (mip == (int32_t)VEIN_BLOOM_MIP_COUNT - 2)
                     ? m.bloomDownTex[VEIN_BLOOM_MIP_COUNT - 1u]
                     : m.bloomUpTex[(NSUInteger)(mip + 1)];

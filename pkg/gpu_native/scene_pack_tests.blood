@@ -43,7 +43,8 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
         assert forest.terrain_inv_step > 0.0
         assert forest.terrain_field_rgba32f.len() == forest.terrain_res.to_u64() * forest.terrain_res.to_u64() * 4u64
 
-        // Every cluster header fits within unified vertex and triangle buffers and respects 64v/124t limits.
+        // Every cluster header fits within unified vertex and triangle buffers, respects 64v/124t
+        // limits, and has strictly in-bounds packed local triangle indices (vein_validate_scene_upload).
         for i in 0u64..forest.clusters.len() {
             let ch = forest.clusters[i]
             let (vc, tc) = core.unpack_cluster_counts(ch.counts)
@@ -51,7 +52,35 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
             assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
             assert ch.vertex_offset.to_u64() + vc.to_u64() <= forest.vertices.len()
             assert ch.triangle_offset.to_u64() + tc.to_u64() <= forest.triangles.len()
+            for t in 0u64..tc.to_u64() {
+                let packed = forest.triangles[ch.triangle_offset.to_u64() + t]
+                assert (packed & 0xFFu32) < vc
+                assert ((packed >> 8u32) & 0xFFu32) < vc
+                assert ((packed >> 16u32) & 0xFFu32) < vc
+            }
         }
+
+        // Verify M11 Hero Blue Spruce, Mossy Stump, and Nurse Log are placed in every preset.
+        let hero_fir_cnt: u32 = 0u32
+        let hero_spruce_cnt: u32 = 0u32
+        let stump_cnt: u32 = 0u32
+        let nurse_log_cnt: u32 = 0u32
+        for i in 0u64..forest.instances.len() {
+            let aid = forest.instances[i].asset_id
+            if aid == GPU_ASSET_HERO_DOUGLAS_FIR {
+                hero_fir_cnt += 1u32
+            } else if aid == GPU_ASSET_HERO_BLUE_SPRUCE {
+                hero_spruce_cnt += 1u32
+            } else if aid == GPU_ASSET_MOSSY_STUMP {
+                stump_cnt += 1u32
+            } else if aid == GPU_ASSET_NURSE_LOG {
+                nurse_log_cnt += 1u32
+            }
+        }
+        assert hero_fir_cnt >= 4u32
+        assert hero_spruce_cnt >= 4u32
+        assert stump_cnt >= 5u32
+        assert nurse_log_cnt >= 5u32
 
         // Every work item points to a valid static instance and valid cluster.
         for i in 0u64..forest.work_items.len() {
@@ -220,6 +249,35 @@ test "emit_transformed_voxels rotates sub-voxels, brick origin, and normals accu
     let got_na = core.unpack_normal_snorm8x3((attrs_180[1u64] >> 32u64).to_u32())
     assert core.vec3_dot(got_nb, core.vec3(0.0, 0.0, -1.0)) > 0.99
     assert core.vec3_dot(got_na, core.vec3(-1.0, 0.0, 0.0)) > 0.99
+
+    // Also verify real Hero Blue Spruce 4^3 voxel bricks transform cleanly across all 4 90-deg turns.
+    let spruce_vox = geom.voxelize_mesh_to_bricks(geom.gen_hero_spruce_tree(77u32), 0.65)
+    assert spruce_vox.bricks.len() > 0u64 && spruce_vox.attrs.len() > 0u64
+    for q in 0u32..4u32 {
+        let out_b: Vec<NativeVoxelBrickHeader> = []
+        let out_a: Vec<u64> = []
+        emit_transformed_voxels(
+            spruce_vox,
+            TreeVoxelPlacement {
+                species: 3u32,
+                pos: core.vec3(-14.6, 2.0, -16.8),
+                yaw_rad: q.to_f32() * std.f32.HALF_PI,
+                scale_xz: 1.04,
+                dist_key: 0u32,
+            },
+            mut out_b,
+            mut out_a,
+        )
+        assert out_b.len() == spruce_vox.bricks.len()
+        assert out_a.len() == spruce_vox.attrs.len()
+        for bi in 0u64..out_b.len() {
+            let b = out_b[bi]
+            let occ = std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi)
+            assert occ > 0u32
+            assert b.voxel_size > 0.0
+            assert b.attribute_offset.to_u64() + occ.to_u64() <= out_a.len()
+        }
+    }
 }
 
 test "terrain_field_rgba32f matches geom.terrain_height and geom.terrain_normal" {
