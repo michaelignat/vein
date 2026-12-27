@@ -2,8 +2,10 @@
 // Built and verified on macOS 15+ arm64; not executed on Linux devbox.
 
 #import "vein_gpu_common.h"
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
 #include <stdio.h>
 
@@ -490,8 +492,28 @@ static int32_t run_metal_synth_pbr_textures(VeinMetalDevice *m, uint32_t tex_siz
     return 0;
 }
 
-static int32_t ensure_metal_render_targets(VeinGpuDevice *dev, VeinMetalDevice *m, uint32_t width, uint32_t height) {
+static int32_t ensure_metal_render_targets(
+    VeinGpuDevice *dev,
+    VeinMetalDevice *m,
+    uint32_t width,
+    uint32_t height,
+    BOOL need_display_tex
+) {
     if (m.rtWidth == width && m.rtHeight == height && m.visTex != nil) {
+        if (!need_display_tex || m.displayTex != nil) {
+            return 0;
+        }
+        MTLTextureDescriptor *dispDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                            width:width
+                                                                                           height:height
+                                                                                        mipmapped:NO];
+        dispDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        dispDesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> displayTex = [m.device newTextureWithDescriptor:dispDesc];
+        if (!displayTex) {
+            return -1;
+        }
+        m.displayTex = displayTex;
         return 0;
     }
 
@@ -558,17 +580,20 @@ static int32_t ensure_metal_render_targets(VeinGpuDevice *dev, VeinMetalDevice *
     id<MTLTexture> historyHdrTex0 = [m.device newTextureWithDescriptor:histDesc];
     id<MTLTexture> historyHdrTex1 = [m.device newTextureWithDescriptor:histDesc];
 
-    // Unified memory shared RGBA8 display texture for zero-copy CPU readback after taaResolveMain.
-    MTLTextureDescriptor *dispDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                        width:width
-                                                                                       height:height
-                                                                                    mipmapped:NO];
-    dispDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    dispDesc.storageMode = MTLStorageModeShared;
-    id<MTLTexture> displayTex = [m.device newTextureWithDescriptor:dispDesc];
+    // Unified memory shared RGBA8 display texture for zero-copy headless CPU readback after taaResolveMain.
+    id<MTLTexture> displayTex = nil;
+    if (need_display_tex) {
+        MTLTextureDescriptor *dispDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                            width:width
+                                                                                           height:height
+                                                                                        mipmapped:NO];
+        dispDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        dispDesc.storageMode = MTLStorageModeShared;
+        displayTex = [m.device newTextureWithDescriptor:dispDesc];
+    }
 
     if (!visTex || !depthTex || !prevDepthTex || !hizTex || !outHdrTex ||
-        !motionTex || !historyHdrTex0 || !historyHdrTex1 || !displayTex) {
+        !motionTex || !historyHdrTex0 || !historyHdrTex1 || (need_display_tex && !displayTex)) {
         return -1;
     }
 
@@ -1383,7 +1408,7 @@ void vein_gpu_destroy_scene(VeinGpuDevice *dev, VeinGpuScene *scene) {
     free(scene);
 }
 
-int32_t vein_gpu_render_headless(
+static int32_t metal_render_frame(
     VeinGpuDevice *dev,
     const VeinGpuScene *scene,
     const VeinCamera *camera,
@@ -1391,7 +1416,8 @@ int32_t vein_gpu_render_headless(
     uint32_t height,
     uint32_t debug_view,
     uint8_t *out_rgba8,
-    VeinFrameTimings *out_timings
+    VeinFrameTimings *out_timings,
+    id<CAMetalDrawable> drawable
 ) {
     if (!dev || !dev->impl || !scene || !scene->impl || !camera || width == 0u || height == 0u) {
         return -1;
@@ -1403,7 +1429,13 @@ int32_t vein_gpu_render_headless(
         if (!m.pipelinesReady) {
             return -1;
         }
-        if (ensure_metal_render_targets(dev, m, width, height) != 0) {
+        if (drawable != nil) {
+            if (m.taaPso == nil || drawable.texture == nil ||
+                drawable.texture.width != width || drawable.texture.height != height) {
+                return -1;
+            }
+        }
+        if (ensure_metal_render_targets(dev, m, width, height, (drawable == nil)) != 0) {
             return -1;
         }
 
@@ -1948,7 +1980,7 @@ int32_t vein_gpu_render_headless(
                 [cenc setTexture:m.depthTex atIndex:2];
                 [cenc setTexture:m.motionTex atIndex:3];
                 [cenc setTexture:writeHistTex atIndex:4];
-                [cenc setTexture:m.displayTex atIndex:5];
+                [cenc setTexture:(drawable != nil ? drawable.texture : m.displayTex) atIndex:5];
                 [cenc setTexture:m.prevDepthTex atIndex:6];
                 [cenc setTexture:bloomTex atIndex:7];
                 [cenc setSamplerState:m.linearClampSampler atIndex:0];
@@ -1971,6 +2003,9 @@ int32_t vein_gpu_render_headless(
             }
         }
 
+        if (drawable != nil) {
+            [cmdBuf presentDrawable:drawable];
+        }
         [cmdBuf commit];
         [cmdBuf waitUntilCompleted];
         if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
@@ -1990,7 +2025,7 @@ int32_t vein_gpu_render_headless(
             &dev->taa_state, activeVP, camera, scene, curJitter, debug_view,
             (enable_taa != 0u || enable_froxel != 0u || build_hiz != 0u) ? 1u : 0u);
 
-        if (out_rgba8) {
+        if (out_rgba8 && drawable == nil) {
             if (enable_taa != 0u) {
                 [m.displayTex getBytes:out_rgba8
                            bytesPerRow:(NSUInteger)width * 4u
@@ -2082,5 +2117,460 @@ int32_t vein_gpu_render_headless(
         }
 
         return 0;
+    }
+}
+
+int32_t vein_gpu_render_headless(
+    VeinGpuDevice *dev,
+    const VeinGpuScene *scene,
+    const VeinCamera *camera,
+    uint32_t width,
+    uint32_t height,
+    uint32_t debug_view,
+    uint8_t *out_rgba8,
+    VeinFrameTimings *out_timings
+) {
+    return metal_render_frame(dev, scene, camera, width, height, debug_view, out_rgba8, out_timings, nil);
+}
+
+@interface VeinViewerView : NSView
+@property (nonatomic, strong) CAMetalLayer *metalLayer;
+@end
+
+@implementation VeinViewerView
+- (instancetype)initWithFrame:(NSRect)frameRect metalLayer:(CAMetalLayer *)layer {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _metalLayer = layer;
+        self.layer = layer;
+        self.wantsLayer = YES;
+        self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+@end
+
+@interface VeinViewerDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic, assign) BOOL closed;
+@property (nonatomic, assign) BOOL needsInputReset;
+@property (nonatomic, assign) BOOL resized;
+@end
+
+@implementation VeinViewerDelegate
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    self.closed = YES;
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    self.needsInputReset = YES;
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    self.needsInputReset = YES;
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+    (void)notification;
+    self.resized = YES;
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    (void)notification;
+    self.resized = YES;
+}
+@end
+
+static BOOL sVeinAppLaunched = NO;
+
+int32_t vein_gpu_run_interactive_viewer(
+    VeinGpuDevice *dev,
+    const VeinGpuScene *scene,
+    const VeinViewerConfig *cfg
+) {
+    if (!dev || !dev->impl || !scene || !scene->impl || !cfg) {
+        return -1;
+    }
+    VeinViewerConfig resolved;
+    if (vein_validate_viewer_config(cfg, &resolved) != 0) {
+        return -1;
+    }
+
+    @autoreleasepool {
+        VeinMetalDevice *m = (__bridge VeinMetalDevice *)dev->impl;
+        if (!m.pipelinesReady || m.taaPso == nil) {
+            return -1;
+        }
+        if (![NSThread isMainThread]) {
+            fprintf(stderr, "vein_metal: vein_gpu_run_interactive_viewer must be called on the main thread\n");
+            return -1;
+        }
+
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (!sVeinAppLaunched) {
+            [app finishLaunching];
+            sVeinAppLaunched = YES;
+        }
+
+        NSRect frame = NSMakeRect(0.0, 0.0, (CGFloat)resolved.width, (CGFloat)resolved.height);
+        NSWindowStyleMask style =
+            NSWindowStyleMaskTitled |
+            NSWindowStyleMaskClosable |
+            NSWindowStyleMaskMiniaturizable |
+            NSWindowStyleMaskResizable;
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
+                                                       styleMask:style
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        if (!window) {
+            return -1;
+        }
+        window.releasedWhenClosed = NO;
+        window.title = @"Vein — Interactive Viewport | [WASD/QE+Drag, Shift, 1-6 View, R Reset, ESC Quit]";
+        [window center];
+
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = m.device;
+        // RGBA16Float supports Metal 3 access::read_write required by taaResolveMain gOutDisplay.
+        layer.pixelFormat = MTLPixelFormatRGBA16Float;
+        layer.framebufferOnly = NO;
+        layer.displaySyncEnabled = YES;
+        layer.allowsNextDrawableTimeout = YES;
+        layer.maximumDrawableCount = 2u;
+        layer.opaque = YES;
+        layer.colorspace = NSColorSpace.sRGBColorSpace.CGColorSpace;
+
+        VeinViewerView *view = [[VeinViewerView alloc] initWithFrame:window.contentView.bounds metalLayer:layer];
+        window.contentView = view;
+        [window makeFirstResponder:view];
+
+        VeinViewerDelegate *delegate = [[VeinViewerDelegate alloc] init];
+        window.delegate = delegate;
+
+        [window makeKeyAndOrderFront:nil];
+        if (@available(macOS 14.0, *)) {
+            [app activate];
+        }
+
+        VeinFlyCamera flyCam;
+        vein_fly_camera_init(&flyCam, &resolved.initial_camera);
+        uint32_t debugView = resolved.debug_view;
+
+        BOOL keyW = NO, keyA = NO, keyS = NO, keyD = NO, keyQ = NO, keyE = NO;
+        BOOL sprintHeld = NO;
+        BOOL leftDrag = NO, rightDrag = NO;
+
+        const double startTime = [NSProcessInfo processInfo].systemUptime;
+        double lastFrameTime = startTime;
+        double lastTitleTime = startTime;
+        uint32_t titleFrames = 0u;
+        double titleGpuMsSum = 0.0;
+        uint32_t nilDrawableCount = 0u;
+        int32_t rc = 0;
+
+        dev->hiz_history_valid = 0u;
+        vein_taa_history_reset(&dev->taa_state);
+
+        while (!delegate.closed) {
+            @autoreleasepool {
+                float mouseDx = 0.0f;
+                float mouseDy = 0.0f;
+
+                for (;;) {
+                    NSEvent *event = [app nextEventMatchingMask:NSEventMaskAny
+                                                      untilDate:NSDate.distantPast
+                                                         inMode:NSDefaultRunLoopMode
+                                                        dequeue:YES];
+                    if (event == nil) {
+                        break;
+                    }
+
+                    BOOL forwardToApp = YES;
+                    const BOOL forViewerWindow = (event.window == window || window.isKeyWindow);
+                    switch (event.type) {
+                        case NSEventTypeKeyDown: {
+                            if (!forViewerWindow) {
+                                break;
+                            }
+                            NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+                            unichar ch = (chars.length > 0u) ? [chars characterAtIndex:0u] : 0u;
+                            if ((event.modifierFlags & NSEventModifierFlagCommand) != 0u) {
+                                if (ch == 'q' || ch == 'w') {
+                                    [window performClose:nil];
+                                    forwardToApp = NO;
+                                }
+                                break;
+                            }
+                            forwardToApp = NO;
+                            if (event.keyCode == 53u || ch == 27u) {
+                                [window performClose:nil];
+                            } else if (ch == 'w') {
+                                keyW = YES;
+                            } else if (ch == 's') {
+                                keyS = YES;
+                            } else if (ch == 'a') {
+                                keyA = YES;
+                            } else if (ch == 'd') {
+                                keyD = YES;
+                            } else if (ch == 'q') {
+                                keyQ = YES;
+                            } else if (ch == 'e') {
+                                keyE = YES;
+                            } else if (ch == 'r' && !event.isARepeat) {
+                                vein_fly_camera_init(&flyCam, &resolved.initial_camera);
+                                mouseDx = 0.0f;
+                                mouseDy = 0.0f;
+                                dev->hiz_history_valid = 0u;
+                                vein_taa_history_reset(&dev->taa_state);
+                            } else if (!event.isARepeat) {
+                                int32_t nextView = -1;
+                                switch (event.keyCode) {
+                                    case 18u: nextView = VEIN_DEBUG_SHADED; break;
+                                    case 19u: nextView = VEIN_DEBUG_CLUSTER_ID; break;
+                                    case 20u: nextView = VEIN_DEBUG_LOD_LEVEL; break;
+                                    case 21u: nextView = VEIN_DEBUG_DEPTH; break;
+                                    case 23u: nextView = VEIN_DEBUG_NORMALS; break;
+                                    case 22u: nextView = VEIN_DEBUG_VERTEX_AO; break;
+                                    default: break;
+                                }
+                                if (nextView >= 0 && (uint32_t)nextView != debugView) {
+                                    debugView = (uint32_t)nextView;
+                                    dev->hiz_history_valid = 0u;
+                                    vein_taa_history_reset(&dev->taa_state);
+                                }
+                            }
+                            break;
+                        }
+                        case NSEventTypeKeyUp: {
+                            if (!forViewerWindow) {
+                                break;
+                            }
+                            NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+                            unichar ch = (chars.length > 0u) ? [chars characterAtIndex:0u] : 0u;
+                            if (ch == 'w') keyW = NO;
+                            else if (ch == 's') keyS = NO;
+                            else if (ch == 'a') keyA = NO;
+                            else if (ch == 'd') keyD = NO;
+                            else if (ch == 'q') keyQ = NO;
+                            else if (ch == 'e') keyE = NO;
+                            forwardToApp = NO;
+                            break;
+                        }
+                        case NSEventTypeFlagsChanged:
+                            if (forViewerWindow) {
+                                sprintHeld = (event.modifierFlags & NSEventModifierFlagShift) != 0u;
+                            }
+                            break;
+                        case NSEventTypeLeftMouseDown: {
+                            if (forViewerWindow && event.window == window) {
+                                NSPoint pt = [view convertPoint:event.locationInWindow fromView:nil];
+                                if (NSPointInRect(pt, view.bounds)) {
+                                    leftDrag = YES;
+                                }
+                            }
+                            break;
+                        }
+                        case NSEventTypeLeftMouseUp:
+                            leftDrag = NO;
+                            break;
+                        case NSEventTypeRightMouseDown: {
+                            if (forViewerWindow && event.window == window) {
+                                NSPoint pt = [view convertPoint:event.locationInWindow fromView:nil];
+                                if (NSPointInRect(pt, view.bounds)) {
+                                    rightDrag = YES;
+                                }
+                            }
+                            break;
+                        }
+                        case NSEventTypeRightMouseUp:
+                            rightDrag = NO;
+                            break;
+                        case NSEventTypeLeftMouseDragged:
+                            if (leftDrag && forViewerWindow) {
+                                mouseDx += (float)event.deltaX;
+                                mouseDy += (float)event.deltaY;
+                            }
+                            break;
+                        case NSEventTypeRightMouseDragged:
+                            if (rightDrag && forViewerWindow) {
+                                mouseDx += (float)event.deltaX;
+                                mouseDy += (float)event.deltaY;
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+
+                    if (forwardToApp) {
+                        [app sendEvent:event];
+                    }
+                }
+                [app updateWindows];
+
+                if (delegate.closed) {
+                    break;
+                }
+                if (delegate.needsInputReset) {
+                    keyW = keyA = keyS = keyD = keyQ = keyE = NO;
+                    sprintHeld = NO;
+                    leftDrag = rightDrag = NO;
+                    mouseDx = 0.0f;
+                    mouseDy = 0.0f;
+                    delegate.needsInputReset = NO;
+                }
+
+                NSRect backingRect = [view convertRectToBacking:view.bounds];
+                const double rawW = (double)backingRect.size.width;
+                const double rawH = (double)backingRect.size.height;
+                BOOL occluded = ((window.occlusionState & NSWindowOcclusionStateVisible) == 0u);
+                if (window.isMiniaturized || occluded ||
+                    !isfinite(rawW) || !isfinite(rawH) || rawW <= 0.0 || rawH <= 0.0) {
+                    nilDrawableCount = 0u;
+                    NSEvent *wake = [app nextEventMatchingMask:NSEventMaskAny
+                                                     untilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]
+                                                        inMode:NSDefaultRunLoopMode
+                                                       dequeue:YES];
+                    if (wake != nil) {
+                        [app postEvent:wake atStart:YES];
+                    }
+                    lastFrameTime = [NSProcessInfo processInfo].systemUptime;
+                    continue;
+                }
+
+                double clampedW = rawW;
+                double clampedH = rawH;
+                const double maxDim = (double)VEIN_VIEWER_MAX_DIM;
+                const double maxPixels = (double)VEIN_VIEWER_MAX_PIXELS;
+                BOOL scaledDown = NO;
+                if (clampedW > maxDim || clampedH > maxDim) {
+                    const double s = fmin(maxDim / clampedW, maxDim / clampedH);
+                    clampedW *= s;
+                    clampedH *= s;
+                    scaledDown = YES;
+                }
+                if (clampedW * clampedH > maxPixels) {
+                    const double s = sqrt(maxPixels / (clampedW * clampedH));
+                    clampedW *= s;
+                    clampedH *= s;
+                    scaledDown = YES;
+                }
+                uint32_t fbW = scaledDown ? (uint32_t)floor(clampedW) : (uint32_t)llround(clampedW);
+                uint32_t fbH = scaledDown ? (uint32_t)floor(clampedH) : (uint32_t)llround(clampedH);
+                if (fbW == 0u) fbW = 1u;
+                if (fbH == 0u) fbH = 1u;
+                if (fbW > VEIN_VIEWER_MAX_DIM) fbW = VEIN_VIEWER_MAX_DIM;
+                if (fbH > VEIN_VIEWER_MAX_DIM) fbH = VEIN_VIEWER_MAX_DIM;
+                while ((uint64_t)fbW * (uint64_t)fbH > (uint64_t)VEIN_VIEWER_MAX_PIXELS) {
+                    if (fbW >= fbH && fbW > 1u) {
+                        --fbW;
+                    } else if (fbH > 1u) {
+                        --fbH;
+                    } else {
+                        break;
+                    }
+                }
+
+                CGFloat scale = window.backingScaleFactor;
+                if (scale <= 0.0) {
+                    scale = 1.0;
+                }
+                if (layer.contentsScale != scale) {
+                    layer.contentsScale = scale;
+                }
+                CGSize wantSize = CGSizeMake((CGFloat)fbW, (CGFloat)fbH);
+                if (delegate.resized ||
+                    layer.drawableSize.width != wantSize.width ||
+                    layer.drawableSize.height != wantSize.height) {
+                    layer.drawableSize = wantSize;
+                    delegate.resized = NO;
+                }
+
+                id<CAMetalDrawable> drawable = [layer nextDrawable];
+                if (drawable == nil || drawable.texture == nil) {
+                    ++nilDrawableCount;
+                    if (nilDrawableCount > 30u) {
+                        fprintf(stderr, "vein_metal: CAMetalLayer nextDrawable returned nil %u consecutive times\n",
+                                nilDrawableCount);
+                        rc = -1;
+                        break;
+                    }
+                    lastFrameTime = [NSProcessInfo processInfo].systemUptime;
+                    continue;
+                }
+                nilDrawableCount = 0u;
+
+                const uint32_t drawW = (uint32_t)drawable.texture.width;
+                const uint32_t drawH = (uint32_t)drawable.texture.height;
+                if (drawW == 0u || drawH == 0u ||
+                    drawW > VEIN_VIEWER_MAX_DIM || drawH > VEIN_VIEWER_MAX_DIM ||
+                    (uint64_t)drawW * (uint64_t)drawH > (uint64_t)VEIN_VIEWER_MAX_PIXELS) {
+                    continue;
+                }
+
+                const double now = [NSProcessInfo processInfo].systemUptime;
+                const float dt = (float)(now - lastFrameTime);
+                lastFrameTime = now;
+                const float timeSec = resolved.initial_camera.time_sec + (float)(now - startTime);
+
+                const float fwdInput = (keyW ? 1.0f : 0.0f) - (keyS ? 1.0f : 0.0f);
+                const float rgtInput = (keyD ? 1.0f : 0.0f) - (keyA ? 1.0f : 0.0f);
+                const float upInput  = (keyE ? 1.0f : 0.0f) - (keyQ ? 1.0f : 0.0f);
+                const float curSpeed = resolved.move_speed * (sprintHeld ? resolved.sprint_multiplier : 1.0f);
+                vein_fly_camera_step(
+                    &flyCam, fwdInput, rgtInput, upInput,
+                    mouseDx, mouseDy, curSpeed, resolved.mouse_sensitivity, dt);
+
+                VeinCamera frameCam;
+                if (vein_build_fly_camera(
+                        &frameCam, &resolved.initial_camera, &flyCam,
+                        drawW, drawH, resolved.max_error_px, timeSec) != 0) {
+                    rc = -1;
+                    break;
+                }
+
+                VeinFrameTimings timings;
+                memset(&timings, 0, sizeof(timings));
+                if (metal_render_frame(
+                        dev, scene, &frameCam, drawW, drawH, debugView,
+                        NULL, &timings, drawable) != 0) {
+                    rc = -1;
+                    break;
+                }
+
+                ++titleFrames;
+                titleGpuMsSum += (double)timings.total_gpu_ns * 1e-6;
+                const double titleElapsed = now - lastTitleTime;
+                if (titleElapsed >= 0.5 && titleFrames > 0u) {
+                    const double fps = (double)titleFrames / titleElapsed;
+                    const double avgGpuMs = titleGpuMsSum / (double)titleFrames;
+                    window.title = [NSString stringWithFormat:
+                        @"Vein — %.0f FPS (%.2f ms GPU) | %u clusters | [WASD/QE+Drag, Shift, 1-6 View, R Reset, ESC Quit]",
+                        fps, avgGpuMs, timings.visible_clusters];
+                    titleFrames = 0u;
+                    titleGpuMsSum = 0.0;
+                    lastTitleTime = now;
+                }
+            }
+        }
+
+        window.delegate = nil;
+        [window orderOut:nil];
+        if (!delegate.closed) {
+            [window close];
+        }
+        dev->hiz_history_valid = 0u;
+        vein_taa_history_reset(&dev->taa_state);
+        return rc;
     }
 }

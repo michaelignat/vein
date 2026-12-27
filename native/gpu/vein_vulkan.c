@@ -4328,3 +4328,19 @@ int32_t vein_gpu_render_headless(
 
     return 0;
 }
+
+int32_t vein_gpu_run_interactive_viewer(
+    VeinGpuDevice *dev,
+    const VeinGpuScene *scene,
+    const VeinViewerConfig *cfg
+) {
+    if (!dev || !scene || !cfg) {
+        return -1;
+    }
+    VeinViewerConfig resolved;
+    if (vein_validate_viewer_config(cfg, &resolved) != 0) {
+        return -1;
+    }
+    // Interactive live viewport is unsupported on headless Linux Vulkan hosts (zero X11/Wayland deps).
+    return -3;
+}

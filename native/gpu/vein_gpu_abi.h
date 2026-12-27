@@ -384,6 +384,24 @@ _Static_assert(offsetof(VeinCamera, wind_strength) == 316, "Camera.wind_strength
 _Static_assert(offsetof(VeinCamera, fog_color) == 320, "Camera.fog_color offset");
 _Static_assert(offsetof(VeinCamera, ground_y) == 332, "Camera.ground_y offset");
 
+typedef struct VeinViewerConfig {
+    VeinCamera initial_camera;  //   0 (336B)
+    uint32_t width;             // 336 (logical points; 0 => 1280)
+    uint32_t height;            // 340 (logical points; 0 => 720)
+    uint32_t debug_view;        // 344 (0..5)
+    uint32_t flags;             // 348 (reserved; must be 0)
+    float move_speed;           // 352 (m/s; 0 => 5.0)
+    float sprint_multiplier;    // 356 (0 => 4.0)
+    float mouse_sensitivity;    // 360 (rad/delta; 0 => 0.0025)
+    float max_error_px;         // 364 (0 => 1.5)
+} VeinViewerConfig;
+
+_Static_assert(sizeof(VeinViewerConfig) == 368, "ViewerConfig size must be 368B");
+_Static_assert(_Alignof(VeinViewerConfig) == 4, "ViewerConfig alignment must be 4B");
+_Static_assert(offsetof(VeinViewerConfig, width) == 336, "ViewerConfig.width offset");
+_Static_assert(offsetof(VeinViewerConfig, move_speed) == 352, "ViewerConfig.move_speed offset");
+_Static_assert(offsetof(VeinViewerConfig, max_error_px) == 364, "ViewerConfig.max_error_px offset");
+
 typedef struct VeinShaderBlob {
     const void *data;
     size_t size;
@@ -501,6 +519,14 @@ int32_t vein_gpu_render_headless(
     uint32_t debug_view,
     uint8_t *out_rgba8,
     VeinFrameTimings *out_timings
+);
+
+// Runs an interactive live fly-cam viewport until the user closes the window.
+// Returns 0 on clean exit, -1 on invalid arguments or render failure, -3 on unsupported headless hosts.
+int32_t vein_gpu_run_interactive_viewer(
+    VeinGpuDevice *dev,
+    const VeinGpuScene *scene,
+    const VeinViewerConfig *cfg
 );
 
 #ifdef __cplusplus

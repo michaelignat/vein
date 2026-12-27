@@ -1,0 +1,630 @@
+namespace agent
+
+priv fn is_unit_vec3(v: core.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) &&
+    std.f32.abs(core.vec3_len(v) - 1.0) < 1.0e-3
+}
+
+priv fn is_unit_quat(q: core.Quat) -> bool {
+    std.f32.is_finite(q.x) && std.f32.is_finite(q.y) && std.f32.is_finite(q.z) && std.f32.is_finite(q.w) &&
+    std.f32.abs(std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) - 1.0) < 1.0e-4
+}
+
+test "world raycast hits vertical trunk, boulder sphere, horizontal log, misses, and terrain hills" {
+    let seed: u32 = 42u32
+    let base_y = geom.terrain_height(0.0, -10.0, seed)
+    let log_y = geom.terrain_height(15.0, -10.0, seed) + 2.0
+    let boulder_y = geom.terrain_height(-15.0, -10.0, seed) + 3.0
+
+    let obstacles: Vec<WorldObstacle> = [
+        world_obstacle_trunk(101u32, core.vec3(0.0, base_y, -10.0), 10.0, 0.5),
+        world_obstacle_boulder(202u32, core.vec3(-15.0, boulder_y, -10.0), 1.5),
+        world_obstacle_log(303u32, core.vec3(12.0, log_y, -10.0), core.vec3(18.0, log_y, -10.0), 0.4),
+        world_obstacle_stump(404u32, core.vec3(5.0, base_y, -25.0), 1.2, 0.6),
+    ]
+    let world = world_collider_build(seed, obstacles)
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let cands: Vec<u32> = Vec.with_capacity(16)
+
+    // 1. Vertical trunk cylinder wall hit
+    let trunk_origin = core.vec3(0.0, base_y + 3.0, 0.0)
+    let .Some(hit_trunk) = world_raycast(world, trunk_origin, core.vec3(0.0, 0.0, -1.0), 50.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !hit_trunk.hit_terrain
+    assert hit_trunk.obstacle_index == 0u32
+    assert hit_trunk.entity_id == 101u32
+    assert std.f32.abs(hit_trunk.t - 9.5) < 1.0e-3
+    assert is_unit_vec3(hit_trunk.normal)
+    assert hit_trunk.normal.z > 0.99
+
+    // 2. Boulder sphere (0-length capsule) hit
+    let boulder_origin = core.vec3(-15.0, boulder_y, 0.0)
+    let .Some(hit_boulder) = world_raycast(world, boulder_origin, core.vec3(0.0, 0.0, -1.0), 50.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !hit_boulder.hit_terrain
+    assert hit_boulder.obstacle_index == 1u32
+    assert hit_boulder.entity_id == 202u32
+    assert std.f32.abs(hit_boulder.t - 8.5) < 1.0e-3
+    assert is_unit_vec3(hit_boulder.normal)
+    assert hit_boulder.normal.z > 0.99
+
+    // 3. Horizontal log capsule hit from above
+    let log_origin = core.vec3(15.0, log_y + 5.0, -10.0)
+    let .Some(hit_log) = world_raycast(world, log_origin, core.vec3(0.0, -1.0, 0.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !hit_log.hit_terrain
+    assert hit_log.obstacle_index == 2u32
+    assert hit_log.entity_id == 303u32
+    assert std.f32.abs(hit_log.t - 4.6) < 1.0e-3
+    assert is_unit_vec3(hit_log.normal)
+    assert hit_log.normal.y > 0.99
+
+    // 4. Skyward ray misses both obstacles and terrain
+    let miss = world_raycast(world, core.vec3(0.0, base_y + 40.0, 0.0), core.vec3(0.0, 1.0, 0.0), 100.0, mut stack, mut cands)
+    match miss {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    // 5. Degenerate ray direction or non-positive max_dist returns None
+    match world_raycast(world, trunk_origin, core.vec3_zero(), 50.0, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+    match world_raycast(world, trunk_origin, core.vec3(0.0, 0.0, -1.0), 0.0, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    // 6. Downward ray hits terrain accurately with upward unit normal
+    let tx: f32 = 24.5
+    let tz: f32 = -18.25
+    let expected_h = geom.terrain_height(tx, tz, seed)
+    let .Some(hit_terr) = world_raycast(world, core.vec3(tx, expected_h + 15.0, tz), core.vec3(0.0, -1.0, 0.0), 40.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert hit_terr.hit_terrain
+    assert hit_terr.obstacle_index == RAY_HIT_TERRAIN_OBSTACLE
+    assert std.f32.abs(hit_terr.pos.y - expected_h) < 0.06
+    assert is_unit_vec3(hit_terr.normal)
+    assert hit_terr.normal.y > 0.5
+
+    // 7. Axial ray straight down onto vertical stump top hemisphere cap
+    let stump_top_y = base_y + 1.2 + 0.6
+    let .Some(hit_stump) = world_raycast(world, core.vec3(5.0, stump_top_y + 4.0, -25.0), core.vec3(0.0, -1.0, 0.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !hit_stump.hit_terrain
+    assert hit_stump.obstacle_index == 3u32
+    assert hit_stump.entity_id == 404u32
+    assert std.f32.abs(hit_stump.t - 4.0) < 1.0e-3
+    assert is_unit_vec3(hit_stump.normal)
+    assert hit_stump.normal.y > 0.99
+
+    // 8. Rounded endcap hit along horizontal log axis (+X into seg_a = (12, log_y, -10), r = 0.4)
+    let .Some(hit_log_cap) = world_raycast(world, core.vec3(6.0, log_y, -10.0), core.vec3(1.0, 0.0, 0.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !hit_log_cap.hit_terrain
+    assert hit_log_cap.obstacle_index == 2u32
+    assert std.f32.abs(hit_log_cap.t - 5.6) < 1.0e-3
+    assert is_unit_vec3(hit_log_cap.normal)
+    assert hit_log_cap.normal.x < -0.99
+}
+
+test "terrain hill occludes distant obstacles and ground/wind sampling is deterministic" {
+    let seed: u32 = 42u32
+    // Place a tall trunk buried below ground level on the far side of a hill/ridge so terrain intercepts first.
+    let start_x: f32 = 0.0
+    let start_z: f32 = 0.0
+    let start_h = geom.terrain_height(start_x, start_z, seed)
+    let far_x: f32 = 40.0
+    let far_z: f32 = 0.0
+    let far_h = geom.terrain_height(far_x, far_z, seed)
+
+    let occ_world = world_collider_build(seed, [
+        world_obstacle_trunk(777u32, core.vec3(far_x, far_h - 30.0, far_z), 25.0, 2.0),
+    ])
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let cands: Vec<u32> = Vec.with_capacity(16)
+    let ray_o = core.vec3(start_x, start_h + 2.0, start_z)
+    let ray_d = core.vec3_sub(core.vec3(far_x, far_h - 15.0, far_z), ray_o)
+    let .Some(occ_hit) = world_raycast(occ_world, ray_o, ray_d, 100.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert occ_hit.hit_terrain
+    assert occ_hit.obstacle_index == RAY_HIT_TERRAIN_OBSTACLE
+    assert is_unit_vec3(occ_hit.normal)
+
+    // Verify ground sampling returns consistent height, slope, normal, and moss + terrain biomes across the map.
+    let saw_terrain = false
+    let saw_moss = false
+    for ix in 0..24 {
+        for iz in 0..24 {
+            let x = (ix.to_f32() - 12.0) * 10.0
+            let z = (iz.to_f32() - 12.0) * 10.0
+            let gs = world_sample_ground(occ_world, x, z)
+            assert std.f32.abs(gs.height - geom.terrain_height(x, z, seed)) < 1.0e-5
+            assert is_unit_vec3(gs.normal)
+            assert std.f32.abs(gs.slope - (1.0 - gs.normal.y)) < 1.0e-5
+            if gs.material_id == core.MAT_TERRAIN { saw_terrain = true }
+            if gs.material_id == core.MAT_MOSS { saw_moss = true }
+        }
+    }
+    assert saw_terrain && saw_moss
+
+    // Wind sampling is deterministic, zero at calm strength, and aligned with weather.wind_dir.
+    let weather = weather_at_tick(6000u64, 24000u64)
+    let p = core.vec3(12.0, 3.0, -8.0)
+    let w0 = world_sample_wind(weather, p, 2.5)
+    let w1 = world_sample_wind(weather, p, 2.5)
+    assert w0 == w1
+    assert core.vec3_dot(w0, weather.wind_dir) > 0.0
+
+    let calm = WeatherState {
+        sun_dir: weather.sun_dir,
+        sun_intensity: weather.sun_intensity,
+        sky_color: weather.sky_color,
+        wind_dir: weather.wind_dir,
+        wind_strength: 0.0,
+        fog_density: weather.fog_density,
+    }
+    assert world_sample_wind(calm, p, 2.5) == core.vec3_zero()
+}
+
+test "sliding capsule depenetrates trunks and sloped logs and snaps cleanly to terrain" {
+    let seed: u32 = 42u32
+    let trunk_x: f32 = 0.0
+    let trunk_z: f32 = -5.0
+    let trunk_y = geom.terrain_height(trunk_x, trunk_z, seed)
+    let trunk_r: f32 = 0.6
+
+    let log_x: f32 = 12.0
+    let log_z: f32 = -5.0
+    let log_y0 = geom.terrain_height(log_x - 2.0, log_z, seed) + 0.5
+    let log_y1 = geom.terrain_height(log_x + 2.0, log_z, seed) + 1.1
+    let log_r: f32 = 0.45
+
+    let obstacles: Vec<WorldObstacle> = [
+        world_obstacle_trunk(1u32, core.vec3(trunk_x, trunk_y - 1.0, trunk_z), 12.0, trunk_r),
+        world_obstacle_log(2u32, core.vec3(log_x - 2.0, log_y0, log_z), core.vec3(log_x + 2.0, log_y1, log_z), log_r),
+    ]
+    let world = world_collider_build(seed, obstacles)
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let cands: Vec<u32> = Vec.with_capacity(16)
+
+    let char_r: f32 = 0.35
+    let char_h: f32 = 1.8
+
+    // Walk diagonally into trunk: must not penetrate trunk and must slide smoothly along tangent.
+    let pos = core.vec3(-0.3, trunk_y, -3.95)
+    let vel = core.vec3(1.5, -2.0, -4.0)
+    let hit_any = false
+    for _ in 0..20 {
+        let res = world_move_capsule(world, pos, vel, char_r, char_h, 0.05, mut stack, mut cands)
+        pos = res.pos
+        vel = core.vec3(1.5, -2.0, -4.0)
+        if res.hit_obstacle {
+            hit_any = true
+        }
+        // Never penetrates trunk cylinder
+        let dx = pos.x - trunk_x
+        let dz = pos.z - trunk_z
+        let horiz_dist = std.f32.sqrt(dx * dx + dz * dz)
+        assert horiz_dist >= (trunk_r + char_r) - 1.0e-3
+        // Never sinks below terrain
+        let gh = geom.terrain_height(pos.x, pos.z, seed)
+        assert pos.y >= gh - 1.0e-4
+        assert res.grounded
+        assert is_unit_vec3(res.ground_normal)
+    }
+    assert hit_any
+
+    // Walk straight into sloped log: must depenetrate and slide
+    let start_log_y = geom.terrain_height(log_x, log_z + 0.9, seed)
+    let log_res = world_move_capsule(
+        world,
+        core.vec3(log_x, start_log_y, log_z + 0.9),
+        core.vec3(0.5, 0.0, -4.0),
+        char_r,
+        char_h,
+        0.1,
+        mut stack,
+        mut cands,
+    )
+    assert log_res.hit_obstacle
+    assert log_res.pos.z > log_z + 0.5
+    assert log_res.pos.y >= geom.terrain_height(log_res.pos.x, log_res.pos.z, seed) - 1.0e-4
+    // Tangent sliding preserves sideways motion while zeroing inward normal component
+    assert std.f32.abs(log_res.vel.x) > 0.1
+}
+
+test "biped foot IK lowers pelvis and bends uphill knee on sloped terrain with valid FK" {
+    let seed: u32 = 42u32
+    let world = world_collider_build(seed, [])
+    let rig = gen_biped_rig()
+
+    // Locate a clear sloped spot on the procedural terrain (normal.y < 0.94, steep gradient along X).
+    let best_x: f32 = 0.0
+    let best_z: f32 = 0.0
+    let best_grad: f32 = 0.0
+    for ix in 0..20 {
+        for iz in 0..20 {
+            let x = (ix.to_f32() - 10.0) * 6.0
+            let z = (iz.to_f32() - 10.0) * 6.0
+            let g = world_sample_ground(world, x, z)
+            let gx = std.f32.abs(g.normal.x)
+            if gx > best_grad && g.normal.y > 0.65 {
+                best_grad = gx
+                best_x = x
+                best_z = z
+            }
+        }
+    }
+    assert best_grad > 0.2
+
+    let root_h = geom.terrain_height(best_x, best_z, seed)
+    let root_pos = core.vec3(best_x, root_h, best_z)
+
+    let flat_poses: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let ik_poses: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+    // Phase 0.25 puts both feet in symmetric mid-stride with noticeable stance separation.
+    biped_walk_pose(rig, 0.25, mut flat_poses)
+    rig_apply_biped_foot_ik(world, rig, root_pos, 0.0, 0.25, mut ik_poses)
+
+    assert ik_poses.len() == BIPED_BONE_COUNT
+    // Pelvis lowered to accommodate downhill foot without hyper-extension
+    assert ik_poses[BIPED_PELVIS.to_u64()].pos.y < flat_poses[BIPED_PELVIS.to_u64()].pos.y - 0.005
+
+    // Solve FK and verify all quaternions are finite unit length and uphill knee bends more than downhill
+    let w_pos: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_rot: Vec<core.Quat> = Vec.with_capacity(BIPED_BONE_COUNT)
+    let w_scale: Vec<core.Vec3> = Vec.with_capacity(BIPED_BONE_COUNT)
+    rig_solve_world_poses(rig, ik_poses, mut w_pos, mut w_rot, mut w_scale)
+
+    assert w_pos.len() == BIPED_BONE_COUNT
+    for i in 0..BIPED_BONE_COUNT {
+        assert std.f32.is_finite(w_pos[i].x) && std.f32.is_finite(w_pos[i].y) && std.f32.is_finite(w_pos[i].z)
+        assert is_unit_quat(w_rot[i])
+        assert is_unit_quat(ik_poses[i].rot)
+    }
+
+    let l_knee_bend = std.f32.abs(ik_poses[BIPED_L_LOWER_LEG.to_u64()].rot.x)
+    let r_knee_bend = std.f32.abs(ik_poses[BIPED_R_LOWER_LEG.to_u64()].rot.x)
+    let h_left = geom.terrain_height(best_x - 0.11, best_z, seed)
+    let h_right = geom.terrain_height(best_x + 0.11, best_z, seed)
+    if h_left > h_right {
+        assert l_knee_bend > r_knee_bend
+    } else {
+        assert r_knee_bend > l_knee_bend
+    }
+
+    // Verify stance foot sole lands accurately on sloped terrain under non-zero yaw.
+    let yaw_90 = std.f32.HALF_PI
+    rig_apply_biped_foot_ik(world, rig, root_pos, yaw_90, 0.0, mut ik_poses)
+    rig_solve_world_poses(rig, ik_poses, mut w_pos, mut w_rot, mut w_scale)
+    let r_lo_i = BIPED_R_LOWER_LEG.to_u64()
+    let r_foot_local = core.vec3_add(w_pos[r_lo_i], core.quat_rotate_vec3(w_rot[r_lo_i], core.vec3(0.0, -0.45, 0.0)))
+    let r_wx = root_pos.x + r_foot_local.z
+    let r_wz = root_pos.z - r_foot_local.x
+    let r_ground_h = geom.terrain_height(r_wx, r_wz, seed)
+    assert std.f32.abs((root_pos.y + r_foot_local.y) - r_ground_h) < 0.02
+}
+
+test "forest scene builds world collider and all hot queries execute with zero heap allocations" {
+    let spec = ForestSceneSpec {
+        seed: 77u32,
+        area_size: 160.0,
+        terrain_grid_res: 8,
+        tree_attempts: 48,
+        biped_count: 4,
+        clod_levels: 2,
+        voxel_size: 0.8,
+    }
+    let scene = build_agent_forest_scene(spec)
+    let world = world_collider_from_forest_scene(scene, spec.seed)
+    assert world.obstacles.len() == scene.tree_count
+    assert world.bvh.nodes.len() > 0
+
+    let weather = weather_at_tick(6000u64, 24000u64)
+    let rig = scene.biped_rig
+    let stack: Vec<u32> = Vec.with_capacity(128)
+    let cands: Vec<u32> = Vec.with_capacity(world.obstacles.len() + 16)
+    let local_poses: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+
+    let root_h = geom.terrain_height(4.0, -6.0, spec.seed)
+    let root_pos = core.vec3(4.0, root_h, -6.0)
+
+    // Warm up once before measuring heap_allocs delta across all 5 hot queries
+    let _ = world_sample_ground(world, 4.0, -6.0)
+    let _ = world_sample_wind(weather, root_pos, 1.25)
+    let _ = world_raycast(world, core.vec3(4.0, root_h + 10.0, -6.0), core.vec3(0.0, -1.0, 0.0), 50.0, mut stack, mut cands)
+    let _ = world_move_capsule(world, root_pos, core.vec3(1.5, -1.0, -2.0), 0.35, 1.8, 0.016, mut stack, mut cands)
+    rig_apply_biped_foot_ik(world, rig, root_pos, 0.4, 0.3, mut local_poses)
+
+    let allocs_before = std.perf.heap_allocs()
+    for i in 0..32 {
+        let f = i.to_f32()
+        let gs = world_sample_ground(world, 4.0 + f * 0.5, -6.0 - f * 0.3)
+        assert is_unit_vec3(gs.normal)
+        assert gs.slope >= 0.0 && gs.slope <= 1.0
+        assert gs.material_id == core.MAT_TERRAIN || gs.material_id == core.MAT_ROCK || gs.material_id == core.MAT_MOSS
+
+        let wv = world_sample_wind(weather, core.vec3(4.0 + f, gs.height + 2.0, -6.0), 0.5 + f * 0.1)
+        assert core.vec3_dot(wv, weather.wind_dir) > 0.0
+
+        let _ = world_raycast(
+            world,
+            core.vec3(4.0 + f * 0.5, gs.height + 8.0, -6.0),
+            core.vec3(0.2, -1.0, -0.3),
+            60.0,
+            mut stack,
+            mut cands,
+        )
+
+        let mv = world_move_capsule(
+            world,
+            core.vec3(4.0 + f * 0.25, gs.height, -6.0),
+            core.vec3(1.0, -0.5, -1.5),
+            0.35,
+            1.8,
+            0.016,
+            mut stack,
+            mut cands,
+        )
+        assert std.f32.is_finite(mv.pos.y)
+
+        rig_apply_biped_foot_ik(world, rig, core.vec3(4.0 + f * 0.25, gs.height, -6.0), f * 0.1, f * 0.03, mut local_poses)
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "raycast edge cases: inside capsule/boulder, parallel tilted log, and non-finite/MAX inputs" {
+    let seed: u32 = 42u32
+    let base_y = geom.terrain_height(0.0, -10.0, seed)
+    let log_a = core.vec3(10.0, base_y + 12.0, -10.0)
+    let log_b = core.vec3(13.0, base_y + 16.0, -10.0) // length 5.0, unit axis = (0.6, 0.8, 0.0)
+    let log_r: f32 = 0.5
+
+    let obstacles: Vec<WorldObstacle> = [
+        world_obstacle_trunk(11u32, core.vec3(0.0, base_y, -10.0), 10.0, 0.6),
+        world_obstacle_boulder(22u32, core.vec3(-10.0, base_y + 5.0, -10.0), 1.2),
+        world_obstacle_log(33u32, log_a, log_b, log_r),
+    ]
+    let world = world_collider_build(seed, obstacles)
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let cands: Vec<u32> = Vec.with_capacity(16)
+
+    // 1. Ray starting inside trunk capsule (off-axis and exact axis center) returns t == 0.0
+    let .Some(in_trunk) = world_raycast(world, core.vec3(0.2, base_y + 4.0, -10.0), core.vec3(0.0, 0.0, -1.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !in_trunk.hit_terrain
+    assert in_trunk.entity_id == 11u32
+    assert in_trunk.t == 0.0
+    assert is_unit_vec3(in_trunk.normal)
+    assert in_trunk.normal.x > 0.99
+
+    let .Some(in_trunk_axis) = world_raycast(world, core.vec3(0.0, base_y + 4.0, -10.0), core.vec3(0.0, 0.0, -1.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !in_trunk_axis.hit_terrain
+    assert in_trunk_axis.t == 0.0
+    assert is_unit_vec3(in_trunk_axis.normal)
+
+    // 2. Ray starting inside boulder sphere (off-center and exact center) returns t == 0.0
+    let .Some(in_boulder) = world_raycast(world, core.vec3(-10.0, base_y + 5.4, -10.0), core.vec3(1.0, 0.0, 0.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !in_boulder.hit_terrain
+    assert in_boulder.entity_id == 22u32
+    assert in_boulder.t == 0.0
+    assert is_unit_vec3(in_boulder.normal)
+    assert in_boulder.normal.y > 0.99
+
+    let .Some(in_boulder_center) = world_raycast(world, core.vec3(-10.0, base_y + 5.0, -10.0), core.vec3(1.0, 0.0, 0.0), 20.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !in_boulder_center.hit_terrain
+    assert in_boulder_center.t == 0.0
+    assert is_unit_vec3(in_boulder_center.normal)
+
+    // 3. Ray strictly parallel to tilted log: hit inside radius and miss outside radius
+    let log_axis = core.vec3(0.6, 0.8, 0.0)
+    let log_perp = core.vec3(0.8, -0.6, 0.0)
+    let par_hit_origin = core.vec3_add(core.vec3_sub(log_a, core.vec3_scale(log_axis, 5.0)), core.vec3_scale(log_perp, 0.25))
+    let .Some(par_hit) = world_raycast(world, par_hit_origin, log_axis, 30.0, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert !par_hit.hit_terrain
+    assert par_hit.entity_id == 33u32
+    let expected_t = 5.0 - std.f32.sqrt(log_r * log_r - 0.25 * 0.25)
+    assert std.f32.abs(par_hit.t - expected_t) < 1.0e-3
+    assert is_unit_vec3(par_hit.normal)
+
+    let par_miss_origin = core.vec3_add(core.vec3_sub(log_a, core.vec3_scale(log_axis, 5.0)), core.vec3_scale(log_perp, 0.8))
+    match world_raycast(world, par_miss_origin, log_axis, 30.0, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    // 4. Non-finite inputs (Inf/NaN) and std.f32.MAX max_dist return cleanly with zero hang or NaN
+    let inf = std.f32.INFINITY
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    let safe_o = core.vec3(0.0, base_y + 10.0, 0.0)
+
+    match world_raycast(world, safe_o, core.vec3(0.0, -1.0, 0.0), inf, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+    match world_raycast(world, safe_o, core.vec3(0.0, -1.0, 0.0), nan, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+    match world_raycast(world, safe_o, core.vec3(inf, 0.0, 0.0), 50.0, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+    match world_raycast(world, core.vec3(nan, base_y + 5.0, 0.0), core.vec3(0.0, -1.0, 0.0), 50.0, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    // Huge finite max_dist (std.f32.MAX) terminates cleanly on both skyward miss and horizontal/downward rays
+    match world_raycast(world, core.vec3(0.0, 40.0, 0.0), core.vec3(0.0, 1.0, 0.0), std.f32.MAX, mut stack, mut cands) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+    match world_raycast(world, core.vec3(20.0, 30.0, 20.0), core.vec3(1.0, 0.0, 0.0), std.f32.MAX, mut stack, mut cands) {
+        .None => {}
+        .Some(h_hit) => {
+            assert std.f32.is_finite(h_hit.t) && h_hit.t >= 0.0
+            assert is_unit_vec3(h_hit.normal)
+        }
+    }
+    let .Some(max_down) = world_raycast(world, core.vec3(24.0, 40.0, 24.0), core.vec3(0.0, -1.0, 0.0), std.f32.MAX, mut stack, mut cands) else {
+        assert false
+        return
+    }
+    assert max_down.hit_terrain
+    assert std.f32.is_finite(max_down.t) && max_down.t > 0.0
+    assert is_unit_vec3(max_down.normal)
+}
+
+test "capsule jump takeoff at 120 Hz, high-speed anti-tunneling, and coincident segment centers" {
+    let seed: u32 = 42u32
+    let trunk_x: f32 = 0.0
+    let trunk_z: f32 = -5.0
+    let trunk_y = geom.terrain_height(trunk_x, trunk_z, seed)
+    let trunk_r: f32 = 0.6
+    let char_r: f32 = 0.35
+    let char_h: f32 = 1.8
+
+    let world = world_collider_build(seed, [
+        world_obstacle_trunk(100u32, core.vec3(trunk_x, trunk_y - 1.0, trunk_z), 12.0, trunk_r),
+    ])
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let cands: Vec<u32> = Vec.with_capacity(16)
+
+    // 1. Jumping upward at 120 Hz (vel.y = 4.0, dt = 0.008 -> dy = 0.032 < 0.05 stick threshold)
+    // must lift off cleanly with grounded == false and pos.y > ground.
+    let jump_x: f32 = 10.0
+    let jump_z: f32 = 10.0
+    let jump_ground = geom.terrain_height(jump_x, jump_z, seed)
+    let jump_res = world_move_capsule(
+        world,
+        core.vec3(jump_x, jump_ground, jump_z),
+        core.vec3(0.0, 4.0, 0.0),
+        char_r,
+        char_h,
+        0.008,
+        mut stack,
+        mut cands,
+    )
+    assert !jump_res.grounded
+    assert jump_res.pos.y > jump_ground + 0.025
+    assert jump_res.vel.y > 3.9
+
+    // 2. High-speed step directly into trunk (|vel| * dt = 2.0 > r + obs_r = 0.95)
+    // must be blocked on the near (+Z) side with zero tunneling.
+    let start_z = trunk_z + 1.5
+    let start_y = geom.terrain_height(trunk_x, start_z, seed)
+    let fast_res = world_move_capsule(
+        world,
+        core.vec3(trunk_x, start_y, start_z),
+        core.vec3(0.0, 0.0, -40.0),
+        char_r,
+        char_h,
+        0.05,
+        mut stack,
+        mut cands,
+    )
+    assert fast_res.hit_obstacle
+    assert fast_res.pos.z >= trunk_z + (trunk_r + char_r) - 1.0e-3
+    assert fast_res.pos.y >= geom.terrain_height(fast_res.pos.x, fast_res.pos.z, seed) - 1.0e-4
+
+    // 3. Coincident segment centers (both direct parallel/crossing segments and capsule-on-trunk axis)
+    let (ca, cb) = closest_points_segments(
+        core.vec3(0.0, 0.0, 0.0),
+        core.vec3(0.0, 2.0, 0.0),
+        core.vec3(0.0, 0.0, 0.0),
+        core.vec3(0.0, 2.0, 0.0),
+    )
+    assert core.vec3_len_sq(core.vec3_sub(ca, cb)) < 1.0e-10
+
+    let (xa, xb) = closest_points_segments(
+        core.vec3(-1.0, 1.0, 0.0),
+        core.vec3(1.0, 1.0, 0.0),
+        core.vec3(0.0, 0.0, 0.0),
+        core.vec3(0.0, 2.0, 0.0),
+    )
+    assert core.vec3_len_sq(core.vec3_sub(xa, core.vec3(0.0, 1.0, 0.0))) < 1.0e-10
+    assert core.vec3_len_sq(core.vec3_sub(xb, core.vec3(0.0, 1.0, 0.0))) < 1.0e-10
+
+    let (pa, pb) = closest_points_segments(
+        core.vec3(1.0, 2.0, 3.0),
+        core.vec3(1.0, 2.0, 3.0),
+        core.vec3(1.0, 2.0, 3.0),
+        core.vec3(1.0, 2.0, 3.0),
+    )
+    assert pa == pb
+
+    // Capsule starting directly on trunk centerline depenetrates cleanly without NaN
+    let coinc_res = world_move_capsule(
+        world,
+        core.vec3(trunk_x, trunk_y, trunk_z),
+        core.vec3(0.0, 0.0, -1.0),
+        char_r,
+        char_h,
+        0.016,
+        mut stack,
+        mut cands,
+    )
+    assert coinc_res.hit_obstacle
+    assert std.f32.is_finite(coinc_res.pos.x) && std.f32.is_finite(coinc_res.pos.y) && std.f32.is_finite(coinc_res.pos.z)
+    let cdx = coinc_res.pos.x - trunk_x
+    let cdz = coinc_res.pos.z - trunk_z
+    assert std.f32.sqrt(cdx * cdx + cdz * cdz) >= (trunk_r + char_r) - 1.0e-3
+
+    // Non-finite capsule velocity / wind / foot IK inputs produce finite outputs
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    let bad_move = world_move_capsule(
+        world,
+        core.vec3(jump_x, jump_ground, jump_z),
+        core.vec3(nan, 0.0, 0.0),
+        char_r,
+        char_h,
+        0.016,
+        mut stack,
+        mut cands,
+    )
+    assert std.f32.is_finite(bad_move.pos.x) && std.f32.is_finite(bad_move.vel.x)
+
+    let vert_wind = WeatherState {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_intensity: 1.0,
+        sky_color: core.vec3(0.5, 0.6, 0.8),
+        wind_dir: core.vec3(0.0, 1.0, 0.0),
+        wind_strength: 1.0,
+        fog_density: 0.01,
+    }
+    let vw = world_sample_wind(vert_wind, core.vec3(1.0, 2.0, 3.0), 1.0)
+    assert std.f32.is_finite(vw.x) && std.f32.is_finite(vw.y) && std.f32.is_finite(vw.z)
+    assert world_sample_wind(vert_wind, core.vec3(nan, 0.0, 0.0), 1.0) == core.vec3_zero()
+}

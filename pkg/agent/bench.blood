@@ -53,3 +53,97 @@ pub fn bench_classify_lod_tiers_50k(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn make_bench_forest_collider(seed: u32, count: u64) -> WorldCollider {
+    let obstacles: Vec<WorldObstacle> = Vec.with_capacity(count)
+    for i in 0..count {
+        let gx = (i % 32).to_f32() * 6.0 - 96.0
+        let gz = -((i / 32).to_f32() * 6.0) - 6.0
+        let gy = geom.terrain_height(gx, gz, seed)
+        if i % 8 == 0 {
+            obstacles.push(world_obstacle_boulder(i.to_u32(), core.vec3(gx, gy + 0.6, gz), 0.9))
+        } else if i % 8 == 1 {
+            obstacles.push(world_obstacle_log(
+                i.to_u32(),
+                core.vec3(gx - 2.0, gy + 0.35, gz),
+                core.vec3(gx + 2.0, gy + 0.45, gz + 0.8),
+                0.35,
+            ))
+        } else {
+            obstacles.push(world_obstacle_trunk(i.to_u32(), core.vec3(gx, gy, gz), 12.0, 0.38))
+        }
+    }
+    world_collider_build(seed, obstacles)
+}
+
+pub fn bench_world_raycast_1k(mut b: std.perf.Bencher) -> u64 {
+    let seed: u32 = 42u32
+    let world = make_bench_forest_collider(seed, 512u64)
+    let stack: Vec<u32> = Vec.with_capacity(128)
+    let cands: Vec<u32> = Vec.with_capacity(512)
+
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..1000 {
+            let fx = (i % 50).to_f32() * 3.0 - 75.0
+            let fz = -((i / 50).to_f32() * 6.0) - 4.0
+            let fy = geom.terrain_height(fx, fz, seed) + 2.5
+            match world_raycast(world, core.vec3(fx, fy, fz), core.vec3(0.15, -0.25, -0.95), 45.0, mut stack, mut cands) {
+                .Some(hit) => {
+                    acc = acc.wrapping_add(std.f32.to_bits(hit.t).to_u64())
+                }
+                .None => {}
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_world_move_capsule_1k(mut b: std.perf.Bencher) -> u64 {
+    let seed: u32 = 42u32
+    let world = make_bench_forest_collider(seed, 512u64)
+    let stack: Vec<u32> = Vec.with_capacity(128)
+    let cands: Vec<u32> = Vec.with_capacity(512)
+
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..1000 {
+            let fx = (i % 32).to_f32() * 6.0 - 95.3
+            let fz = -((i / 32).to_f32() * 6.0) - 5.2
+            let fy = geom.terrain_height(fx, fz, seed)
+            let res = world_move_capsule(
+                world,
+                core.vec3(fx, fy, fz),
+                core.vec3(1.8, -1.5, -2.6),
+                0.35,
+                1.8,
+                0.016,
+                mut stack,
+                mut cands,
+            )
+            acc = acc.wrapping_add(std.f32.to_bits(res.pos.y).to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_biped_foot_ik_1k(mut b: std.perf.Bencher) -> u64 {
+    let seed: u32 = 42u32
+    let world = world_collider_build(seed, [])
+    let rig = gen_biped_rig()
+    let locals: Vec<BonePose> = Vec.with_capacity(BIPED_BONE_COUNT)
+
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..1000 {
+            let fx = (i % 40).to_f32() * 2.5 - 50.0
+            let fz = -((i / 40).to_f32() * 2.5) - 4.0
+            let fy = geom.terrain_height(fx, fz, seed)
+            let phase = i.to_f32() * 0.001
+            let yaw = i.to_f32() * 0.01
+            rig_apply_biped_foot_ik(world, rig, core.vec3(fx, fy, fz), yaw, phase, mut locals)
+            acc = acc.wrapping_add(std.f32.to_bits(locals[BIPED_L_LOWER_LEG.to_u64()].rot.x).to_u64())
+        }
+    }
+    acc
+}

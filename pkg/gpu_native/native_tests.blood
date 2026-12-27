@@ -18,6 +18,8 @@ test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
     assert std.mem.align_of<NativeFrameTimings>() == 8u64
     assert std.mem.size_of<NativeCamera>() == 336u64
     assert std.mem.align_of<NativeCamera>() == 4u64
+    assert std.mem.size_of<NativeViewerConfig>() == 368u64
+    assert std.mem.align_of<NativeViewerConfig>() == 4u64
     assert std.mem.size_of<NativeShaderBlob>() == 16u64
     assert std.mem.align_of<NativeShaderBlob>() == 8u64
     assert std.mem.size_of<NativeShaderBundleDesc>() == 240u64
@@ -181,6 +183,121 @@ test "VeinGpuFfi links all C ABI symbols and handles null handles without crashi
             mut px,
             mut timings,
         ) == -1i32
+
+        let viewer_cfg = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        assert VeinGpuFfi.run_interactive_viewer(.None, .None, viewer_cfg) == -1i32
+        assert run_interactive_viewer_checked(.None, .None, viewer_cfg) == -1i32
+    }
+}
+
+test "native_viewer_config_default sets expected tuning defaults and checked wrapper validates inputs" {
+    let cam = native_camera_empty()
+    cam.proj_params[0] = 0.97427858
+    cam.proj_params[1] = 1.73205081
+    cam.proj_params[2] = 0.25
+    let cfg = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_NORMALS)
+    assert cfg.width == 1280u32
+    assert cfg.height == 720u32
+    assert cfg.debug_view == NATIVE_DEBUG_NORMALS
+    assert cfg.flags == 0u32
+    assert cfg.move_speed == 5.0
+    assert cfg.sprint_multiplier == 4.0
+    assert cfg.mouse_sensitivity == 0.0025
+    assert cfg.max_error_px == 1.5
+    assert cfg.initial_camera.proj_params[1] == 1.73205081
+    assert cfg.initial_camera.proj_params[2] == 0.25
+
+    provide { VeinGpuFfi } {
+        // Valid config with null handles fails closed with -1 in C.
+        assert run_interactive_viewer_checked(.None, .None, cfg) == -1i32
+
+        let bad_flags = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_flags.flags = 1u32
+        assert run_interactive_viewer_checked(.None, .None, bad_flags) == -1i32
+
+        let bad_view = native_viewer_config_default(cam, 1280u32, 720u32, 6u32)
+        assert run_interactive_viewer_checked(.None, .None, bad_view) == -1i32
+
+        let bad_speed = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_speed.move_speed = -1.0
+        assert run_interactive_viewer_checked(.None, .None, bad_speed) == -1i32
+
+        let nan_val: f32 = 0.0 / 0.0
+
+        // Reject p11 <= 0 and near_z <= 0.
+        let bad_p11_zero = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_p11_zero.initial_camera.proj_params[1] = 0.0
+        assert run_interactive_viewer_checked(.None, .None, bad_p11_zero) == -1i32
+
+        let bad_p11_neg = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_p11_neg.initial_camera.proj_params[1] = -1.5
+        assert run_interactive_viewer_checked(.None, .None, bad_p11_neg) == -1i32
+
+        let bad_near_zero = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_near_zero.initial_camera.proj_params[2] = 0.0
+        assert run_interactive_viewer_checked(.None, .None, bad_near_zero) == -1i32
+
+        let bad_near_neg = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_near_neg.initial_camera.proj_params[2] = -0.1
+        assert run_interactive_viewer_checked(.None, .None, bad_near_neg) == -1i32
+
+        // Reject NaN tuning params.
+        let bad_nan_speed = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_speed.move_speed = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_speed) == -1i32
+
+        let bad_nan_sprint = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_sprint.sprint_multiplier = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_sprint) == -1i32
+
+        let bad_nan_sens = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_sens.mouse_sensitivity = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_sens) == -1i32
+
+        let bad_nan_err = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_err.max_error_px = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_err) == -1i32
+
+        // Reject NaN camera position & inherited camera fields.
+        let bad_nan_pos_x = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_pos_x.initial_camera.camera_pos_and_lod_scale[0] = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_pos_x) == -1i32
+
+        let bad_nan_pos_y = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_pos_y.initial_camera.camera_pos_and_lod_scale[1] = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_pos_y) == -1i32
+
+        let bad_nan_pos_z = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_pos_z.initial_camera.camera_pos_and_lod_scale[2] = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_pos_z) == -1i32
+
+        let bad_nan_time = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_time.initial_camera.time_sec = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_time) == -1i32
+
+        let bad_nan_sun = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_sun.initial_camera.sun_dir_and_intensity[0] = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_sun) == -1i32
+
+        let bad_nan_fog = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_nan_fog.initial_camera.fog_color[2] = nan_val
+        assert run_interactive_viewer_checked(.None, .None, bad_nan_fog) == -1i32
+
+        // Reject oversize dimensions (> 8192) and pixel budget overflow (> 16,777,216).
+        let bad_wide = native_viewer_config_default(cam, 8193u32, 720u32, NATIVE_DEBUG_SHADED)
+        assert run_interactive_viewer_checked(.None, .None, bad_wide) == -1i32
+
+        let bad_tall = native_viewer_config_default(cam, 1280u32, 8193u32, NATIVE_DEBUG_SHADED)
+        assert run_interactive_viewer_checked(.None, .None, bad_tall) == -1i32
+
+        let bad_pixels = native_viewer_config_default(cam, 8192u32, 4096u32, NATIVE_DEBUG_SHADED)
+        assert run_interactive_viewer_checked(.None, .None, bad_pixels) == -1i32
+
+        // Reject overflowing derived sprint_speed.
+        let bad_sprint_overflow = native_viewer_config_default(cam, 1280u32, 720u32, NATIVE_DEBUG_SHADED)
+        bad_sprint_overflow.move_speed = 1.0e30
+        bad_sprint_overflow.sprint_multiplier = 1.0e30
+        assert run_interactive_viewer_checked(.None, .None, bad_sprint_overflow) == -1i32
     }
 }
 

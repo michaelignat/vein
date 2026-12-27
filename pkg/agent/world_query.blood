@@ -1,0 +1,901 @@
+namespace agent
+
+pub const RAY_HIT_TERRAIN_OBSTACLE: u32 = 0xFFFF_FFFFu32
+
+const TERRAIN_MAX_ABS_HEIGHT: f32 = 33.5
+
+@inline(always)
+priv fn is_finite_vec3(v: core.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@derive(Copy, Eq)
+pub enum ColliderKind {
+    Trunk
+    Boulder
+    Stump
+    Log
+}
+
+/// Unified capsule obstacle primitive covering all 4 world collider shapes with zero branching:
+/// - Vertical trunk / stump: `seg_a = (x, y_base, z)`, `seg_b = (x, y_top, z)`
+/// - Boulder: 0-length capsule (`seg_a == seg_b == center`)
+/// - Fallen / nurse log: oriented segment `seg_a -> seg_b` with `radius`
+@derive(Copy, Eq)
+pub struct WorldObstacle {
+    pub kind: ColliderKind
+    pub entity_id: u32
+    pub seg_a: core.Vec3
+    pub seg_b: core.Vec3
+    pub radius: f32
+}
+
+pub struct WorldCollider {
+    pub terrain_seed: u32
+    pub obstacles: Vec<WorldObstacle>
+    pub bvh: core.Bvh
+}
+
+@derive(Copy, Eq)
+pub struct GroundSample {
+    pub height: f32
+    pub normal: core.Vec3
+    pub slope: f32
+    pub material_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct RayHit {
+    pub t: f32
+    pub pos: core.Vec3
+    pub normal: core.Vec3
+    pub hit_terrain: bool
+    pub obstacle_index: u32
+    pub entity_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct CapsuleMoveResult {
+    pub pos: core.Vec3
+    pub vel: core.Vec3
+    pub grounded: bool
+    pub hit_obstacle: bool
+    pub ground_normal: core.Vec3
+}
+
+@derive(Copy, Eq)
+struct CapsuleHit {
+    t: f32
+    normal: core.Vec3
+}
+
+pub fn world_obstacle_trunk(
+    entity_id: u32,
+    base_pos: core.Vec3,
+    height: f32,
+    radius: f32,
+) -> WorldObstacle {
+    let h = std.f32.max(0.0, height)
+    WorldObstacle {
+        kind: .Trunk,
+        entity_id: entity_id,
+        seg_a: base_pos,
+        seg_b: core.vec3(base_pos.x, base_pos.y + h, base_pos.z),
+        radius: std.f32.max(0.0, radius),
+    }
+}
+
+pub fn world_obstacle_boulder(
+    entity_id: u32,
+    center: core.Vec3,
+    radius: f32,
+) -> WorldObstacle {
+    WorldObstacle {
+        kind: .Boulder,
+        entity_id: entity_id,
+        seg_a: center,
+        seg_b: center,
+        radius: std.f32.max(0.0, radius),
+    }
+}
+
+pub fn world_obstacle_stump(
+    entity_id: u32,
+    base_pos: core.Vec3,
+    height: f32,
+    radius: f32,
+) -> WorldObstacle {
+    let h = std.f32.max(0.0, height)
+    WorldObstacle {
+        kind: .Stump,
+        entity_id: entity_id,
+        seg_a: base_pos,
+        seg_b: core.vec3(base_pos.x, base_pos.y + h, base_pos.z),
+        radius: std.f32.max(0.0, radius),
+    }
+}
+
+pub fn world_obstacle_log(
+    entity_id: u32,
+    seg_a: core.Vec3,
+    seg_b: core.Vec3,
+    radius: f32,
+) -> WorldObstacle {
+    WorldObstacle {
+        kind: .Log,
+        entity_id: entity_id,
+        seg_a: seg_a,
+        seg_b: seg_b,
+        radius: std.f32.max(0.0, radius),
+    }
+}
+
+priv fn world_collider_build_owned(terrain_seed: u32, move obstacles: Vec<WorldObstacle>) -> WorldCollider {
+    let n = obstacles.len()
+    let aabbs: Vec<core.Aabb> = Vec.with_capacity(n)
+    for i in 0..n {
+        let obs = obstacles[i]
+        let r = std.f32.max(0.0, obs.radius)
+        let r_vec = core.vec3(r, r, r)
+        let lo = core.vec3_min(obs.seg_a, obs.seg_b)
+        let hi = core.vec3_max(obs.seg_a, obs.seg_b)
+        aabbs.push(core.Aabb {
+            min: core.vec3_sub(lo, r_vec),
+            max: core.vec3_add(hi, r_vec),
+        })
+    }
+    let bvh = core.bvh_build(aabbs)
+    WorldCollider {
+        terrain_seed: terrain_seed,
+        obstacles: move obstacles,
+        bvh: bvh,
+    }
+}
+
+/// Builds a tight-AABB BVH over `obstacles` paired with `terrain_seed` for O(log N) world queries.
+pub fn world_collider_build(terrain_seed: u32, obstacles: Vec<WorldObstacle>) -> WorldCollider {
+    let owned = obstacles.clone()
+    world_collider_build_owned(terrain_seed, move owned)
+}
+
+/// Populates trunk colliders from every `ASSET_PINE_TREE` instance in `scene` into a ready-to-query `WorldCollider`.
+pub fn world_collider_from_forest_scene(scene: ForestScene, terrain_seed: u32) -> WorldCollider {
+    let count = core.instance_store_len(scene.instances).to_u64()
+    let obstacles: Vec<WorldObstacle> = Vec.with_capacity(scene.tree_count)
+    let base_trunk_h = std.f32.max(12.0, scene.pine_clod.bounds.cy + scene.pine_clod.bounds.r)
+    for i in 0..count {
+        if scene.instances.rows.asset_id[i] == ASSET_PINE_TREE {
+            let px = scene.instances.rows.pos_x[i]
+            let py = scene.instances.rows.pos_y[i]
+            let pz = scene.instances.rows.pos_z[i]
+            let sx = std.f32.abs(scene.instances.rows.scale_x[i])
+            let sy = std.f32.abs(scene.instances.rows.scale_y[i])
+            let sz = std.f32.abs(scene.instances.rows.scale_z[i])
+            let s_xz = std.f32.max(sx, sz)
+            let trunk_r = std.f32.max(0.15, 0.36 * s_xz)
+            let trunk_h = std.f32.max(3.0, base_trunk_h * sy)
+            obstacles.push(world_obstacle_trunk(
+                i.to_u32(),
+                core.vec3(px, py, pz),
+                trunk_h,
+                trunk_r,
+            ))
+        }
+    }
+    world_collider_build_owned(terrain_seed, move obstacles)
+}
+
+/// Exact zero-alloc terrain height, unit normal, slope, and biome material sampling.
+@budget(max_heap_allocs: 0)
+pub fn world_sample_ground(world: WorldCollider, x: f32, z: f32) -> GroundSample {
+    let height = geom.terrain_height(x, z, world.terrain_seed)
+    let normal = geom.terrain_normal(x, z, world.terrain_seed)
+    let slope = std.f32.clamp(1.0 - normal.y, 0.0, 1.0)
+    let material_id = if normal.y <= 0.79 || height > 4.5 {
+        core.MAT_ROCK
+    } else if height < 0.5 && normal.y > 0.88 {
+        core.MAT_MOSS
+    } else {
+        core.MAT_TERRAIN
+    }
+    GroundSample {
+        height: height,
+        normal: normal,
+        slope: slope,
+        material_id: material_id,
+    }
+}
+
+/// Deterministic smooth 3D wind gust vector matching Vein's GPU wind angular phase (`1.6 * time_s` bend, `11.0 * time_s` flutter).
+@budget(max_heap_allocs: 0)
+pub fn world_sample_wind(weather: WeatherState, world_pos: core.Vec3, time_s: f32) -> core.Vec3 {
+    if !std.f32.is_finite(weather.wind_strength) || !(weather.wind_strength > 1.0e-6) ||
+        !is_finite_vec3(weather.wind_dir) || !is_finite_vec3(world_pos) || !std.f32.is_finite(time_s) {
+        return core.vec3_zero()
+    }
+    let dir_len_sq = core.vec3_len_sq(weather.wind_dir)
+    if !std.f32.is_finite(dir_len_sq) || !(dir_len_sq > 1.0e-12) {
+        return core.vec3_zero()
+    }
+    let dir = core.vec3_scale(weather.wind_dir, 1.0 / std.f32.sqrt(dir_len_sq))
+    let raw_perp = core.vec3(-dir.z, 0.0, dir.x)
+    let perp_len_sq = core.vec3_len_sq(raw_perp)
+    let perp = if perp_len_sq > 1.0e-12 {
+        core.vec3_scale(raw_perp, 1.0 / std.f32.sqrt(perp_len_sq))
+    } else {
+        core.vec3(1.0, 0.0, 0.0)
+    }
+
+    let proj = core.vec3_dot(world_pos, dir)
+    let cross_proj = core.vec3_dot(world_pos, perp)
+
+    let primary = std.f32.sin(1.6 * time_s - proj * 0.14 + cross_proj * 0.05)
+    let gust_wave = std.f32.cos(0.73 * time_s - proj * 0.06 - cross_proj * 0.04)
+    let flutter = std.f32.sin(11.0 * time_s + proj * 0.35 + world_pos.y * 3.0) * 0.06
+
+    let along = weather.wind_strength * (0.72 + 0.28 * primary + 0.14 * gust_wave + flutter)
+    let lateral = weather.wind_strength * 0.12 * std.f32.sin(1.1 * time_s + cross_proj * 0.18 + proj * 0.07)
+    let vertical = weather.wind_strength * 0.04 * std.f32.cos(2.3 * time_s + proj * 0.21)
+
+    core.vec3(
+        dir.x * along + perp.x * lateral,
+        dir.y * along + vertical,
+        dir.z * along + perp.z * lateral,
+    )
+}
+
+priv fn ray_intersect_sphere(
+    ro: core.Vec3,
+    rd: core.Vec3,
+    center: core.Vec3,
+    radius: f32,
+    t_max: f32,
+) -> Option<CapsuleHit> {
+    if !(radius > 1.0e-6) {
+        return .None
+    }
+    let oc = core.vec3_sub(ro, center)
+    let c = core.vec3_dot(oc, oc) - radius * radius
+    if c <= 0.0 {
+        let len_sq = core.vec3_len_sq(oc)
+        let n = if len_sq > 1.0e-12 {
+            core.vec3_scale(oc, 1.0 / std.f32.sqrt(len_sq))
+        } else {
+            core.vec3_scale(rd, -1.0)
+        }
+        return .Some(CapsuleHit { t: 0.0, normal: n })
+    }
+    let t_ca = -core.vec3_dot(oc, rd)
+    if !(t_ca >= 0.0) {
+        return .None
+    }
+    let closest = core.vec3_add(oc, core.vec3_scale(rd, t_ca))
+    let disc = radius * radius - core.vec3_len_sq(closest)
+    if !(disc >= 0.0) {
+        return .None
+    }
+    let t = t_ca - std.f32.sqrt(disc)
+    if !(t >= 0.0 && t <= t_max) {
+        return .None
+    }
+    let hp = core.vec3_add(ro, core.vec3_scale(rd, t))
+    let n = core.vec3_normalize(core.vec3_sub(hp, center))
+    .Some(CapsuleHit { t: t, normal: n })
+}
+
+priv fn ray_intersect_capsule(
+    ro: core.Vec3,
+    rd: core.Vec3,
+    seg_a: core.Vec3,
+    seg_b: core.Vec3,
+    radius: f32,
+    t_max: f32,
+) -> Option<CapsuleHit> {
+    if !(radius > 1.0e-6) {
+        return .None
+    }
+    let ba = core.vec3_sub(seg_b, seg_a)
+    let seg_len_sq = core.vec3_dot(ba, ba)
+    if !(seg_len_sq > 1.0e-10) {
+        return ray_intersect_sphere(ro, rd, seg_a, radius, t_max)
+    }
+
+    let seg_len = std.f32.sqrt(seg_len_sq)
+    let axis = core.vec3_scale(ba, 1.0 / seg_len)
+    let oa = core.vec3_sub(ro, seg_a)
+    let proj0 = core.vec3_dot(axis, oa)
+
+    // Ray starting inside or on the capsule surface hits immediately at t = 0.
+    let s0 = std.f32.clamp(proj0, 0.0, seg_len)
+    let c0 = core.vec3_add(seg_a, core.vec3_scale(axis, s0))
+    let d0 = core.vec3_sub(ro, c0)
+    let d0_sq = core.vec3_len_sq(d0)
+    if d0_sq <= radius * radius {
+        let n = if d0_sq > 1.0e-12 {
+            core.vec3_scale(d0, 1.0 / std.f32.sqrt(d0_sq))
+        } else {
+            core.vec3_scale(rd, -1.0)
+        }
+        return .Some(CapsuleHit { t: 0.0, normal: n })
+    }
+
+    let best_t = t_max
+    let best_n = core.vec3_zero()
+    let found = false
+
+    let k = core.vec3_cross(axis, rd)
+    let m = core.vec3_cross(axis, oa)
+    let a = core.vec3_dot(k, k)
+    let b = core.vec3_dot(k, m)
+
+    if a > 1.0e-7 {
+        let k_dot_oa = core.vec3_dot(k, oa)
+        let disc = a * radius * radius - k_dot_oa * k_dot_oa
+        if !(disc >= 0.0) {
+            return .None
+        }
+        let t_cyl = (-b - std.f32.sqrt(disc)) / a
+        if !(t_cyl <= best_t) {
+            return .None
+        }
+        if t_cyl >= 0.0 && t_cyl <= best_t {
+            let y = proj0 + t_cyl * core.vec3_dot(axis, rd)
+            if y >= 0.0 && y <= seg_len {
+                let hp = core.vec3_add(ro, core.vec3_scale(rd, t_cyl))
+                let axis_pt = core.vec3_add(seg_a, core.vec3_scale(axis, y))
+                best_t = t_cyl
+                best_n = core.vec3_normalize(core.vec3_sub(hp, axis_pt))
+                found = true
+            }
+        }
+    }
+
+    // Both spherical endcaps lie inside the infinite cylinder, so endcap tests are only needed
+    // for parallel rays (`a <= 1e-7`) or when the cylinder entry falls outside `[0, seg_len]`.
+    if !found {
+        match ray_intersect_sphere(ro, rd, seg_a, radius, best_t) {
+            .Some(hit_a) => {
+                best_t = hit_a.t
+                best_n = hit_a.normal
+                found = true
+            }
+            .None => {}
+        }
+        match ray_intersect_sphere(ro, rd, seg_b, radius, best_t) {
+            .Some(hit_b) => {
+                best_t = hit_b.t
+                best_n = hit_b.normal
+                found = true
+            }
+            .None => {}
+        }
+    }
+
+    if found && best_t >= 0.0 && best_t <= t_max {
+        .Some(CapsuleHit { t: best_t, normal: best_n })
+    } else {
+        .None
+    }
+}
+
+/// Exact zero-alloc raycast against BVH-indexed capsule obstacles and the analytical terrain heightfield.
+/// Caller supplies pre-allocated `stack` and `candidates` scratch buffers.
+@budget(max_heap_allocs: 0)
+pub fn world_raycast(
+    world: WorldCollider,
+    origin: core.Vec3,
+    dir: core.Vec3,
+    max_dist: f32,
+    mut stack: Vec<u32>,
+    mut candidates: Vec<u32>,
+) -> Option<RayHit> {
+    if !is_finite_vec3(origin) || !is_finite_vec3(dir) || !std.f32.is_finite(max_dist) || !(max_dist > 0.0) {
+        return .None
+    }
+    let dir_len = core.vec3_len(dir)
+    if !std.f32.is_finite(dir_len) || !(dir_len > 1.0e-12) {
+        return .None
+    }
+    let rd = core.vec3_scale(dir, 1.0 / dir_len)
+    if !is_finite_vec3(rd) {
+        return .None
+    }
+
+    let best_t = max_dist
+    let has_hit = false
+    let hit_normal = core.vec3_zero()
+    let hit_obs_idx: u32 = RAY_HIT_TERRAIN_OBSTACLE
+    let hit_entity_id: u32 = 0u32
+
+    let cand_count = core.bvh_query_ray(world.bvh, origin, rd, max_dist, mut stack, mut candidates)
+    let obs_len = world.obstacles.len()
+    for ci in 0..cand_count {
+        let idx = candidates[ci]
+        let idx_u64 = idx.to_u64()
+        if idx_u64 >= obs_len {
+            continue
+        }
+        let obs = world.obstacles[idx_u64]
+        match ray_intersect_capsule(origin, rd, obs.seg_a, obs.seg_b, obs.radius, best_t) {
+            .Some(ch) => {
+                if !has_hit || ch.t < best_t {
+                    best_t = ch.t
+                    hit_normal = ch.normal
+                    hit_obs_idx = idx
+                    hit_entity_id = obs.entity_id
+                    has_hit = true
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Adaptive step-march + 5-iteration bisection against terrain up to `best_t` so hills occlude obstacles.
+    if best_t > 0.0 {
+        let h0 = geom.terrain_height(origin.x, origin.z, world.terrain_seed)
+        if origin.y <= h0 {
+            let n0 = geom.terrain_normal(origin.x, origin.z, world.terrain_seed)
+            return .Some(RayHit {
+                t: 0.0,
+                pos: origin,
+                normal: n0,
+                hit_terrain: true,
+                obstacle_index: RAY_HIT_TERRAIN_OBSTACLE,
+                entity_id: 0u32,
+            })
+        }
+
+        let cur_t: f32 = 0.0
+        let prev_above: f32 = origin.y - h0
+        let can_hit_terrain = true
+
+        if origin.y > TERRAIN_MAX_ABS_HEIGHT {
+            if rd.y >= -1.0e-6 {
+                can_hit_terrain = false
+            } else {
+                let enter_t = (TERRAIN_MAX_ABS_HEIGHT - origin.y) / rd.y
+                if !std.f32.is_finite(enter_t) || enter_t >= best_t {
+                    can_hit_terrain = false
+                } else if enter_t > 0.0 {
+                    cur_t = enter_t
+                    let ex = origin.x + rd.x * cur_t
+                    let ey = origin.y + rd.y * cur_t
+                    let ez = origin.z + rd.z * cur_t
+                    if !std.f32.is_finite(ex) || !std.f32.is_finite(ey) || !std.f32.is_finite(ez) {
+                        can_hit_terrain = false
+                    } else {
+                        prev_above = ey - geom.terrain_height(ex, ez, world.terrain_seed)
+                    }
+                }
+            }
+        }
+
+        if can_hit_terrain {
+            let steps: u32 = 0u32
+            let max_steps: u32 = 512u32
+            while cur_t < best_t && steps < max_steps {
+                steps += 1u32
+                let min_step = std.f32.max(0.25, cur_t * 1.0e-4)
+                let max_step = std.f32.max(3.0, min_step)
+                let step = std.f32.clamp(prev_above * 0.35, min_step, max_step)
+                let next_t = std.f32.min(best_t, cur_t + step)
+                if !(next_t > cur_t) {
+                    break
+                }
+                let px = origin.x + rd.x * next_t
+                let py = origin.y + rd.y * next_t
+                let pz = origin.z + rd.z * next_t
+                if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) {
+                    break
+                }
+                let h = geom.terrain_height(px, pz, world.terrain_seed)
+                let diff = py - h
+                if diff <= 0.0 {
+                    let lo = cur_t
+                    let hi = next_t
+                    for _ in 0..5 {
+                        let mid = lo + (hi - lo) * 0.5
+                        let mx = origin.x + rd.x * mid
+                        let my = origin.y + rd.y * mid
+                        let mz = origin.z + rd.z * mid
+                        if my <= geom.terrain_height(mx, mz, world.terrain_seed) {
+                            hi = mid
+                        } else {
+                            lo = mid
+                        }
+                    }
+                    let t_terr = lo + (hi - lo) * 0.5
+                    if !has_hit || t_terr < best_t {
+                        let hit_pos = core.vec3_add(origin, core.vec3_scale(rd, t_terr))
+                        let hit_n = geom.terrain_normal(hit_pos.x, hit_pos.z, world.terrain_seed)
+                        return .Some(RayHit {
+                            t: t_terr,
+                            pos: hit_pos,
+                            normal: hit_n,
+                            hit_terrain: true,
+                            obstacle_index: RAY_HIT_TERRAIN_OBSTACLE,
+                            entity_id: 0u32,
+                        })
+                    }
+                    break
+                }
+                if py > TERRAIN_MAX_ABS_HEIGHT && rd.y >= 0.0 {
+                    break
+                }
+                cur_t = next_t
+                prev_above = diff
+            }
+        }
+    }
+
+    if has_hit {
+        let hit_pos = core.vec3_add(origin, core.vec3_scale(rd, best_t))
+        .Some(RayHit {
+            t: best_t,
+            pos: hit_pos,
+            normal: hit_normal,
+            hit_terrain: false,
+            obstacle_index: hit_obs_idx,
+            entity_id: hit_entity_id,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn closest_points_segments(
+    p1: core.Vec3,
+    q1: core.Vec3,
+    p2: core.Vec3,
+    q2: core.Vec3,
+) -> (core.Vec3, core.Vec3) {
+    let d1 = core.vec3_sub(q1, p1)
+    let d2 = core.vec3_sub(q2, p2)
+    let r = core.vec3_sub(p1, p2)
+    let a = core.vec3_dot(d1, d1)
+    let e = core.vec3_dot(d2, d2)
+    let f = core.vec3_dot(d2, r)
+    let eps: f32 = 1.0e-10
+
+    if a <= eps && e <= eps {
+        return (p1, p2)
+    }
+
+    let s: f32 = 0.0
+    let t: f32 = 0.0
+    if a <= eps {
+        t = std.f32.clamp(f / e, 0.0, 1.0)
+    } else {
+        let c = core.vec3_dot(d1, r)
+        if e <= eps {
+            s = std.f32.clamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = core.vec3_dot(d1, d2)
+            let denom = a * e - b * b
+            if denom > 1.0e-7 * a * e {
+                s = std.f32.clamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            let tnom = b * s + f
+            if tnom < 0.0 {
+                t = 0.0
+                s = std.f32.clamp(-c / a, 0.0, 1.0)
+            } else if tnom > e {
+                t = 1.0
+                s = std.f32.clamp((b - c) / a, 0.0, 1.0)
+            } else {
+                t = tnom / e
+            }
+        }
+    }
+
+    let c1 = core.vec3_add(p1, core.vec3_scale(d1, s))
+    let c2 = core.vec3_add(p2, core.vec3_scale(d2, t))
+    (c1, c2)
+}
+
+/// Zero-alloc sliding capsule character locomotion with substepped anti-tunneling,
+/// terrain ground snapping, and 2-iteration exact capsule-vs-capsule depenetration.
+@budget(max_heap_allocs: 0)
+pub fn world_move_capsule(
+    world: WorldCollider,
+    foot_pos: core.Vec3,
+    vel: core.Vec3,
+    radius: f32,
+    height: f32,
+    dt: f32,
+    mut stack: Vec<u32>,
+    mut candidates: Vec<u32>,
+) -> CapsuleMoveResult {
+    if !is_finite_vec3(foot_pos) {
+        return CapsuleMoveResult {
+            pos: core.vec3_zero(),
+            vel: core.vec3_zero(),
+            grounded: false,
+            hit_obstacle: false,
+            ground_normal: core.vec3(0.0, 1.0, 0.0),
+        }
+    }
+    if !is_finite_vec3(vel) || !std.f32.is_finite(radius) || !std.f32.is_finite(height) || !std.f32.is_finite(dt) {
+        let ground0 = world_sample_ground(world, foot_pos.x, foot_pos.z)
+        return CapsuleMoveResult {
+            pos: foot_pos,
+            vel: core.vec3_zero(),
+            grounded: foot_pos.y <= ground0.height + 0.05,
+            hit_obstacle: false,
+            ground_normal: ground0.normal,
+        }
+    }
+
+    let r = std.f32.max(0.01, radius)
+    let h = std.f32.max(2.0 * r, height)
+    let safe_dt = std.f32.max(0.0, dt)
+
+    let target_pos = core.vec3_add(foot_pos, core.vec3_scale(vel, safe_dt))
+    if !is_finite_vec3(target_pos) {
+        let ground0 = world_sample_ground(world, foot_pos.x, foot_pos.z)
+        return CapsuleMoveResult {
+            pos: foot_pos,
+            vel: core.vec3_zero(),
+            grounded: foot_pos.y <= ground0.height + 0.05,
+            hit_obstacle: false,
+            ground_normal: ground0.normal,
+        }
+    }
+
+    let pos = foot_pos
+    let out_vel = vel
+    let hit_obstacle = false
+
+    let pad = r + 0.5
+    let lo_p = core.vec3_min(foot_pos, target_pos)
+    let hi_p = core.vec3_max(foot_pos, target_pos)
+    let query_box = core.Aabb {
+        min: core.vec3(lo_p.x - pad, lo_p.y - 0.5, lo_p.z - pad),
+        max: core.vec3(hi_p.x + pad, hi_p.y + h + 0.5, hi_p.z + pad),
+    }
+
+    let cand_count = core.bvh_query_aabb(world.bvh, query_box, mut stack, mut candidates)
+    let obs_len = world.obstacles.len()
+
+    let disp = core.vec3_len(out_vel) * safe_dt
+    let max_sub_disp = 0.5 * r
+    let steps: u32 = if disp > max_sub_disp {
+        let raw_steps = std.f32.ceil(disp / max_sub_disp)
+        if !std.f32.is_finite(raw_steps) || raw_steps >= 16.0 {
+            16u32
+        } else {
+            std.f32.clamp(raw_steps, 1.0, 16.0).to_u32()
+        }
+    } else {
+        1u32
+    }
+    let sub_dt = safe_dt / steps.to_f32()
+
+    let grounded = false
+    let ground_normal = core.vec3(0.0, 1.0, 0.0)
+
+    for _ in 0..steps {
+        pos = core.vec3_add(pos, core.vec3_scale(out_vel, sub_dt))
+
+        let ground = world_sample_ground(world, pos.x, pos.z)
+        ground_normal = ground.normal
+        if out_vel.y <= 0.0 {
+            if pos.y <= ground.height + 0.05 {
+                pos = core.vec3(pos.x, ground.height, pos.z)
+                out_vel = core.vec3(out_vel.x, 0.0, out_vel.z)
+                grounded = true
+            } else {
+                grounded = false
+            }
+        } else if pos.y < ground.height {
+            pos = core.vec3(pos.x, ground.height, pos.z)
+            grounded = true
+        } else {
+            grounded = false
+        }
+
+        let step_hit = false
+        for _ in 0..2 {
+            let p1 = core.vec3(pos.x, pos.y + r, pos.z)
+            let q1 = core.vec3(pos.x, pos.y + h - r, pos.z)
+            for ci in 0..cand_count {
+                let obs_idx = candidates[ci].to_u64()
+                if obs_idx >= obs_len {
+                    continue
+                }
+                let obs = world.obstacles[obs_idx]
+                let obs_r = std.f32.max(0.0, obs.radius)
+                let min_dist = r + obs_r
+                let (c1, c2) = closest_points_segments(p1, q1, obs.seg_a, obs.seg_b)
+                let delta = core.vec3_sub(c1, c2)
+                let dist_sq = core.vec3_len_sq(delta)
+                if dist_sq < min_dist * min_dist {
+                    hit_obstacle = true
+                    step_hit = true
+                    let dist = if dist_sq > 1.0e-10 { std.f32.sqrt(dist_sq) } else { 0.0 }
+                    let normal = if dist > 0.0 {
+                        core.vec3_scale(delta, 1.0 / dist)
+                    } else {
+                        let hvel = core.vec3(-out_vel.x, 0.0, -out_vel.z)
+                        if core.vec3_len_sq(hvel) > 1.0e-8 {
+                            core.vec3_normalize(hvel)
+                        } else {
+                            core.vec3(1.0, 0.0, 0.0)
+                        }
+                    }
+                    let pen = min_dist - dist
+                    pos = core.vec3_add(pos, core.vec3_scale(normal, pen))
+                    p1 = core.vec3(pos.x, pos.y + r, pos.z)
+                    q1 = core.vec3(pos.x, pos.y + h - r, pos.z)
+
+                    let vn = core.vec3_dot(out_vel, normal)
+                    if vn < 0.0 {
+                        out_vel = core.vec3_sub(out_vel, core.vec3_scale(normal, vn))
+                    }
+                }
+            }
+        }
+
+        if step_hit {
+            let post_ground = world_sample_ground(world, pos.x, pos.z)
+            ground_normal = post_ground.normal
+            if pos.y < post_ground.height {
+                pos = core.vec3(pos.x, post_ground.height, pos.z)
+                if out_vel.y < 0.0 {
+                    out_vel = core.vec3(out_vel.x, 0.0, out_vel.z)
+                }
+                grounded = true
+            }
+        }
+    }
+
+    CapsuleMoveResult {
+        pos: pos,
+        vel: out_vel,
+        grounded: grounded,
+        hit_obstacle: hit_obstacle,
+        ground_normal: ground_normal,
+    }
+}
+
+@inline(always)
+priv fn safe_acos(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0
+    }
+    let c = std.f32.clamp(x, -1.0, 1.0)
+    std.f32.atan2(std.f32.sqrt(std.f32.max(0.0, 1.0 - c * c)), c)
+}
+
+/// Analytical 2-bone cosine-law IK in the sagittal (Y, Z) leg plane.
+/// Returns `(hip_pitch, knee_pitch)` with `knee_pitch <= 0` (backward knee bend matching `biped_walk_pose`).
+priv fn solve_two_bone_leg_ik(dy: f32, dz: f32, l1: f32, l2: f32) -> (f32, f32) {
+    if !std.f32.is_finite(dy) || !std.f32.is_finite(dz) || !std.f32.is_finite(l1) || !std.f32.is_finite(l2) ||
+        !(l1 > 1.0e-4) || !(l2 > 1.0e-4) {
+        return (0.0, 0.0)
+    }
+    let max_reach = std.f32.max(1.0e-3, (l1 + l2) * 0.998)
+    let min_reach = std.f32.min(max_reach, std.f32.abs(l1 - l2) + 0.05 * (l1 + l2))
+    let raw_d = std.f32.sqrt(dy * dy + dz * dz)
+    let d = std.f32.clamp(raw_d, min_reach, max_reach)
+
+    let cos_knee = (d * d - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)
+    let knee_bend = safe_acos(cos_knee)
+    let knee_pitch = -knee_bend
+
+    let cos_alpha = (d * d + l1 * l1 - l2 * l2) / (2.0 * l1 * d)
+    let alpha = safe_acos(cos_alpha)
+
+    let base_angle = if raw_d > 1.0e-6 {
+        std.f32.atan2(-dz, -dy)
+    } else {
+        0.0
+    }
+    let hip_pitch = base_angle + alpha
+    (hip_pitch, knee_pitch)
+}
+
+priv fn apply_leg_ik(
+    up_idx: u64,
+    lo_idx: u64,
+    up: BonePose,
+    lo: BonePose,
+    foot_p: core.Vec3,
+    foot_c: core.Vec3,
+    l1: f32,
+    l2: f32,
+    rel_ground_y: f32,
+    new_pelvis_y: f32,
+    mut local_poses: Vec<BonePose>,
+) {
+    let swing_lift = std.f32.max(0.0, foot_c.y)
+    let target_y = rel_ground_y + swing_lift
+    let hip_y = new_pelvis_y + up.pos.y
+    let (hip_pitch, knee_pitch) = solve_two_bone_leg_ik(
+        target_y - hip_y,
+        foot_p.z - up.pos.z,
+        l1,
+        l2,
+    )
+    local_poses[up_idx] = BonePose {
+        pos: up.pos,
+        rot: quat_rot_x(hip_pitch),
+        scale: up.scale,
+    }
+    local_poses[lo_idx] = BonePose {
+        pos: lo.pos,
+        rot: quat_rot_x(knee_pitch),
+        scale: lo.scale,
+    }
+}
+
+/// Zero-alloc biped foot-IK over sloped terrain: starts from `biped_walk_pose`, samples ground
+/// under both feet, lowers `BIPED_PELVIS` to the lower stance foot so neither leg hyper-extends,
+/// and solves analytical 2-bone cosine-law IK for hip & knee pitches.
+@budget(max_heap_allocs: 0)
+pub fn rig_apply_biped_foot_ik(
+    world: WorldCollider,
+    skel: Skeleton,
+    root_pos: core.Vec3,
+    yaw_rad: f32,
+    phase: f32,
+    mut local_poses: Vec<BonePose>,
+) {
+    let phase_ok = std.f32.is_finite(phase)
+    biped_walk_pose(skel, if phase_ok { phase } else { 0.0 }, mut local_poses)
+    if local_poses.len() < BIPED_BONE_COUNT || !phase_ok || !is_finite_vec3(root_pos) || !std.f32.is_finite(yaw_rad) {
+        return
+    }
+
+    let pelvis_idx = BIPED_PELVIS.to_u64()
+    let l_up_idx = BIPED_L_UPPER_LEG.to_u64()
+    let l_lo_idx = BIPED_L_LOWER_LEG.to_u64()
+    let r_up_idx = BIPED_R_UPPER_LEG.to_u64()
+    let r_lo_idx = BIPED_R_LOWER_LEG.to_u64()
+
+    let pelvis = local_poses[pelvis_idx]
+    let l_up = local_poses[l_up_idx]
+    let l_lo = local_poses[l_lo_idx]
+    let r_up = local_poses[r_up_idx]
+    let r_lo = local_poses[r_lo_idx]
+
+    let l_l1 = std.f32.max(0.05, core.vec3_len(l_lo.pos))
+    let l_l2 = l_l1
+    let r_l1 = std.f32.max(0.05, core.vec3_len(r_lo.pos))
+    let r_l2 = r_l1
+
+    // Walk-cycle foot positions in pelvis space and character space.
+    let l_knee_p = core.vec3_add(l_up.pos, core.quat_rotate_vec3(l_up.rot, l_lo.pos))
+    let l_foot_p = core.vec3_add(l_knee_p, core.quat_rotate_vec3(core.quat_mul(l_up.rot, l_lo.rot), core.vec3(0.0, -l_l2, 0.0)))
+    let l_foot_c = core.vec3_add(pelvis.pos, core.quat_rotate_vec3(pelvis.rot, l_foot_p))
+
+    let r_knee_p = core.vec3_add(r_up.pos, core.quat_rotate_vec3(r_up.rot, r_lo.pos))
+    let r_foot_p = core.vec3_add(r_knee_p, core.quat_rotate_vec3(core.quat_mul(r_up.rot, r_lo.rot), core.vec3(0.0, -r_l2, 0.0)))
+    let r_foot_c = core.vec3_add(pelvis.pos, core.quat_rotate_vec3(pelvis.rot, r_foot_p))
+
+    let (sy, cy) = std.f32.sin_cos(yaw_rad)
+    let l_wx = root_pos.x + l_foot_c.x * cy + l_foot_c.z * sy
+    let l_wz = root_pos.z - l_foot_c.x * sy + l_foot_c.z * cy
+    let r_wx = root_pos.x + r_foot_c.x * cy + r_foot_c.z * sy
+    let r_wz = root_pos.z - r_foot_c.x * sy + r_foot_c.z * cy
+
+    let l_ground = world_sample_ground(world, l_wx, l_wz)
+    let r_ground = world_sample_ground(world, r_wx, r_wz)
+
+    let l_rel = l_ground.height - root_pos.y
+    let r_rel = r_ground.height - root_pos.y
+    let min_rel = std.f32.min(l_rel, r_rel)
+    let pelvis_shift = std.f32.clamp(min_rel, -0.45, 0.0)
+
+    let new_pelvis_y = pelvis.pos.y + pelvis_shift
+    local_poses[pelvis_idx] = BonePose {
+        pos: core.vec3(pelvis.pos.x, new_pelvis_y, pelvis.pos.z),
+        rot: pelvis.rot,
+        scale: pelvis.scale,
+    }
+
+    apply_leg_ik(l_up_idx, l_lo_idx, l_up, l_lo, l_foot_p, l_foot_c, l_l1, l_l2, l_rel, new_pelvis_y, mut local_poses)
+    apply_leg_ik(r_up_idx, r_lo_idx, r_up, r_lo, r_foot_p, r_foot_c, r_l1, r_l2, r_rel, new_pelvis_y, mut local_poses)
+}

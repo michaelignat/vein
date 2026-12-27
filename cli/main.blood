@@ -109,8 +109,24 @@ priv struct GpuRunReport {
     output_path: str
 }
 
+@derive(std.Json)
+priv struct GpuViewReport {
+    mode: str
+    backend: str
+    device_name: str
+    preset: str
+    width: u32
+    height: u32
+    static_instances: u32
+    groundcover_capacity: u32
+    cluster_count: u32
+    voxel_bricks: u32
+    pbr_source: str
+}
+
 priv struct GpuRunConfig {
     mode: str
+    interactive: bool
     write_png: bool
     out_path: str
     width: u32
@@ -938,10 +954,10 @@ priv fn ns_avg_to_ms(total_ns: u64, count: u32) -> f32 {
     (total_ns.to_f64() / (count.to_f64() * 1_000_000.0)).to_f32()
 }
 
-priv fn is_known_gpu_flag(flag: str, allow_view: bool) -> bool {
+priv fn is_known_gpu_flag(flag: str, allow_view: bool, allow_frames: bool) -> bool {
     flag == "--width" ||
         flag == "--height" ||
-        flag == "--frames" ||
+        (allow_frames && flag == "--frames") ||
         flag == "--shaders" ||
         flag == "--pbr-dir" ||
         flag == "--preset" ||
@@ -952,12 +968,13 @@ priv fn parse_gpu_flags(
     args: [str],
     start_idx: u64,
     allow_view: bool,
+    allow_frames: bool,
     mut cfg: GpuRunConfig,
 ) -> Option<str> {
     let i = start_idx
     while i < args.len() {
         let flag = args[i]
-        if !is_known_gpu_flag(flag, allow_view) {
+        if !is_known_gpu_flag(flag, allow_view, allow_frames) {
             return .Some("error: unknown option '${flag}'")
         }
         if i + 1u64 >= args.len() {
@@ -1008,7 +1025,11 @@ priv fn parse_gpu_flags(
 
 priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGpuFfi, std.sys.Fs } {
     let pixels = cfg.width.to_u64() * cfg.height.to_u64()
-    if cfg.width == 0u32 || cfg.height == 0u32 || pixels > 0x0FFF_FFFFu64 {
+    if cfg.width == 0u32 || cfg.height == 0u32 || pixels > 0x0FFF_FFFFu64 ||
+        (cfg.interactive &&
+            (cfg.width > gpu_native.NATIVE_VIEWER_MAX_DIM ||
+                cfg.height > gpu_native.NATIVE_VIEWER_MAX_DIM ||
+                pixels > gpu_native.NATIVE_VIEWER_MAX_PIXELS)) {
         return (1u8, "error: invalid GPU render dimensions ${cfg.width}x${cfg.height}")
     }
 
@@ -1021,6 +1042,10 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         move queried
     } else {
         move caps
+    }
+    if cfg.interactive && active_caps.backend != gpu_native.NATIVE_BACKEND_METAL3 {
+        gpu_native.VeinGpuFfi.destroy(.Some(dev))
+        return (4u8, "error: interactive viewport is not supported on this headless host (run on macOS Apple Silicon)")
     }
 
     // Upload external photogrammetry PBR pack BEFORE loading shaders so `custom_pbr_loaded == 1`
@@ -1117,13 +1142,46 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         return (2u8, "error: failed to upload packed forest scene to GPU")
     }
 
+    let scene_const = std.ffi.Ptr.as_const(scene)
+    if cfg.interactive {
+        let initial_cam = gpu_native.gpu_forest_camera(
+            cfg.preset, cfg.width, cfg.height, 0.0, true,
+        )
+        let viewer_cfg = gpu_native.native_viewer_config_default(
+            initial_cam, cfg.width, cfg.height, cfg.debug_view,
+        )
+        let vrc = gpu_native.run_interactive_viewer_checked(
+            .Some(dev), .Some(scene_const), viewer_cfg,
+        )
+        gpu_native.VeinGpuFfi.destroy_scene(.Some(dev), .Some(scene))
+        gpu_native.VeinGpuFfi.destroy(.Some(dev))
+        if vrc == -3i32 {
+            return (4u8, "error: interactive viewport is not supported on this headless host (run on macOS Apple Silicon)")
+        } else if vrc != 0i32 {
+            return (2u8, "error: interactive viewport failed (code ${vrc})")
+        }
+        let report = GpuViewReport {
+            mode: cfg.mode.clone(),
+            backend: gpu_native.native_gpu_backend_name(active_caps),
+            device_name: gpu_native.native_gpu_device_name(active_caps),
+            preset: gpu_native.gpu_forest_preset_name(cfg.preset),
+            width: cfg.width,
+            height: cfg.height,
+            static_instances: static_instances,
+            groundcover_capacity: gc_cap,
+            cluster_count: cluster_count,
+            voxel_bricks: voxel_bricks,
+            pbr_source: pbr_source,
+        }
+        return (0u8, "${std.json.encode(report)}\n")
+    }
+
     let out_rgba8: Vec<u8> = if cfg.write_png {
         Vec.filled(pixels * 4u64, 0u8)
     } else {
         []
     }
     let timings = gpu_native.native_frame_timings_zero()
-    let scene_const = std.ffi.Ptr.as_const(scene)
 
     for wf in 0u32..cfg.warmup_frames {
         let cam = gpu_native.gpu_forest_camera(
@@ -1256,7 +1314,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
 }
 
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | view [--width W] [--height H] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
 }
 
 priv fn png_error_message(e: asset.PngDecodeError) -> str {
@@ -1305,6 +1363,35 @@ pub fn main() -> u8 {
             "${run_agent_scene()}\n"
         } else if cmd == "gpu-info" {
             "${run_gpu_info()}\n"
+        } else if cmd == "view" {
+            let cfg = GpuRunConfig {
+                mode: "view",
+                interactive: true,
+                write_png: false,
+                out_path: "",
+                width: 1280u32,
+                height: 720u32,
+                frames: 0u32,
+                frames_explicit: false,
+                warmup_frames: 0u32,
+                shaders_dir: "",
+                pbr_dir: "",
+                preset: .Clearing,
+                debug_view: gpu_native.NATIVE_DEBUG_SHADED,
+            }
+            match parse_gpu_flags(args, 1u64, true, false, mut cfg) {
+                .Some(err) => {
+                    std.sys.Stdio.eprintln(err)
+                    return 1u8
+                }
+                .None => {}
+            }
+            let (code, msg) = run_gpu_forest(cfg)
+            if code != 0u8 {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+            msg
         } else if cmd == "render-gpu" {
             if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
                 std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao]")
@@ -1312,6 +1399,7 @@ pub fn main() -> u8 {
             }
             let cfg = GpuRunConfig {
                 mode: "render-gpu",
+                interactive: false,
                 write_png: true,
                 out_path: args[1].clone(),
                 width: 1280u32,
@@ -1324,7 +1412,7 @@ pub fn main() -> u8 {
                 preset: .Clearing,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
-            match parse_gpu_flags(args, 2u64, true, mut cfg) {
+            match parse_gpu_flags(args, 2u64, true, true, mut cfg) {
                 .Some(err) => {
                     std.sys.Stdio.eprintln(err)
                     return 1u8
@@ -1343,6 +1431,7 @@ pub fn main() -> u8 {
         } else if cmd == "bench-gpu" {
             let cfg = GpuRunConfig {
                 mode: "bench-gpu",
+                interactive: false,
                 write_png: false,
                 out_path: "",
                 width: 2560u32,
@@ -1355,7 +1444,7 @@ pub fn main() -> u8 {
                 preset: .Dense,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
-            match parse_gpu_flags(args, 1u64, false, mut cfg) {
+            match parse_gpu_flags(args, 1u64, false, true, mut cfg) {
                 .Some(err) => {
                     std.sys.Stdio.eprintln(err)
                     return 1u8

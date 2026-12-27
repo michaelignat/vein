@@ -14,6 +14,9 @@ pub const NATIVE_DEBUG_DEPTH: u32 = 3u32
 pub const NATIVE_DEBUG_NORMALS: u32 = 4u32
 pub const NATIVE_DEBUG_VERTEX_AO: u32 = 5u32
 
+pub const NATIVE_VIEWER_MAX_DIM: u32 = 8192u32
+pub const NATIVE_VIEWER_MAX_PIXELS: u64 = 16_777_216u64
+
 /// Opaque native GPU device handle (`VeinGpuDevice *`).
 @repr(C)
 @derive(Copy)
@@ -149,6 +152,21 @@ pub struct NativeCamera {
     pub wind_strength: f32
     pub fog_color: [f32; 3]
     pub ground_y: f32
+}
+
+/// Matches `VeinViewerConfig` in `native/gpu/vein_gpu_abi.h` (368 bytes).
+@repr(C)
+@derive(Eq)
+pub struct NativeViewerConfig {
+    pub initial_camera: NativeCamera
+    pub width: u32
+    pub height: u32
+    pub debug_view: u32
+    pub flags: u32
+    pub move_speed: f32
+    pub sprint_multiplier: f32
+    pub mouse_sensitivity: f32
+    pub max_error_px: f32
 }
 
 /// Matches `VeinShaderBlob` in `native/gpu/vein_gpu_abi.h` (16 bytes).
@@ -331,6 +349,11 @@ pub extern service VeinGpuFfi {
         debug_view: u32,
         mut out_timings: NativeFrameTimings,
     ) -> i32 = "vein_ffi_render_headless_no_readback";
+    fn run_interactive_viewer(
+        dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+        scene: Option<std.ffi.Ptr<NativeGpuScene>>,
+        config: NativeViewerConfig,
+    ) -> i32 = "vein_gpu_run_interactive_viewer";
 }
 
 pub fn native_instance_gpu_zero() -> NativeInstanceGpu {
@@ -404,6 +427,25 @@ pub fn native_camera_empty() -> NativeCamera {
         wind_strength: 0.0,
         fog_color: [0.0; 3],
         ground_y: 0.0,
+    }
+}
+
+pub fn native_viewer_config_default(
+    cam: NativeCamera,
+    width: u32,
+    height: u32,
+    debug_view: u32,
+) -> NativeViewerConfig {
+    NativeViewerConfig {
+        initial_camera: cam.clone(),
+        width: width,
+        height: height,
+        debug_view: debug_view,
+        flags: 0u32,
+        move_speed: 5.0,
+        sprint_multiplier: 4.0,
+        mouse_sensitivity: 0.0025,
+        max_error_px: 1.5,
     }
 }
 
@@ -607,6 +649,70 @@ pub fn render_headless_discard(
         return -1i32
     }
     VeinGpuFfi.render_headless_no_readback(dev, scene, camera, width, height, debug_view, mut out_timings)
+}
+
+/// Validated wrapper around `VeinGpuFfi.run_interactive_viewer` rejecting unknown flags,
+/// out-of-range debug views, oversize dimensions, non-finite camera fields, or invalid
+/// projection/tuning values with `-1i32` (matching `vein_validate_viewer_config` 1:1).
+pub fn run_interactive_viewer_checked(
+    dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
+    scene: Option<std.ffi.Ptr<NativeGpuScene>>,
+    config: NativeViewerConfig,
+) -> i32 needs { VeinGpuFfi } {
+    if config.flags != 0u32 || config.debug_view > NATIVE_DEBUG_VERTEX_AO {
+        return -1i32
+    }
+    let w = if config.width == 0u32 { 1280u32 } else { config.width }
+    let h = if config.height == 0u32 { 720u32 } else { config.height }
+    if w > NATIVE_VIEWER_MAX_DIM || h > NATIVE_VIEWER_MAX_DIM ||
+        w.to_u64() * h.to_u64() > NATIVE_VIEWER_MAX_PIXELS {
+        return -1i32
+    }
+    let p11 = config.initial_camera.proj_params[1]
+    let near_z = config.initial_camera.proj_params[2]
+    if !std.f32.is_finite(p11) || p11 <= 0.0 || !std.f32.is_finite(near_z) || near_z <= 0.0 {
+        return -1i32
+    }
+    if !std.f32.is_finite(config.initial_camera.camera_pos_and_lod_scale[0]) ||
+        !std.f32.is_finite(config.initial_camera.camera_pos_and_lod_scale[1]) ||
+        !std.f32.is_finite(config.initial_camera.camera_pos_and_lod_scale[2]) ||
+        !std.f32.is_finite(config.initial_camera.time_sec) ||
+        !std.f32.is_finite(config.initial_camera.wind_strength) ||
+        !std.f32.is_finite(config.initial_camera.ground_y) ||
+        !std.f32.is_finite(config.initial_camera.sun_dir_and_intensity[0]) ||
+        !std.f32.is_finite(config.initial_camera.sun_dir_and_intensity[1]) ||
+        !std.f32.is_finite(config.initial_camera.sun_dir_and_intensity[2]) ||
+        !std.f32.is_finite(config.initial_camera.sun_dir_and_intensity[3]) ||
+        !std.f32.is_finite(config.initial_camera.sky_color_and_ambient[0]) ||
+        !std.f32.is_finite(config.initial_camera.sky_color_and_ambient[1]) ||
+        !std.f32.is_finite(config.initial_camera.sky_color_and_ambient[2]) ||
+        !std.f32.is_finite(config.initial_camera.sky_color_and_ambient[3]) ||
+        !std.f32.is_finite(config.initial_camera.wind_dir[0]) ||
+        !std.f32.is_finite(config.initial_camera.wind_dir[1]) ||
+        !std.f32.is_finite(config.initial_camera.wind_dir[2]) ||
+        !std.f32.is_finite(config.initial_camera.fog_color[0]) ||
+        !std.f32.is_finite(config.initial_camera.fog_color[1]) ||
+        !std.f32.is_finite(config.initial_camera.fog_color[2]) {
+        return -1i32
+    }
+    if !std.f32.is_finite(config.move_speed) || config.move_speed < 0.0 ||
+        !std.f32.is_finite(config.sprint_multiplier) || config.sprint_multiplier < 0.0 ||
+        !std.f32.is_finite(config.mouse_sensitivity) || config.mouse_sensitivity < 0.0 ||
+        !std.f32.is_finite(config.max_error_px) || config.max_error_px < 0.0 {
+        return -1i32
+    }
+    let move_speed = if config.move_speed == 0.0 { 5.0 } else { config.move_speed }
+    let sprint_mult = if config.sprint_multiplier == 0.0 { 4.0 } else { config.sprint_multiplier }
+    let max_error_px = if config.max_error_px == 0.0 { 1.5 } else { config.max_error_px }
+    let sprint_speed = move_speed * sprint_mult
+    let p00 = p11 * (h.to_f32() / w.to_f32())
+    let lod_scale = (0.5 * h.to_f32() * p11) / max_error_px
+    if !std.f32.is_finite(sprint_speed) || sprint_speed <= 0.0 ||
+        !std.f32.is_finite(p00) || p00 <= 0.0 ||
+        !std.f32.is_finite(lod_scale) || lod_scale <= 0.0 {
+        return -1i32
+    }
+    VeinGpuFfi.run_interactive_viewer(dev, scene, config)
 }
 
 /// Probes the host for a live Metal 3 (macOS) or Vulkan 1.3 (Linux) GPU device,

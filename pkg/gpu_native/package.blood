@@ -17,6 +17,7 @@ Package {
             "vein_gpu_upload_voxels",
             "vein_gpu_upload_pbr_textures",
             "vein_gpu_render_headless",
+            "vein_gpu_run_interactive_viewer",
             "vein_ffi_load_shaders_15",
             "vein_ffi_upload_scene_flat",
             "vein_ffi_configure_groundcover_flat",
@@ -29,7 +30,7 @@ Package {
         macos: Link {
             c_sources: ["vein_metal_bridge.m"]
             c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["Metal", "Foundation"]
+            frameworks: ["Metal", "Foundation", "AppKit", "QuartzCore"]
         }
         linux: Link {
             c_sources: ["vein_vulkan_bridge.c"]

@@ -9,6 +9,7 @@ cat > "$OUT/abi_harness.c" <<'EOF'
 #include "vein_gpu_common.h"
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -158,6 +159,17 @@ int main(int argc, char **argv) {
     assert(offsetof(VeinCamera, time_sec) == 292u);
     assert(offsetof(VeinCamera, wind_dir) == 304u);
     assert(offsetof(VeinCamera, fog_color) == 320u);
+    assert(sizeof(VeinViewerConfig) == 368u);
+    assert(_Alignof(VeinViewerConfig) == 4u);
+    assert(offsetof(VeinViewerConfig, initial_camera) == 0u);
+    assert(offsetof(VeinViewerConfig, width) == 336u);
+    assert(offsetof(VeinViewerConfig, height) == 340u);
+    assert(offsetof(VeinViewerConfig, debug_view) == 344u);
+    assert(offsetof(VeinViewerConfig, flags) == 348u);
+    assert(offsetof(VeinViewerConfig, move_speed) == 352u);
+    assert(offsetof(VeinViewerConfig, sprint_multiplier) == 356u);
+    assert(offsetof(VeinViewerConfig, mouse_sensitivity) == 360u);
+    assert(offsetof(VeinViewerConfig, max_error_px) == 364u);
     assert(sizeof(VeinFrameTimings) == 96u);
     assert(offsetof(VeinFrameTimings, cull_gpu_ns) == 0u);
     assert(offsetof(VeinFrameTimings, vis_gpu_ns) == 8u);
@@ -736,6 +748,225 @@ int main(int argc, char **argv) {
         free(lookup);
     }
 
+    // Interactive viewer config validation, fly-camera math, and headless Linux -3 contract tests.
+    {
+        VeinViewerConfig vcfg;
+        memset(&vcfg, 0, sizeof(vcfg));
+        vcfg.initial_camera.proj_params[1] = 1.73205081f;
+        vcfg.initial_camera.proj_params[2] = 0.25f;
+        vcfg.initial_camera.camera_pos_and_lod_scale[0] = 2.0f;
+        vcfg.initial_camera.camera_pos_and_lod_scale[1] = 4.5f;
+        vcfg.initial_camera.camera_pos_and_lod_scale[2] = 10.0f;
+        vcfg.initial_camera.sun_dir_and_intensity[0] = 0.6f;
+        vcfg.initial_camera.sun_dir_and_intensity[1] = 0.4f;
+        vcfg.initial_camera.sun_dir_and_intensity[2] = -0.7f;
+        vcfg.initial_camera.sun_dir_and_intensity[3] = 3.2f;
+        vcfg.initial_camera.wind_strength = 0.65f;
+        vcfg.initial_camera.ground_y = -2.5f;
+
+        VeinViewerConfig resolved;
+        assert(vein_validate_viewer_config(&vcfg, &resolved) == 0);
+        assert(resolved.width == 1280u && resolved.height == 720u);
+        assert(resolved.debug_view == VEIN_DEBUG_SHADED && resolved.flags == 0u);
+        assert(fabsf(resolved.move_speed - 5.0f) < 1e-6f);
+        assert(fabsf(resolved.sprint_multiplier - 4.0f) < 1e-6f);
+        assert(fabsf(resolved.mouse_sensitivity - 0.0025f) < 1e-7f);
+        assert(fabsf(resolved.max_error_px - 1.5f) < 1e-6f);
+
+        // Explicit positive values are preserved.
+        VeinViewerConfig custom_cfg = vcfg;
+        custom_cfg.width = 1920u;
+        custom_cfg.height = 1080u;
+        custom_cfg.debug_view = VEIN_DEBUG_VERTEX_AO;
+        custom_cfg.move_speed = 9.0f;
+        custom_cfg.sprint_multiplier = 3.0f;
+        custom_cfg.mouse_sensitivity = 0.004f;
+        custom_cfg.max_error_px = 2.0f;
+        assert(vein_validate_viewer_config(&custom_cfg, &resolved) == 0);
+        assert(resolved.width == 1920u && resolved.height == 1080u && resolved.debug_view == VEIN_DEBUG_VERTEX_AO);
+        assert(fabsf(resolved.move_speed - 9.0f) < 1e-6f && fabsf(resolved.max_error_px - 2.0f) < 1e-6f);
+
+        // Error rejection cases.
+        assert(vein_validate_viewer_config(NULL, &resolved) == -1);
+        VeinViewerConfig bad_cfg = vcfg;
+        bad_cfg.flags = 1u;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.debug_view = 6u;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.move_speed = -1.0f;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.sprint_multiplier = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.mouse_sensitivity = INFINITY;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.max_error_px = -0.5f;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.proj_params[1] = 0.0f;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.proj_params[2] = -0.1f;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.proj_params[1] = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.width = VEIN_VIEWER_MAX_DIM + 1u;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.height = VEIN_VIEWER_MAX_DIM + 1u;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.width = VEIN_VIEWER_MAX_DIM;
+        bad_cfg.height = 4096u;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.time_sec = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.wind_strength = INFINITY;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.ground_y = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.sun_dir_and_intensity[2] = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.wind_dir[1] = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.fog_color[0] = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.initial_camera.camera_pos_and_lod_scale[1] = NAN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.move_speed = 1e30f;
+        bad_cfg.sprint_multiplier = 1e30f;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+        bad_cfg = vcfg;
+        bad_cfg.max_error_px = FLT_MIN;
+        assert(vein_validate_viewer_config(&bad_cfg, &resolved) == -1);
+
+        // Fly-camera build -> init round-trip & infinite Reverse-Z projection / frustum / aspect / LOD checks.
+        VeinFlyCamera fly_src = { { 2.0f, 4.5f, 10.0f }, 0.65f, -0.35f };
+        VeinCamera built_cam;
+        assert(vein_build_fly_camera(&built_cam, &vcfg.initial_camera, &fly_src, 1280u, 720u, 1.5f, 12.25f) == 0);
+        assert(fabsf(built_cam.time_sec - 12.25f) < 1e-6f);
+        assert(fabsf(built_cam.wind_strength - 0.65f) < 1e-6f);
+        assert(fabsf(built_cam.ground_y - (-2.5f)) < 1e-6f);
+        assert(fabsf(built_cam.proj_params[0] - (1.73205081f * 720.0f / 1280.0f)) < 1e-5f);
+        assert(fabsf(built_cam.proj_params[1] - 1.73205081f) < 1e-6f);
+        assert(fabsf(built_cam.proj_params[2] - 0.25f) < 1e-6f);
+        assert(fabsf(built_cam.camera_pos_and_lod_scale[3] - (0.5f * 720.0f * 1.73205081f / 1.5f)) < 1e-4f);
+
+        // Round-trip vein_fly_camera_init recovers exact position, yaw, pitch.
+        VeinFlyCamera fly_rt;
+        vein_fly_camera_init(&fly_rt, &built_cam);
+        assert(fabsf(fly_rt.position[0] - fly_src.position[0]) < 1e-5f);
+        assert(fabsf(fly_rt.position[1] - fly_src.position[1]) < 1e-5f);
+        assert(fabsf(fly_rt.position[2] - fly_src.position[2]) < 1e-5f);
+        assert(fabsf(fly_rt.yaw - fly_src.yaw) < 1e-5f);
+        assert(fabsf(fly_rt.pitch - fly_src.pitch) < 1e-5f);
+
+        // Verify infinite Reverse-Z projection depth ordering (near -> 1.0, far -> near/d) and frustum planes.
+        const float fwd_x = -built_cam.view[2];
+        const float fwd_y = -built_cam.view[6];
+        const float fwd_z = -built_cam.view[10];
+        const float p_near[4] = {
+            fly_src.position[0] + fwd_x * 0.25f,
+            fly_src.position[1] + fwd_y * 0.25f,
+            fly_src.position[2] + fwd_z * 0.25f,
+            1.0f,
+        };
+        const float p_mid[4] = {
+            fly_src.position[0] + fwd_x * 10.0f,
+            fly_src.position[1] + fwd_y * 10.0f,
+            fly_src.position[2] + fwd_z * 10.0f,
+            1.0f,
+        };
+        float clip_near[4], clip_mid[4];
+        mul_mat4_vec4(built_cam.view_proj, p_near, clip_near);
+        mul_mat4_vec4(built_cam.view_proj, p_mid, clip_mid);
+        assert(fabsf(clip_near[2] / clip_near[3] - 1.0f) < 1e-5f);
+        assert(fabsf(clip_mid[2] / clip_mid[3] - (0.25f / 10.0f)) < 1e-5f);
+        assert(fabsf(clip_mid[0] / clip_mid[3]) < 1e-5f && fabsf(clip_mid[1] / clip_mid[3]) < 1e-5f);
+
+        // First 5 frustum planes are unit-normalized and accept p_mid; 6th (infinite far) is exact 0.
+        for (uint32_t pl = 0u; pl < 5u; ++pl) {
+            const float *fpl = &built_cam.frustum_planes[pl * 4u];
+            const float nlen = sqrtf(fpl[0] * fpl[0] + fpl[1] * fpl[1] + fpl[2] * fpl[2]);
+            assert(fabsf(nlen - 1.0f) < 1e-5f);
+            const float dist = fpl[0] * p_mid[0] + fpl[1] * p_mid[1] + fpl[2] * p_mid[2] + fpl[3];
+            assert(dist > 0.0f);
+        }
+        for (uint32_t k = 20u; k < 24u; ++k) {
+            assert(built_cam.frustum_planes[k] == 0.0f);
+        }
+
+        // Aspect ratio change updates proj_params[0] and LOD scale.
+        VeinCamera sq_cam;
+        assert(vein_build_fly_camera(&sq_cam, &vcfg.initial_camera, &fly_src, 800u, 800u, 2.0f, 1.0f) == 0);
+        assert(fabsf(sq_cam.proj_params[0] - 1.73205081f) < 1e-5f);
+        assert(fabsf(sq_cam.camera_pos_and_lod_scale[3] - (0.5f * 800.0f * 1.73205081f / 2.0f)) < 1e-4f);
+        assert(vein_build_fly_camera(&sq_cam, &vcfg.initial_camera, &fly_src, 0u, 800u, 1.5f, 0.0f) == -1);
+        assert(vein_build_fly_camera(&sq_cam, &vcfg.initial_camera, &fly_src, 800u, 800u, 0.0f, 0.0f) == -1);
+        assert(vein_build_fly_camera(&sq_cam, &vcfg.initial_camera, &fly_src, VEIN_VIEWER_MAX_DIM + 1u, 800u, 1.5f, 0.0f) == -1);
+        assert(vein_build_fly_camera(&sq_cam, &vcfg.initial_camera, &fly_src, 800u, 800u, FLT_MIN, 0.0f) == -1);
+
+        // Fly-camera step: dt-independent mouse look, ±89° pitch clamp, yaw wrap into [-pi, pi], diagonal normalization, dt clamp.
+        VeinFlyCamera step_cam = { { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f };
+        vein_fly_camera_step(&step_cam, 1.0f, 0.0f, 0.0f, 100.0f, -100000.0f, 10.0f, 0.0025f, 0.0f);
+        assert(fabsf(step_cam.yaw - 0.25f) < 1e-6f);
+        assert(fabsf(step_cam.pitch - VEIN_FLY_MAX_PITCH_RAD) < 1e-6f);
+        assert(step_cam.position[0] == 0.0f && step_cam.position[1] == 0.0f && step_cam.position[2] == 0.0f);
+
+        vein_fly_camera_step(&step_cam, 0.0f, 0.0f, 0.0f, 0.0f, 200000.0f, 10.0f, 0.0025f, 0.0f);
+        assert(fabsf(step_cam.pitch + VEIN_FLY_MAX_PITCH_RAD) < 1e-6f);
+
+        // Long fly session yaw wraps cleanly into [-pi, pi] in both positive and negative directions.
+        VeinFlyCamera wrap_cam = { { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f };
+        vein_fly_camera_step(&wrap_cam, 0.0f, 0.0f, 0.0f, 20000.0f * VEIN_FLY_PI_F + 0.5f, 0.0f, 10.0f, 1.0f, 0.0f);
+        assert(wrap_cam.yaw >= -VEIN_FLY_PI_F && wrap_cam.yaw <= VEIN_FLY_PI_F);
+        assert(fabsf(wrap_cam.yaw - 0.5f) < 1e-3f);
+        vein_fly_camera_step(&wrap_cam, 0.0f, 0.0f, 0.0f, -20000.0f * VEIN_FLY_PI_F - 1.25f, 0.0f, 10.0f, 1.0f, 0.0f);
+        assert(wrap_cam.yaw >= -VEIN_FLY_PI_F && wrap_cam.yaw <= VEIN_FLY_PI_F);
+        assert(fabsf(wrap_cam.yaw + 0.75f) < 1e-3f);
+
+        // Diagonal W+D movement at yaw=0, pitch=0 must move exact speed*dt (normalized), not sqrt(2)*speed*dt.
+        VeinFlyCamera diag_cam = { { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f };
+        vein_fly_camera_step(&diag_cam, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0025f, 0.04f);
+        const float diag_dist = sqrtf(
+            diag_cam.position[0] * diag_cam.position[0] +
+            diag_cam.position[1] * diag_cam.position[1] +
+            diag_cam.position[2] * diag_cam.position[2]);
+        assert(fabsf(diag_dist - 0.4f) < 1e-5f);
+        assert(diag_cam.position[0] > 0.0f && diag_cam.position[2] < 0.0f);
+
+        // Lag-spike dt=2.0s clamps to 0.05s => max step 10.0 * 0.05 = 0.5m.
+        VeinFlyCamera clamp_cam = { { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f };
+        vein_fly_camera_step(&clamp_cam, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 10.0f, 0.0025f, 2.0f);
+        assert(fabsf(clamp_cam.position[1] - 0.5f) < 1e-6f);
+
+        // Viewer FFI null guards and headless Linux -3 contract.
+        assert(vein_gpu_run_interactive_viewer(NULL, NULL, NULL) == -1);
+        assert(vein_gpu_run_interactive_viewer(NULL, NULL, &vcfg) == -1);
+#ifndef __APPLE__
+        int dummy_dev_tok = 0;
+        int dummy_scene_tok = 0;
+        assert(vein_gpu_run_interactive_viewer(
+            (VeinGpuDevice *)&dummy_dev_tok, (const VeinGpuScene *)&dummy_scene_tok, &bad_cfg) == -1);
+        assert(vein_gpu_run_interactive_viewer(
+            (VeinGpuDevice *)&dummy_dev_tok, (const VeinGpuScene *)&dummy_scene_tok, &vcfg) == -3);
+#endif
+    }
+
     // Null-guard API safety (no physical GPU required).
     VeinDeviceCaps caps;
     memset(&caps, 0, sizeof(caps));
@@ -985,7 +1216,7 @@ if [ "$OS" = "Darwin" ]; then
   echo "Compiling Metal 3 backend (vein_metal.m)..."
   clang -std=c23 -fobjc-arc -Wall -Wextra -Werror -c "$ROOT/vein_metal.m" -o "$OUT/vein_metal.o"
   clang -std=c23 -Wall -Wextra -Werror -I"$ROOT" "$OUT/abi_harness.c" "$OUT/vein_metal.o" \
-    -framework Metal -framework Foundation -lm -o "$OUT/abi_harness"
+    -framework Metal -framework Foundation -framework AppKit -framework QuartzCore -lm -o "$OUT/abi_harness"
   REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
   if command -v slangc >/dev/null 2>&1 && [ -x "$REPO_ROOT/shaders/compile-shaders.sh" ]; then
     echo "Compiling 15 Metal 3 shaders for live 2-frame smoke test..."

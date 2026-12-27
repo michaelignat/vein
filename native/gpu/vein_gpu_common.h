@@ -35,6 +35,8 @@
 #define VEIN_TAA_BLOOM_BIT 2u
 #define VEIN_BLOOM_KARIS_FLAG 0x80000000u
 #define VEIN_BLOOM_AUTO_EXPOSURE_FLAG 0x80000000u
+#define VEIN_VIEWER_MAX_DIM 8192u
+#define VEIN_VIEWER_MAX_PIXELS 16777216u
 
 typedef struct VeinCsmCascades {
     float light_vp[VEIN_CSM_CASCADE_COUNT][16];
@@ -1112,6 +1114,327 @@ static inline void vein_fill_bloom_uniforms(
     out->destination_size[0] = dst_w > 0u ? dst_w : 1u;
     const uint32_t clamped_h = (dst_h > 0u ? dst_h : 1u) & 0x7FFFFFFFu;
     out->destination_size[1] = clamped_h | (control_flag ? VEIN_BLOOM_KARIS_FLAG : 0u);
+}
+
+// Interactive fly-cam state and viewer config validation helpers (shared across Metal 3 & Vulkan 1.3).
+
+#define VEIN_FLY_PI_F 3.14159265358979323846f
+#define VEIN_FLY_MAX_PITCH_RAD (89.0f * (VEIN_FLY_PI_F / 180.0f))
+
+typedef struct VeinFlyCamera {
+    float position[3];
+    float yaw;
+    float pitch;
+} VeinFlyCamera;
+
+static inline float vein_clamp_fly_pitch(float pitch) {
+    if (!isfinite(pitch)) {
+        return 0.0f;
+    }
+    if (pitch > VEIN_FLY_MAX_PITCH_RAD) {
+        return VEIN_FLY_MAX_PITCH_RAD;
+    }
+    if (pitch < -VEIN_FLY_MAX_PITCH_RAD) {
+        return -VEIN_FLY_MAX_PITCH_RAD;
+    }
+    return pitch;
+}
+
+static inline int32_t vein_validate_viewer_config(
+    const VeinViewerConfig *cfg,
+    VeinViewerConfig *resolved_out
+) {
+    if (!cfg) {
+        return -1;
+    }
+    if (cfg->flags != 0u || cfg->debug_view > VEIN_DEBUG_VERTEX_AO) {
+        return -1;
+    }
+    const uint32_t w = (cfg->width == 0u) ? 1280u : cfg->width;
+    const uint32_t h = (cfg->height == 0u) ? 720u : cfg->height;
+    if (w > VEIN_VIEWER_MAX_DIM || h > VEIN_VIEWER_MAX_DIM ||
+        (uint64_t)w * (uint64_t)h > (uint64_t)VEIN_VIEWER_MAX_PIXELS) {
+        return -1;
+    }
+    if (!isfinite(cfg->move_speed) || cfg->move_speed < 0.0f ||
+        !isfinite(cfg->sprint_multiplier) || cfg->sprint_multiplier < 0.0f ||
+        !isfinite(cfg->mouse_sensitivity) || cfg->mouse_sensitivity < 0.0f ||
+        !isfinite(cfg->max_error_px) || cfg->max_error_px < 0.0f) {
+        return -1;
+    }
+    const VeinCamera *cam = &cfg->initial_camera;
+    const float p11 = cam->proj_params[1];
+    const float near_z = cam->proj_params[2];
+    if (!isfinite(p11) || p11 <= 0.0f || !isfinite(near_z) || near_z <= 0.0f) {
+        return -1;
+    }
+    if (!isfinite(cam->camera_pos_and_lod_scale[0]) ||
+        !isfinite(cam->camera_pos_and_lod_scale[1]) ||
+        !isfinite(cam->camera_pos_and_lod_scale[2]) ||
+        !isfinite(cam->time_sec) ||
+        !isfinite(cam->wind_strength) ||
+        !isfinite(cam->ground_y)) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (!isfinite(cam->sun_dir_and_intensity[i]) ||
+            !isfinite(cam->sky_color_and_ambient[i])) {
+            return -1;
+        }
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (!isfinite(cam->wind_dir[i]) || !isfinite(cam->fog_color[i])) {
+            return -1;
+        }
+    }
+
+    const float move_speed = (cfg->move_speed == 0.0f) ? 5.0f : cfg->move_speed;
+    const float sprint_mult = (cfg->sprint_multiplier == 0.0f) ? 4.0f : cfg->sprint_multiplier;
+    const float mouse_sens = (cfg->mouse_sensitivity == 0.0f) ? 0.0025f : cfg->mouse_sensitivity;
+    const float max_error_px = (cfg->max_error_px == 0.0f) ? 1.5f : cfg->max_error_px;
+
+    const float sprint_speed = move_speed * sprint_mult;
+    const float p00 = p11 * ((float)h / (float)w);
+    const float lod_scale = (0.5f * (float)h * p11) / max_error_px;
+    if (!isfinite(sprint_speed) || !(sprint_speed > 0.0f) ||
+        !isfinite(p00) || !(p00 > 0.0f) ||
+        !isfinite(lod_scale) || !(lod_scale > 0.0f)) {
+        return -1;
+    }
+
+    if (resolved_out) {
+        VeinViewerConfig out = *cfg;
+        out.width = w;
+        out.height = h;
+        out.move_speed = move_speed;
+        out.sprint_multiplier = sprint_mult;
+        out.mouse_sensitivity = mouse_sens;
+        out.max_error_px = max_error_px;
+        *resolved_out = out;
+    }
+    return 0;
+}
+
+static inline void vein_fly_camera_init(VeinFlyCamera *out, const VeinCamera *initial) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!initial) {
+        return;
+    }
+
+    out->position[0] = initial->camera_pos_and_lod_scale[0];
+    out->position[1] = initial->camera_pos_and_lod_scale[1];
+    out->position[2] = initial->camera_pos_and_lod_scale[2];
+
+    const float raw_fwd[3] = {
+        -initial->view[2],
+        -initial->view[6],
+        -initial->view[10],
+    };
+    const float fallback_fwd[3] = { 0.0f, 0.0f, -1.0f };
+    float fwd[3];
+    vein_normalize3(raw_fwd, fallback_fwd, fwd);
+
+    const float fy = (fwd[1] < -1.0f) ? -1.0f : ((fwd[1] > 1.0f) ? 1.0f : fwd[1]);
+    const float horiz_sq = fwd[0] * fwd[0] + fwd[2] * fwd[2];
+    out->yaw = (horiz_sq > 1e-10f) ? atan2f(fwd[0], -fwd[2]) : 0.0f;
+    out->pitch = vein_clamp_fly_pitch(asinf(fy));
+}
+
+static inline void vein_fly_camera_step(
+    VeinFlyCamera *state,
+    float forward,
+    float right,
+    float up,
+    float mouse_dx,
+    float mouse_dy,
+    float speed,
+    float sensitivity,
+    float dt
+) {
+    if (!state) {
+        return;
+    }
+    if (!isfinite(state->yaw)) {
+        state->yaw = 0.0f;
+    }
+    if (isfinite(mouse_dx) && isfinite(sensitivity)) {
+        const float next_yaw = state->yaw + mouse_dx * sensitivity;
+        if (isfinite(next_yaw)) {
+            state->yaw = next_yaw;
+        }
+    }
+    state->yaw = remainderf(state->yaw, 2.0f * VEIN_FLY_PI_F);
+    if (isfinite(mouse_dy) && isfinite(sensitivity)) {
+        state->pitch = vein_clamp_fly_pitch(state->pitch - mouse_dy * sensitivity);
+    } else {
+        state->pitch = vein_clamp_fly_pitch(state->pitch);
+    }
+
+    const float clamped_dt = (!isfinite(dt) || dt <= 0.0f) ? 0.0f : ((dt > 0.05f) ? 0.05f : dt);
+    const float safe_speed = (!isfinite(speed) || speed <= 0.0f) ? 0.0f : speed;
+    if (clamped_dt == 0.0f || safe_speed == 0.0f) {
+        return;
+    }
+
+    const float f_in = isfinite(forward) ? forward : 0.0f;
+    const float r_in = isfinite(right) ? right : 0.0f;
+    const float u_in = isfinite(up) ? up : 0.0f;
+
+    const float cp = cosf(state->pitch);
+    const float sp = sinf(state->pitch);
+    const float sy = sinf(state->yaw);
+    const float cy = cosf(state->yaw);
+
+    const float fwd[3] = { cp * sy, sp, -cp * cy };
+    const float rgt[3] = { cy, 0.0f, sy };
+
+    float move[3] = {
+        fwd[0] * f_in + rgt[0] * r_in,
+        fwd[1] * f_in + u_in,
+        fwd[2] * f_in + rgt[2] * r_in,
+    };
+    const float len_sq = move[0] * move[0] + move[1] * move[1] + move[2] * move[2];
+    if (len_sq > 1.0f) {
+        const float inv_len = 1.0f / sqrtf(len_sq);
+        move[0] *= inv_len;
+        move[1] *= inv_len;
+        move[2] *= inv_len;
+    }
+
+    const float step = safe_speed * clamped_dt;
+    state->position[0] += move[0] * step;
+    state->position[1] += move[1] * step;
+    state->position[2] += move[2] * step;
+}
+
+static inline void vein_normalize_frustum_plane(
+    float nx,
+    float ny,
+    float nz,
+    float d,
+    float out_plane[4]
+) {
+    const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (len <= 1e-12f || !isfinite(len)) {
+        out_plane[0] = 0.0f;
+        out_plane[1] = 0.0f;
+        out_plane[2] = 0.0f;
+        out_plane[3] = 0.0f;
+        return;
+    }
+    const float inv = 1.0f / len;
+    out_plane[0] = nx * inv;
+    out_plane[1] = ny * inv;
+    out_plane[2] = nz * inv;
+    out_plane[3] = d * inv;
+}
+
+static inline int32_t vein_build_fly_camera(
+    VeinCamera *out,
+    const VeinCamera *initial,
+    const VeinFlyCamera *state,
+    uint32_t width,
+    uint32_t height,
+    float max_error_px,
+    float time_sec
+) {
+    if (!out || !initial || !state ||
+        width == 0u || height == 0u ||
+        width > VEIN_VIEWER_MAX_DIM || height > VEIN_VIEWER_MAX_DIM) {
+        return -1;
+    }
+    const float p11 = initial->proj_params[1];
+    const float near_z = initial->proj_params[2];
+    if (!isfinite(p11) || p11 <= 0.0f ||
+        !isfinite(near_z) || near_z <= 0.0f ||
+        !isfinite(max_error_px) || max_error_px <= 0.0f ||
+        !isfinite(time_sec) ||
+        !isfinite(state->position[0]) || !isfinite(state->position[1]) || !isfinite(state->position[2]) ||
+        !isfinite(state->yaw) || !isfinite(state->pitch)) {
+        return -1;
+    }
+
+    const float p00 = p11 * ((float)height / (float)width);
+    const float lod_scale = (0.5f * (float)height * p11) / max_error_px;
+    if (!isfinite(p00) || !(p00 > 0.0f) || !isfinite(lod_scale) || !(lod_scale > 0.0f)) {
+        return -1;
+    }
+
+    if (out != initial) {
+        *out = *initial;
+    }
+
+    const float pitch = vein_clamp_fly_pitch(state->pitch);
+    const float cp = cosf(pitch);
+    const float sp = sinf(pitch);
+    const float sy = sinf(state->yaw);
+    const float cy = cosf(state->yaw);
+
+    const float f[3] = { cp * sy, sp, -cp * cy };
+    const float r[3] = { cy, 0.0f, sy };
+    const float u[3] = { -sp * sy, cp, sp * cy };
+
+    const float px = state->position[0];
+    const float py = state->position[1];
+    const float pz = state->position[2];
+
+    float v[16];
+    v[0]  = r[0]; v[1]  = u[0]; v[2]  = -f[0]; v[3]  = 0.0f;
+    v[4]  = r[1]; v[5]  = u[1]; v[6]  = -f[1]; v[7]  = 0.0f;
+    v[8]  = r[2]; v[9]  = u[2]; v[10] = -f[2]; v[11] = 0.0f;
+    v[12] = -(r[0] * px + r[1] * py + r[2] * pz);
+    v[13] = -(u[0] * px + u[1] * py + u[2] * pz);
+    v[14] =  (f[0] * px + f[1] * py + f[2] * pz);
+    v[15] = 1.0f;
+
+    float p[16];
+    memset(p, 0, sizeof(p));
+    p[0]  = p00;
+    p[5]  = p11;
+    p[11] = -1.0f;
+    p[14] = near_z;
+
+    float vp[16];
+    for (uint32_t col = 0u; col < 4u; ++col) {
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum += p[k * 4u + row] * v[col * 4u + k];
+            }
+            vp[col * 4u + row] = sum;
+        }
+    }
+
+    memcpy(out->view, v, sizeof(out->view));
+    memcpy(out->view_proj, vp, sizeof(out->view_proj));
+
+    const float r0[4] = { vp[0], vp[4], vp[8],  vp[12] };
+    const float r1[4] = { vp[1], vp[5], vp[9],  vp[13] };
+    const float r2[4] = { vp[2], vp[6], vp[10], vp[14] };
+    const float r3[4] = { vp[3], vp[7], vp[11], vp[15] };
+
+    vein_normalize_frustum_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3], &out->frustum_planes[0]);
+    vein_normalize_frustum_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3], &out->frustum_planes[4]);
+    vein_normalize_frustum_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3], &out->frustum_planes[8]);
+    vein_normalize_frustum_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3], &out->frustum_planes[12]);
+    vein_normalize_frustum_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3], &out->frustum_planes[16]);
+    vein_normalize_frustum_plane(r2[0],         r2[1],         r2[2],         r2[3],         &out->frustum_planes[20]);
+
+    out->camera_pos_and_lod_scale[0] = px;
+    out->camera_pos_and_lod_scale[1] = py;
+    out->camera_pos_and_lod_scale[2] = pz;
+    out->camera_pos_and_lod_scale[3] = lod_scale;
+
+    out->proj_params[0] = p00;
+    out->proj_params[1] = p11;
+    out->proj_params[2] = near_z;
+    out->proj_params[3] = 0.0f;
+
+    out->time_sec = time_sec;
+    return 0;
 }
 
 #endif // VEIN_GPU_COMMON_H
