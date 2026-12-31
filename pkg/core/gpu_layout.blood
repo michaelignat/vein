@@ -23,6 +23,7 @@ pub const MAT_ROCK: u32 = 3
 pub const MAT_MOSS: u32 = 4
 pub const MAT_FERN: u32 = 5
 pub const MAT_CHARACTER: u32 = 6
+pub const MAT_WATER: u32 = 7
 
 pub const WIND_BEND_AMPLITUDE_M: f32 = 0.35
 pub const WIND_FLUTTER_AMPLITUDE_M: f32 = 0.045

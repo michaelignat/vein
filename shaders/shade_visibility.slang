@@ -504,6 +504,304 @@ float4 evaluateVoxelGI(
     return float4(giC, saturate(giT));
 }
 
+float4 unpackRawUint8x4(uint word) {
+    return float4(
+        float(word & 0xFFu),
+        float((word >> 8u) & 0xFFu),
+        float((word >> 16u) & 0xFFu),
+        float((word >> 24u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint waterHashU32(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float waterLatticeHash(int2 p) {
+    uint h = waterHashU32(uint(p.x) ^ waterHashU32(uint(p.y)));
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+// Analytical 2D gradient of cubic-Hermite lattice noise (4 corner hashes, zero finite-diff step).
+float2 waterNoiseGrad(float2 p) {
+    float2 fl = floor(p);
+    int2 i = int2(fl);
+    float2 f = p - fl;
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float2 du = 6.0 * f * (1.0 - f);
+    float a = waterLatticeHash(i);
+    float b = waterLatticeHash(i + int2(1, 0));
+    float c = waterLatticeHash(i + int2(0, 1));
+    float d = waterLatticeHash(i + int2(1, 1));
+    float k0 = b - a;
+    float k1 = c - a;
+    float k2 = a - b - c + d;
+    return float2(k0 + k2 * u.y, k1 + k2 * u.x) * du;
+}
+
+float2 invRotate37(float2 p) {
+    const float cos37 = 0.79863551;
+    const float sin37 = 0.60181502;
+    return float2(cos37 * p.x + sin37 * p.y, -sin37 * p.x + cos37 * p.y);
+}
+
+// Organic domain-warped noise gradients + gentle localized broken capillary wavelets
+// (wavelengths 0.40, 0.17, 0.095 m) with strict Nyquist footprint attenuation.
+float2 evalWaterCapillarySlope(float2 p, float riffle, float atten0, float atten1, float atten2) {
+    float wx = valueNoise2D(p * 1.35 + float2(3.1, -4.7)) - 0.5;
+    float wy = valueNoise2D(rotate37(p) * 1.35 + float2(-6.2, 2.9)) - 0.5;
+    float2 pw = p + float2(wx, wy) * 0.42;
+
+    float2 g0 = waterNoiseGrad(pw * 2.5 + float2(1.7, -3.2));
+    float2 g1 = invRotate37(waterNoiseGrad(rotate37(pw) * 5.2 + float2(-7.3, 4.1)));
+
+    // Smooth localized wavelet packet envelopes eliminate continuous parallel stripe artefacts.
+    float envA = 0.20 + 0.80 * smoothstep(0.22, 0.78, valueNoise2D(p * 1.9 + float2(11.3, 5.7)));
+    float envB = 0.20 + 0.80 * smoothstep(0.22, 0.78, valueNoise2D(rotate37(p) * 2.3 + float2(-8.9, 14.1)));
+
+    const float2 d0 = float2( 0.93969262,  0.34202014);
+    const float2 d1 = float2(-0.42261826,  0.90630779);
+    const float2 d2 = float2(-0.64278761, -0.76604444);
+    float wPhase = wx * 2.4 + wy * 1.9;
+
+    float2 wv1 = d0 * (cos(dot(pw, d0) * (6.28318530 / 0.19) + wPhase) * envA)
+        + d1 * (cos(dot(pw, d1) * (6.28318530 / 0.17) - wPhase * 1.2 + 1.37) * envB);
+
+    float2 g2 = invRotate37(invRotate37(waterNoiseGrad(rotate37(rotate37(pw)) * 10.2 + float2(13.1, -9.7))));
+    float2 wv2 = d2 * (cos(dot(pw, d2) * (6.28318530 / 0.095) + wPhase * 1.6 + 2.51) * (0.5 * (envA + envB)));
+
+    float amp0 = lerp(0.018, 0.042, riffle) * atten0;
+    float amp1 = lerp(0.016, 0.034, riffle) * atten1;
+    float amp2 = lerp(0.014, 0.026, riffle) * atten2;
+
+    return g0 * amp0
+        + (g1 * 0.65 + wv1 * 0.35) * amp1
+        + (g2 * 0.55 + wv2 * 0.45) * amp2;
+}
+
+float3 computeWaterNormal(
+    float3 worldPos,
+    float3 geomN,
+    float2 flowDir,
+    float riffle,
+    float depthM,
+    float timeSec,
+    float worldPixelFootprint,
+    out float2 p0,
+    out float2 p1,
+    out float phaseBlend
+) {
+    const float period = 1.6;
+    float speed = lerp(0.35, 1.15, riffle);
+    float phase0 = frac(timeSec / period);
+    float phase1 = frac(phase0 + 0.5);
+    phaseBlend = abs(2.0 * phase0 - 1.0);
+
+    p0 = worldPos.xz - flowDir * (speed * phase0 * period);
+    p1 = worldPos.xz - flowDir * (speed * phase1 * period) + float2(1.73, -2.41);
+
+    // Strict Nyquist cutoff (0.25*lambda .. 0.50*lambda) against conservative grazing footprint.
+    float atten0 = 1.0 - smoothstep(0.40 * 0.25, 0.40 * 0.50, worldPixelFootprint);
+    if (atten0 <= 1e-4) {
+        return geomN;
+    }
+    float atten1 = 1.0 - smoothstep(0.17 * 0.25, 0.17 * 0.50, worldPixelFootprint);
+    float atten2 = 1.0 - smoothstep(0.095 * 0.25, 0.095 * 0.50, worldPixelFootprint);
+
+    float2 s0 = evalWaterCapillarySlope(p0, riffle, atten0, atten1, atten2);
+    float2 s1 = evalWaterCapillarySlope(p1, riffle, atten0, atten1, atten2);
+    float w0 = 1.0 - phaseBlend;
+    float w1 = phaseBlend;
+    float varianceNorm = rsqrt(max(w0 * w0 + w1 * w1, 0.5));
+    float shoreDamp = lerp(0.45, 1.0, smoothstep(0.0, 0.06, depthM));
+    float2 slope = (s0 * w0 + s1 * w1) * (varianceNorm * shoreDamp);
+
+    float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+    float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 projT = rawT - geomN * dot(rawT, geomN);
+    float3 T = projT * rsqrt(max(dot(projT, projT), 1e-8));
+    float3 crossB = cross(geomN, T);
+    float3 B = crossB * (dot(crossB, rawB) < 0.0 ? -1.0 : 1.0);
+    float3 rawWaterN = geomN - T * slope.x - B * slope.y;
+    return rawWaterN * rsqrt(max(dot(rawWaterN, rawWaterN), 1e-8));
+}
+
+// Physically-based alpine creek water: Schlick Fresnel, conifer-canopy horizon mask + sky/cloud
+// + 3-tap Voxel GI canopy reflection, Snell-refracted mossy cobble bed with two-way Beer-Lambert
+// extinction + teal in-scatter, guarded GGX sun sparkle, variance-preserving filtered foam,
+// and soft shallow shoreline blending.
+float3 shadeWaterSurface(
+    float3 worldPos,
+    float3 geomN,
+    float3 waterN,
+    float3 V,
+    float3 L,
+    float3 sunLight,
+    float csmShadow,
+    float depthM,
+    float riffle,
+    float worldPixelFootprint,
+    float2 p0,
+    float2 p1,
+    float phaseBlend
+) {
+    const float WATER_F0 = 0.020373;
+    const float3 WATER_ABSORB = float3(0.65, 0.19, 0.095);
+
+    float nV = max(dot(waterN, V), 1e-4);
+    float omNV = saturate(1.0 - nV);
+    float fresnel = WATER_F0 + (1.0 - WATER_F0) * (omNV * omNV * omNV * omNV * omNV);
+
+    float3 rawR = reflect(-V, waterN);
+    rawR.y = max(rawR.y, 0.01);
+    float3 R = rawR * rsqrt(max(dot(rawR, rawR), 1e-8));
+
+    float sunIntensity = uShade.sunDirAndIntensity.w;
+    float3 reflSky = evaluateCloudDeck(
+        evaluatePhysicalSkyNoSunDisk(R, L, sunIntensity),
+        R,
+        L,
+        sunIntensity,
+        uShade.cameraPosAndTime
+    );
+
+    // Forest-canopy horizon mask: conifers lining both banks replace milky grazing sky washout
+    // with deep shaded canopy bounce while opening smoothly to sky/clouds overhead.
+    float canopyOpen = smoothstep(0.08, 0.48, R.y);
+    float3 forestCanopyRefl = float3(0.014, 0.030, 0.013) * max(sunIntensity, 0.2);
+    float3 baseReflected = lerp(forestCanopyRefl, reflSky, canopyOpen);
+
+    float3 canopy = float3(0.0, 0.0, 0.0);
+    float transmittance = 1.0;
+    float3 reflected = baseReflected;
+    float canopyBlend = smoothstep(0.02, 0.22, R.y);
+    if (uM9.control.y != 0u) {
+        float3 startPos = worldPos + geomN * (max(uM9.originSize[0].w, 0.25) * 0.5);
+
+        float4 s0 = sampleVoxelGiBlended(startPos + R * 1.875, uM9, gVoxelGiClipmap, gLinearClamp);
+        canopy += transmittance * max(s0.rgb, float3(0.0, 0.0, 0.0));
+        transmittance *= 1.0 - saturate(s0.a);
+
+        float4 s1 = sampleVoxelGiBlended(startPos + R * 4.0, uM9, gVoxelGiClipmap, gLinearClamp);
+        canopy += transmittance * max(s1.rgb, float3(0.0, 0.0, 0.0));
+        transmittance *= 1.0 - saturate(s1.a);
+
+        float4 s2 = sampleVoxelGiCoarse(startPos + R * 8.0, uM9, gVoxelGiClipmap, gLinearClamp);
+        canopy += transmittance * max(s2.rgb, float3(0.0, 0.0, 0.0));
+        transmittance *= 1.0 - saturate(s2.a);
+
+        reflected = lerp(baseReflected, canopy + transmittance * baseReflected, canopyBlend);
+    }
+
+    // Snell-refracted submerged mossy granite cobble bed.
+    float3 refrDir = refract(-V, waterN, 1.0 / 1.333);
+    float refrLenSq = dot(refrDir, refrDir);
+    refrDir = (refrLenSq > 1e-6)
+        ? (refrDir * rsqrt(max(refrLenSq, 1e-8)))
+        : float3(0.0, -1.0, 0.0);
+    float pathM = depthM / max(-refrDir.y, 0.20);
+    float2 bedXZ = worldPos.xz + refrDir.xz * pathM;
+
+    uint texW = 1u, texH = 1u, texLayers = 1u, texMips = 1u;
+    gAlbedoAO.GetDimensions(0u, texW, texH, texLayers, texMips);
+    float maxMip = float(max(texMips, 1u) - 1u);
+    float bedRockMip = clamp(log2(max(worldPixelFootprint * 0.45 * float(texW), 1.0)), 0.0, maxMip);
+    float bedMossMip = clamp(log2(max(worldPixelFootprint * 1.20 * float(texW), 1.0)), 0.0, maxMip);
+
+    float4 bedRockAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(bedXZ * 0.45, float(MAT_ROCK)), bedRockMip);
+    float4 bedRockNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(bedXZ * 0.45, float(MAT_ROCK)), bedRockMip);
+    float4 bedMossAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(bedXZ * 1.20, float(MAT_MOSS)), bedMossMip);
+
+    float3 rockAlbedo = float3(0.115, 0.130, 0.142) * (bedRockAA.rgb * 2.0) * 0.62;
+    float3 mossAlbedo = float3(0.028, 0.074, 0.016) * (bedMossAA.rgb * 2.0) * 0.72;
+    float bedCrevice = 1.0 - smoothstep(0.18, 0.42, bedRockNRH.a);
+    float bedMossMask = bedCrevice * 0.85;
+    float3 bedAlbedo = saturate(lerp(rockAlbedo, mossAlbedo, bedMossMask));
+    float bedMicroAO = lerp(bedRockAA.a, bedMossAA.a, bedMossMask);
+
+    float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+    float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 projT = rawT - geomN * dot(rawT, geomN);
+    float3 T = projT * rsqrt(max(dot(projT, projT), 1e-8));
+    float3 crossB = cross(geomN, T);
+    float3 B = crossB * (dot(crossB, rawB) < 0.0 ? -1.0 : 1.0);
+    float3 bedTn = decodeTangentNormalXY(bedRockNRH.rg);
+    float3 rawBedN = T * bedTn.x + B * bedTn.y + geomN * bedTn.z;
+    float3 bedN = rawBedN * rsqrt(max(dot(rawBedN, rawBedN), 1e-8));
+
+    float ly = max(L.y, 0.0);
+    float sinSunSq = max(1.0 - ly * ly, 0.0);
+    float cosSunInWater = sqrt(saturate(1.0 - sinSunSq * (1.0 / (1.333 * 1.333))));
+    float inPathM = depthM / max(cosSunInWater, 0.25);
+    float3 inTrans = exp(-inPathM * WATER_ABSORB);
+
+    float skyFactor = saturate(geomN.y * 0.5 + 0.5);
+    float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
+    float3 bedAmbientLight = (uM9.control.y != 0u)
+        ? lerp(skyBounce, canopy + transmittance * skyBounce, canopyBlend * 0.65)
+        : skyBounce;
+
+    float3 bedDirect = bedAlbedo * 0.31830989 * sunLight * saturate(dot(bedN, L)) * csmShadow * inTrans;
+    float3 bedAmbient = bedAlbedo * bedMicroAO * bedAmbientLight * exp(-depthM * WATER_ABSORB);
+    float3 bedLit = bedDirect + bedAmbient;
+
+    float3 trans = exp(-pathM * WATER_ABSORB);
+    float3 waterScatter = float3(0.018, 0.055, 0.062) * (0.25 + 0.75 * csmShadow) * skyBounce;
+    float3 throughWater = bedLit * trans + waterScatter * (1.0 - trans);
+    float3 waterColor = lerp(throughWater, reflected, fresnel);
+
+    // CSM-shadowed GGX sun sparkle (strictly gated against degenerate half-vectors and back-facing ripples).
+    float rawNdotV = dot(waterN, V);
+    float rawNdotL = dot(waterN, L);
+    float3 H = L + V;
+    float hLenSq = dot(H, H);
+    if (hLenSq > 1e-8 && rawNdotV > 0.0 && rawNdotL > 0.0) {
+        float waterRough = lerp(0.065, 0.18, riffle);
+        waterRough = saturate(max(waterRough, smoothstep(0.01, 0.18, worldPixelFootprint) * 0.22));
+        float3 halfVec = H * rsqrt(max(hLenSq, 1e-8));
+        float nH = saturate(dot(waterN, halfVec));
+        float vH = saturate(dot(V, halfVec));
+        float a = waterRough * waterRough;
+        float a2 = a * a;
+        float f = nH * nH * (a2 - 1.0) + 1.0;
+        float D = a2 / max(3.14159265 * f * f, 1e-8);
+        float Vis = 0.5 / max(1e-5, rawNdotL * lerp(rawNdotV, 1.0, a) + rawNdotV * lerp(rawNdotL, 1.0, a));
+        float omVH = 1.0 - vH;
+        float Fspec = WATER_F0 + (1.0 - WATER_F0) * (omVH * omVH * omVH * omVH * omVH);
+        waterColor += sunLight * rawNdotL * (D * Vis * Fspec) * csmShadow;
+    }
+
+    // Dual-phase advected sparse shoreline & riffle foam: both octaves Nyquist-filtered by footprint,
+    // with variance compensation around 0.5 so foam coverage stays steady across phase transitions.
+    float foamAttenLo = 1.0 - smoothstep(0.3125 * 0.25, 0.3125 * 0.50, worldPixelFootprint);
+    float foamAttenHi = 1.0 - smoothstep(0.1282 * 0.25, 0.1282 * 0.50, worldPixelFootprint);
+    float fn0Lo = lerp(0.5, valueNoise2D(p0 * 3.2), foamAttenLo);
+    float fn1Lo = lerp(0.5, valueNoise2D(p1 * 3.2), foamAttenLo);
+    float fn0Hi = lerp(0.5, valueNoise2D(rotate37(p0) * 7.8 + float2(5.3, -2.7)), foamAttenHi);
+    float fn1Hi = lerp(0.5, valueNoise2D(rotate37(p1) * 7.8 + float2(5.3, -2.7)), foamAttenHi);
+    float fn0 = fn0Lo * 0.60 + fn0Hi * 0.40;
+    float fn1 = fn1Lo * 0.60 + fn1Hi * 0.40;
+
+    float w0 = 1.0 - phaseBlend;
+    float w1 = phaseBlend;
+    float foamVarNorm = rsqrt(max(w0 * w0 + w1 * w1, 0.5));
+    float foamNoise = saturate(0.5 + ((fn0 - 0.5) * w0 + (fn1 - 0.5) * w1) * foamVarNorm);
+    float breakup = smoothstep(0.38, 0.76, foamNoise);
+
+    float shallow = 1.0 - smoothstep(0.025, 0.16, depthM);
+    float rapid = smoothstep(0.55, 0.95, riffle);
+    float foam = saturate((0.12 * shallow + 0.30 * rapid) * breakup);
+    float3 foamLit = float3(0.82, 0.86, 0.88)
+        * (sunLight * saturate(dot(geomN, L)) * csmShadow * 0.31830989 + bedAmbientLight);
+    float3 fullWater = lerp(waterColor, foamLit, foam);
+
+    // Graceful shallow shoreline fade into wet shoreline pebbles/moss with zero harsh ribbon edge.
+    float shallowBlend = smoothstep(0.0, 0.08, depthM);
+    return lerp(bedLit, fullWater, shallowBlend);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
@@ -689,7 +987,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // 2-fetch dominant-axis PBR texture sampling for layers 0..5 (bypassing MAT_CHARACTER = 6).
+    // 2-fetch dominant-axis PBR texture sampling for layers 0..5 (bypassing MAT_CHARACTER = 6 and MAT_WATER = 7).
     float3 albedo = vertexTint;
     float rough = 0.55;
     float F0 = 0.040;
@@ -697,7 +995,42 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 mossSheen = float3(0.0, 0.0, 0.0);
     float instVar = float(inst.variationSeed & 0xFFu) / 255.0;
 
-    if (matId == MAT_TERRAIN) {
+    float waterDepthM = 0.0;
+    float waterRiffle = 0.0;
+    float waterFootprint = 0.0;
+    float2 waterP0 = float2(0.0, 0.0);
+    float2 waterP1 = float2(0.0, 0.0);
+    float waterPhaseBlend = 0.0;
+
+    if (matId == MAT_WATER) {
+        // Decode raw linear bytes from tintAO (flowU, flowV, riffle, depthNorm) without sRGB curve.
+        float4 wAttr = beta.x * unpackRawUint8x4(v0.tintAO)
+            + beta.y * unpackRawUint8x4(v1.tintAO)
+            + beta.z * unpackRawUint8x4(v2.tintAO);
+        waterDepthM = saturate(wAttr.a) * 1.2;
+        float2 flowRaw = wAttr.rg * 2.0 - 1.0;
+        float flowLenSq = dot(flowRaw, flowRaw);
+        float2 flowDir = (flowLenSq > 1e-6) ? (flowRaw * rsqrt(max(flowLenSq, 1e-8))) : float2(0.0, -1.0);
+        waterRiffle = saturate(wAttr.b);
+        waterFootprint = (dist / max(float(uShade.screenHeight) * 0.85, 1.0)) / max(abs(dot(geomN, V)), 0.08);
+        worldN = computeWaterNormal(
+            worldPos,
+            geomN,
+            flowDir,
+            waterRiffle,
+            waterDepthM,
+            timeSec,
+            waterFootprint,
+            waterP0,
+            waterP1,
+            waterPhaseBlend
+        );
+    } else if (matId == MAT_TERRAIN) {
+        // Smooth per-pixel shoreline wetness from barycentrically interpolated 4-bit material sub nibble.
+        float shoreWet = saturate((beta.x * float(unpackMaterialSub(v0.materialWind))
+            + beta.y * float(unpackMaterialSub(v1.materialWind))
+            + beta.z * float(unpackMaterialSub(v2.materialWind))) * (1.0 / 15.0));
+
         // Height-blended 3-layer world-space terrain splatting (duff, granite, moss)
         // + 37-degree dual-frequency anti-tiling on dominant duff/rock layer.
         float patchNoise = valueNoise2D(worldPos.xz * (1.0 / 4.6));
@@ -708,6 +1041,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float elev = worldPos.y + 4.0;
         float lowHollow = 1.0 - smoothstep(1.5, 9.5, elev);
         float moisture = saturate(0.55 * humidNoise + 0.25 * regionNoise + 0.35 * lowHollow + 0.15 * (patchNoise - 0.5));
+        moisture = max(moisture, shoreWet);
 
         float rockDrive = slope + 0.025 * (patchNoise - 0.5) + 0.02 * smoothstep(5.0, 14.0, elev);
         float rockMask = smoothstep(0.055, 0.145, rockDrive);
@@ -807,17 +1141,23 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float rockRough = rockNRH.b;
         float mossRough = mossNRH.b;
 
-        // Apply wet scree darkening/roughness to granite and slope-gated puddle wetness to duff before blending.
+        // Combine shoreline wetness with per-layer granite scree & duff puddle wetness before height
+        // blending to prevent compounded double-darkening on wet creek banks.
         float wetRock = smoothstep(0.45, 0.85, moisture) * (1.0 - smoothstep(0.25, 0.65, rockNRH.a));
-        rockAlbedo *= lerp(1.0, 0.64, wetRock);
-        rockRough = lerp(rockRough, 0.28, wetRock);
+        float effRockWet = max(wetRock, shoreWet);
+        rockAlbedo *= lerp(1.0, 0.62, effRockWet);
+        rockRough = lerp(rockRough, 0.22, effRockWet);
 
         float moistureMask = smoothstep(0.32, 0.78, moisture);
         float duffCrevice = 1.0 - smoothstep(0.18, 0.38, duffNRH.a);
-        float duffPuddle = duffCrevice * smoothstep(0.65, 0.94, geomN.y) * moistureMask;
-        duffAlbedo *= lerp(1.0, 0.55, duffPuddle);
-        duffRough = lerp(duffRough, 0.18, duffPuddle);
-        duffTanXY *= (1.0 - duffPuddle * 0.92);
+        float puddleW = duffCrevice * smoothstep(0.65, 0.94, geomN.y) * moistureMask;
+        float effDuffWet = max(puddleW, shoreWet);
+        duffAlbedo *= lerp(1.0, 0.55, effDuffWet);
+        duffRough = lerp(duffRough, 0.18, effDuffWet);
+        duffTanXY *= (1.0 - max(puddleW * 0.92, shoreWet * 0.35));
+
+        mossAlbedo *= lerp(1.0, 0.68, shoreWet);
+        mossRough = lerp(mossRough, 0.28, shoreWet * 0.85);
 
         albedo = duffAlbedo * splatW.x + rockAlbedo * splatW.y + mossAlbedo * splatW.z;
         microAO = duffAA.a * splatW.x + rockAA.a * splatW.y + mossAA.a * splatW.z;
@@ -840,9 +1180,11 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
 
         if (splatW.z > 1e-4) {
             float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0) * lerp(0.65, 1.25, mossNRH.a);
-            mossSheen = (saturate(mossAlbedo) * 0.40 + float3(0.012, 0.032, 0.006)) * velvet * splatW.z;
+            mossSheen = (saturate(mossAlbedo) * 0.40 + float3(0.012, 0.032, 0.006))
+                * velvet * splatW.z * (1.0 - 0.7 * shoreWet);
         }
         F0 = lerp(0.030, 0.040, splatW.y);
+        F0 = lerp(F0, 0.038, shoreWet);
     } else if (matId < MAT_CHARACTER) {
         float uvScale = materialUvScale(matId);
         float3 texPos = localPos;
@@ -942,86 +1284,106 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    albedo = saturate(albedo);
-    rough = clamp(rough, 0.08, 0.98);
-
-    // Energy-conserving GGX microfacet BRDF + 3-cascade CSM x Reverse-Z contact shadows.
-    float nL = saturate(dot(worldN, L));
-    float nV = max(dot(worldN, V), 1e-4);
-
-    float3 H = L + V;
-    float hLenSq = dot(H, H);
-    float3 halfVec = (hLenSq > 1e-8) ? (H * rsqrt(hLenSq)) : worldN;
-    float nH = saturate(dot(worldN, halfVec));
-    float vH = saturate(dot(V, halfVec));
-
-    float a = rough * rough;
-    float a2 = a * a;
-    float f = nH * nH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * f * f);
-    float Vis = 0.5 / max(1e-5, nL * lerp(nV, 1.0, a) + nV * lerp(nL, 1.0, a));
-    float omvH = 1.0 - vH;
-    float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
-    float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
-
     // Decoupled temporal interleaved gradient noise (IGN) across CSM, contact shadows, GTAO, and VCT.
     float ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))
         + float(uM9.control.x & 15u) * 0.618034);
-    float ignContact = frac(ign + 0.381966);
-    float ignGiRot = frac(ign + 0.618034);
-    float ignGiDist = frac(ign + 0.754877);
-    float ignGtao = frac(ign + 0.245122);
-    float frameMod = float(uM9.control.x & 15u) * 0.75487767;
-
     float csmAngle = 6.2831853 * ign;
     float csmSin = sin(csmAngle);
     float csmCos = cos(csmAngle);
-
     float csmShadow = computeCsmShadow(worldPos, geomN, L, depth, csmSin, csmCos);
-    float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
-    float shadow = contactShadow * csmShadow;
 
-    float gtao = computeHorizonGtao(tid.xy, depth, geomN, V, ignGtao, frameMod);
-    float3 ao = saturate(vertexAO * microAO) * multiBounceAO(gtao, albedo);
-
-    float3 sss = float3(0.0, 0.0, 0.0);
-    if (isTwoSidedFoliage) {
-        float back = saturate(-dot(worldN, L));
-        float fwd = saturate(dot(-L, V));
-        float f2 = fwd * fwd;
-        float f4 = f2 * f2;
-        float f8 = f4 * f4;
-        float grazing = 1.0 - nV;
-        float exposure = smoothstep(0.20, 0.90, vertexAO * microAO);
-        float sssTerm = 0.42 * back * (0.16 + 0.52 * f4 + 0.32 * f8)
-            * (0.78 + 0.22 * grazing) * lerp(0.16, 1.0, exposure);
-        if (matId == MAT_FOLIAGE && subMat == 1u) {
-            sssTerm *= 0.15;
-        }
-        float3 leafTint = albedo * float3(1.42, 1.48, 0.48);
-        sss = leafTint * sunLight * sssTerm;
-    }
-
-    // Indirect ambient: 3-cone IGN-rotated Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
-    float skyFactor = saturate(worldN.y * 0.5 + 0.5);
-    float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
-    if (isTwoSidedFoliage) {
-        float underside = isFoliageUnderside ? saturate(0.55 - 0.45 * worldN.y) : saturate(-worldN.y);
-        float openness = saturate(vertexAO * microAO);
-        skyBounce *= lerp(float3(1.0, 1.0, 1.0), float3(0.83, 1.015, 1.18), underside * openness);
-    }
-    float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
-    float3 ambient;
-    if (uM9.control.y != 0u) {
-        float giAngle = 6.2831853 * ignGiRot;
-        float4 gi = evaluateVoxelGI(worldPos, geomN, ignGiDist, sin(giAngle), cos(giAngle), uM9, gVoxelGiClipmap, gLinearClamp);
-        ambient = albedo * ao * (gi.rgb + gi.a * skyBounce);
+    float3 litColor;
+    if (matId == MAT_WATER) {
+        // Skip GTAO, contact shadows, and 3-cone diffuse VCT for crystal-clear creek water.
+        litColor = shadeWaterSurface(
+            worldPos,
+            geomN,
+            worldN,
+            V,
+            L,
+            sunLight,
+            csmShadow,
+            waterDepthM,
+            waterRiffle,
+            waterFootprint,
+            waterP0,
+            waterP1,
+            waterPhaseBlend
+        );
     } else {
-        ambient = albedo * (skyBounce + groundBounce) * ao;
-    }
-    float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * shadow)) * ao;
+        albedo = saturate(albedo);
+        rough = clamp(rough, 0.08, 0.98);
 
-    float3 litColor = (direct + sss) * shadow + ambient + sheen;
+        // Energy-conserving GGX microfacet BRDF + 3-cascade CSM x Reverse-Z contact shadows.
+        float nL = saturate(dot(worldN, L));
+        float nV = max(dot(worldN, V), 1e-4);
+
+        float3 H = L + V;
+        float hLenSq = dot(H, H);
+        float3 halfVec = (hLenSq > 1e-8) ? (H * rsqrt(hLenSq)) : worldN;
+        float nH = saturate(dot(worldN, halfVec));
+        float vH = saturate(dot(V, halfVec));
+
+        float a = rough * rough;
+        float a2 = a * a;
+        float f = nH * nH * (a2 - 1.0) + 1.0;
+        float D = a2 / (3.14159265 * f * f);
+        float Vis = 0.5 / max(1e-5, nL * lerp(nV, 1.0, a) + nV * lerp(nL, 1.0, a));
+        float omvH = 1.0 - vH;
+        float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
+        float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
+
+        float ignContact = frac(ign + 0.381966);
+        float ignGiRot = frac(ign + 0.618034);
+        float ignGiDist = frac(ign + 0.754877);
+        float ignGtao = frac(ign + 0.245122);
+        float frameMod = float(uM9.control.x & 15u) * 0.75487767;
+
+        float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
+        float shadow = contactShadow * csmShadow;
+
+        float gtao = computeHorizonGtao(tid.xy, depth, geomN, V, ignGtao, frameMod);
+        float3 ao = saturate(vertexAO * microAO) * multiBounceAO(gtao, albedo);
+
+        float3 sss = float3(0.0, 0.0, 0.0);
+        if (isTwoSidedFoliage) {
+            float back = saturate(-dot(worldN, L));
+            float fwd = saturate(dot(-L, V));
+            float f2 = fwd * fwd;
+            float f4 = f2 * f2;
+            float f8 = f4 * f4;
+            float grazing = 1.0 - nV;
+            float exposure = smoothstep(0.20, 0.90, vertexAO * microAO);
+            float sssTerm = 0.42 * back * (0.16 + 0.52 * f4 + 0.32 * f8)
+                * (0.78 + 0.22 * grazing) * lerp(0.16, 1.0, exposure);
+            if (matId == MAT_FOLIAGE && subMat == 1u) {
+                sssTerm *= 0.15;
+            }
+            float3 leafTint = albedo * float3(1.42, 1.48, 0.48);
+            sss = leafTint * sunLight * sssTerm;
+        }
+
+        // Indirect ambient: 3-cone IGN-rotated Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
+        float skyFactor = saturate(worldN.y * 0.5 + 0.5);
+        float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
+        if (isTwoSidedFoliage) {
+            float underside = isFoliageUnderside ? saturate(0.55 - 0.45 * worldN.y) : saturate(-worldN.y);
+            float openness = saturate(vertexAO * microAO);
+            skyBounce *= lerp(float3(1.0, 1.0, 1.0), float3(0.83, 1.015, 1.18), underside * openness);
+        }
+        float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
+        float3 ambient;
+        if (uM9.control.y != 0u) {
+            float giAngle = 6.2831853 * ignGiRot;
+            float4 gi = evaluateVoxelGI(worldPos, geomN, ignGiDist, sin(giAngle), cos(giAngle), uM9, gVoxelGiClipmap, gLinearClamp);
+            ambient = albedo * ao * (gi.rgb + gi.a * skyBounce);
+        } else {
+            ambient = albedo * (skyBounce + groundBounce) * ao;
+        }
+        float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * shadow)) * ao;
+
+        litColor = (direct + sss) * shadow + ambient + sheen;
+    }
 
     // Volumetric froxel god-rays & fog when enabled, otherwise analytic Mie height fog.
     float3 hdrColor;

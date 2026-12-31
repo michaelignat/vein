@@ -26,7 +26,7 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
             .Clearing => {
                 assert forest.static_instance_count >= 140u32
                 assert forest.groundcover_capacity == 65536u32
-                assert forest.terrain_res == 65u32
+                assert forest.terrain_res == 257u32
                 assert forest.voxel_bricks.len() > 0u64
                 assert forest.voxel_bricks.len() <= 2048u64
                 assert max_vis.to_u64() == forest.work_items.len() + forest.groundcover_capacity.to_u64()
@@ -352,6 +352,92 @@ test "terrain_field_rgba32f matches geom.terrain_height and geom.terrain_normal"
 
         let h_tri = sample_terrain_patch_height(forest.terrain_field_rgba32f, meta, wx, wz)
         assert std.f32.abs(h_tri - h_field) < 1.0e-4
+    }
+}
+
+test "M16 Clearing packs MAT_WATER ribbon, encodes creek wetness in terrain_rgba32f, and keeps conifers out of creek" {
+    let forest = pack_gpu_forest(.Clearing)
+    assert forest.terrain_res == 257u32
+
+    // 1) Exactly one MAT_WATER instance (GPU_ASSET_CREEK_WATER) placed in .Clearing.
+    let water_inst_count: u32 = 0u32
+    let water_inst_idx: u32 = 0u32
+    for i in 0u64..forest.instances.len() {
+        let inst = forest.instances[i]
+        if inst.material_id == core.MAT_WATER {
+            water_inst_count += 1u32
+            water_inst_idx = i.to_u32()
+            assert inst.asset_id == GPU_ASSET_CREEK_WATER
+        }
+    }
+    assert water_inst_count == 1u32
+
+    let water_clusters: u32 = 0u32
+    for i in 0u64..forest.work_items.len() {
+        let wi = forest.work_items[i]
+        if wi.instance_index == water_inst_idx {
+            water_clusters += 1u32
+            let ch = forest.clusters[wi.cluster_index.to_u64()]
+            let v0 = forest.vertices[ch.vertex_offset.to_u64()]
+            let (mat_id, _, _, _) = core.unpack_material_wind(v0.material_wind)
+            assert mat_id == core.MAT_WATER
+        }
+    }
+    assert water_clusters > 0u32
+
+    // 2) Creek centerline vertices carry wet_sub > 0 encoded as |n| > 1.5 in terrain_field_rgba32f,
+    //    while dry hillside vertices preserve unit-length normals (|n| == 1.0).
+    let res = forest.terrain_res.to_u64()
+    let step = 1.0 / forest.terrain_inv_step
+    let check_zs: [f32; 5] = [-30.0, -18.0, -14.0, -8.0, 0.0]
+    for i in 0u64..5u64 {
+        let wz = check_zs[i]
+        let cx = geom.creek_center_x(wz)
+        let ix = std.f32.round((cx - forest.terrain_origin_x) * forest.terrain_inv_step).to_u64()
+        let iz = std.f32.round((wz - forest.terrain_origin_z) * forest.terrain_inv_step).to_u64()
+        assert ix < res && iz < res
+        let base = (iz * res + ix) * 4u64
+        let h_carved = forest.terrain_field_rgba32f[base]
+        let nx = forest.terrain_field_rgba32f[base + 1u64]
+        let ny = forest.terrain_field_rgba32f[base + 2u64]
+        let nz = forest.terrain_field_rgba32f[base + 3u64]
+        let n_len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        assert n_len > 1.5 && n_len <= 3.01
+        assert ny > 0.0
+
+        let gx = forest.terrain_origin_x + ix.to_f32() * step
+        let gz = forest.terrain_origin_z + iz.to_f32() * step
+        assert h_carved < geom.terrain_height(gx, gz, GPU_FOREST_TERRAIN_SEED)
+    }
+
+    // Distant background hill (z = -40) is strictly outside the creek envelope (dry & uncarved).
+    let hill_z: f32 = -40.0
+    let hill_cx = geom.creek_center_x(hill_z)
+    let h_ix = std.f32.round((hill_cx - forest.terrain_origin_x) * forest.terrain_inv_step).to_u64()
+    let h_iz = std.f32.round((hill_z - forest.terrain_origin_z) * forest.terrain_inv_step).to_u64()
+    let h_base = (h_iz * res + h_ix) * 4u64
+    let h_nx = forest.terrain_field_rgba32f[h_base + 1u64]
+    let h_ny = forest.terrain_field_rgba32f[h_base + 2u64]
+    let h_nz = forest.terrain_field_rgba32f[h_base + 3u64]
+    let h_nlen = std.f32.sqrt(h_nx * h_nx + h_ny * h_ny + h_nz * h_nz)
+    assert std.f32.abs(h_nlen - 1.0) < 1.0e-3
+    let h_gx = forest.terrain_origin_x + h_ix.to_f32() * step
+    let h_gz = forest.terrain_origin_z + h_iz.to_f32() * step
+    assert std.f32.abs(forest.terrain_field_rgba32f[h_base] - geom.terrain_height(h_gx, h_gz, GPU_FOREST_TERRAIN_SEED)) < 1.0e-4
+
+    // 3) Zero conifers inside the creek corridor (half_width + 2.2m margin).
+    for i in 0u64..forest.instances.len() {
+        let inst = forest.instances[i]
+        let aid = inst.asset_id
+        let is_conifer = aid == GPU_ASSET_HERO_DOUGLAS_FIR
+            || aid == GPU_ASSET_DOUGLAS_FIR
+            || aid == GPU_ASSET_BLUE_SPRUCE
+            || aid == GPU_ASSET_HERO_BLUE_SPRUCE
+        if is_conifer {
+            let cx = geom.creek_center_x(inst.pos_z)
+            let hw = geom.creek_half_width(inst.pos_z)
+            assert std.f32.abs(inst.pos_x - cx) >= hw + 2.2
+        }
     }
 }
 

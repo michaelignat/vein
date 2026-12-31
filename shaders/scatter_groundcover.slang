@@ -49,7 +49,16 @@ float4 quatFromUpToNormal(float3 upDir) {
     }
     float3 axis = cross(u, upDir);
     float4 q = float4(axis.x, axis.y, axis.z, 1.0 + d);
-    return q * rsqrt(max(dot(q, q), 1e-10));
+    return q * rsqrt(max(dot(q, q), 1e-8));
+}
+
+void decodeTerrainSample(float4 sampleT, out float3 unitN, out float wet) {
+    float lenSq = dot(sampleT.gba, sampleT.gba);
+    float invLen = rsqrt(max(lenSq, 1e-8));
+    bool validN = (lenSq > 1e-8);
+    unitN = validN ? (sampleT.gba * invLen) : float3(0.0, 1.0, 0.0);
+    float len = validN ? (lenSq * invLen) : 1.0;
+    wet = saturate((len - 1.0) * 0.5);
 }
 
 bool frustumContainsSphere(float3 center, float radius) {
@@ -104,19 +113,46 @@ void scatterGroundcoverMain(uint3 tid : SV_DispatchThreadID) {
 
             // Exact gen_terrain_patch triangle-diagonal interpolation:
             // tri 0 = (i00, i01, i10) for u + v <= 1; tri 1 = (i10, i01, i11) otherwise.
+            // Decode unit normal and scalar wetness per corner BEFORE triangle interpolation
+            // so creek-bed wetness never skews shoreline normals or cancels across opposing banks.
             float4 t00 = gTerrainField.Load(int3(i0.x,      i0.y,      0));
             float4 t10 = gTerrainField.Load(int3(i0.x + 1,  i0.y,      0));
             float4 t01 = gTerrainField.Load(int3(i0.x,      i0.y + 1,  0));
             float4 t11 = gTerrainField.Load(int3(i0.x + 1,  i0.y + 1,  0));
-            float4 sampleT = (f.x + f.y <= 1.0)
-                ? (t00 + f.x * (t10 - t00) + f.y * (t01 - t00))
-                : (t11 + (1.0 - f.x) * (t01 - t11) + (1.0 - f.y) * (t10 - t11));
 
-            float terrainY = sampleT.r;
-            float nLenSq = dot(sampleT.gba, sampleT.gba);
-            float3 terrainN = (nLenSq > 1e-10) ? (sampleT.gba * rsqrt(nLenSq)) : float3(0.0, 1.0, 0.0);
+            float3 n00, n10, n01, n11;
+            float w00, w10, w01, w11;
+            decodeTerrainSample(t00, n00, w00);
+            decodeTerrainSample(t10, n10, w10);
+            decodeTerrainSample(t01, n01, w01);
+            decodeTerrainSample(t11, n11, w11);
 
-            if (terrainN.y >= 0.79) {
+            float terrainY;
+            float3 rawN;
+            float wetness;
+            if (f.x + f.y <= 1.0) {
+                float b0 = 1.0 - f.x - f.y;
+                float b1 = f.x;
+                float b2 = f.y;
+                terrainY = b0 * t00.r + b1 * t10.r + b2 * t01.r;
+                rawN = b0 * n00 + b1 * n10 + b2 * n01;
+                wetness = b0 * w00 + b1 * w10 + b2 * w01;
+            } else {
+                float b0 = f.x + f.y - 1.0;
+                float b1 = 1.0 - f.x;
+                float b2 = 1.0 - f.y;
+                terrainY = b0 * t11.r + b1 * t01.r + b2 * t10.r;
+                rawN = b0 * n11 + b1 * n01 + b2 * n10;
+                wetness = b0 * w11 + b1 * w01 + b2 * w10;
+            }
+
+            float rawNLenSq = dot(rawN, rawN);
+            float3 terrainN = (rawNLenSq > 1e-8)
+                ? (rawN * rsqrt(max(rawNLenSq, 1e-8)))
+                : float3(0.0, 1.0, 0.0);
+            wetness = saturate(wetness);
+
+            if (terrainN.y >= 0.79 && wetness <= 0.68) {
                 float rSpecies = hashToUnitFloat(h3);
                 // Species weights: 40% grass, 25% pine needles, 15% clover-moss, 10% twigs, 10% pebbles.
                 uint speciesIdx = (rSpecies < 0.40) ? 0u
@@ -124,17 +160,24 @@ void scatterGroundcoverMain(uint3 tid : SV_DispatchThreadID) {
                     : ((rSpecies < 0.80) ? 2u
                     : ((rSpecies < 0.90) ? 3u : 4u)));
 
+                bool wetReject = (wetness > 0.28 && (speciesIdx == 1u || speciesIdx == 3u))
+                    || (wetness > 0.50 && speciesIdx == 0u);
+
                 uint4 sp = gSpecies[speciesIdx];
                 float scale = lerp(0.75, 1.30, hashToUnitFloat(h4));
                 float cullRadius = 0.65 * scale;
                 float3 worldPos = float3(xz.x, terrainY, xz.y);
 
-                if (sp.z > 0u && frustumContainsSphere(worldPos, cullRadius)) {
+                if (!wetReject && sp.z > 0u && frustumContainsSphere(worldPos, cullRadius)) {
                     float yaw = hashToUnitFloat(h5) * 6.2831853;
                     float4 qYaw = float4(0.0, sin(yaw * 0.5), 0.0, cos(yaw * 0.5));
                     // Align partially with terrain slope (more upright for grass, flush for litter/pebbles).
                     float slopeAlign = (speciesIdx == 0u) ? 0.35 : 0.85;
-                    float3 alignedUp = normalize(lerp(float3(0.0, 1.0, 0.0), terrainN, slopeAlign));
+                    float3 rawAlignedUp = lerp(float3(0.0, 1.0, 0.0), terrainN, slopeAlign);
+                    float alignedUpLenSq = dot(rawAlignedUp, rawAlignedUp);
+                    float3 alignedUp = (alignedUpLenSq > 1e-8)
+                        ? (rawAlignedUp * rsqrt(max(alignedUpLenSq, 1e-8)))
+                        : float3(0.0, 1.0, 0.0);
                     float4 qTilt = quatFromUpToNormal(alignedUp);
                     float4 q = quatMul(qTilt, qYaw);
                     uint2 packedRot = packQuatSnorm16(q);

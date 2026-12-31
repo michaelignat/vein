@@ -797,7 +797,7 @@ test "preview_eval_forest_bounce_gi and volumetric light shafts respond to shado
     let sm_occ = preview_shadow_map_new(focus, sun_dir, 128u32, 1.05)
     let occluder = preview_test_ground_plane(8.0, 6.0)
     let occ_inst = PreviewInstance { mesh_index: 0u32, pos: core.vec3(4.5, 0.0, -16.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }
-    preview_shadow_rasterize_mesh_instance(occluder, occ_inst, mut sm_occ)
+    preview_shadow_rasterize_mesh_instance(occluder, occ_inst, false, mut sm_occ)
 
     let ctx_clear = PreviewRenderContext {
         basis: preview_make_camera_basis(cam, 64u32, 64u32),
@@ -909,13 +909,13 @@ test "M11 crevice moss/wetness masks and physical lens vignette stay within cali
         ground_y: 0.0, volumetric_fog: false,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
-    let flat_duff = preview_shade_surface(
+    let flat_duff = preview_shade_surface_with_wetness(
         core.vec3(hollow_x, 0.0, hollow_z), core.vec3(0.0, 1.0, 0.0),
-        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
+        core.vec3(0.22, 0.18, 0.13), 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
     )
-    let sloped_duff = preview_shade_surface(
+    let sloped_duff = preview_shade_surface_with_wetness(
         core.vec3(hollow_x, 0.0, hollow_z), core.vec3_normalize(core.vec3(0.82, 0.57, 0.0)),
-        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
+        core.vec3(0.22, 0.18, 0.13), 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, iso_ctx,
     )
     assert is_finite_f32(flat_duff.x) && flat_duff.x > 0.0
     assert flat_duff.x < sloped_duff.x * 0.78
@@ -938,21 +938,21 @@ test "M11 crevice moss/wetness masks and physical lens vignette stay within cali
         if found_crevice { break }
     }
     assert found_crevice
-    let rock_up = preview_shade_surface(
+    let rock_up = preview_shade_surface_with_wetness(
         core.vec3(rock_x, 0.0, rock_z), core.vec3(0.0, 1.0, 0.0),
-        core.vec3(0.24, 0.24, 0.24), 1.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
+        core.vec3(0.24, 0.24, 0.24), 1.0, 0.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
     )
-    let rock_under = preview_shade_surface(
+    let rock_under = preview_shade_surface_with_wetness(
         core.vec3(rock_x, 0.0, rock_z), core.vec3(0.0, -0.5, 0.866),
-        core.vec3(0.24, 0.24, 0.24), 1.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
+        core.vec3(0.24, 0.24, 0.24), 1.0, 0.0, core.MAT_ROCK, 0u32, false, false, iso_ctx,
     )
     // Upward rock crevice shifts noticeably greener than neutral rock underhang at the same point.
     assert rock_up.y / std.f32.max(rock_up.x, 1.0e-5) > rock_under.y / std.f32.max(rock_under.x, 1.0e-5) + 0.15
 
     // Sanity check lit shading with non-zero sun too.
-    let lit_duff = preview_shade_surface(
+    let lit_duff = preview_shade_surface_with_wetness(
         core.vec3(hollow_x, 0.0, hollow_z), core.vec3(0.0, 1.0, 0.0),
-        core.vec3(0.22, 0.18, 0.13), 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+        core.vec3(0.22, 0.18, 0.13), 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
     )
     assert is_finite_f32(lit_duff.x) && lit_duff.x > 0.0
 
@@ -1084,12 +1084,13 @@ test "Jimenez multi-bounce AO bounds and screen-space contact AO grounding + hal
     let n_pix = w.to_u64() * h.to_u64()
     let near = ctx.basis.near
 
+    let no_water: Vec<u8> = []
     // 1) Flat plane at view_z = 6.0 -> zero darkening; sky pixel -> untouched; NaN HDR -> sanitized.
     let flat_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
     flat_z[0u64] = 0.0
     let flat_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
     flat_hdr[3u64] = nan_val
-    preview_apply_ssao(ctx, flat_z, mut flat_hdr)
+    preview_apply_ssao(ctx, flat_z, no_water, mut flat_hdr)
     let mid_off = (16u64 * w.to_u64() + 16u64) * 3u64
     assert flat_hdr[0u64] == 0.5
     assert is_finite_f32(flat_hdr[3u64]) && flat_hdr[3u64] == 0.0
@@ -1100,13 +1101,20 @@ test "Jimenez multi-bounce AO bounds and screen-space contact AO grounding + hal
     let pocket_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
     pocket_z[16u64 * w.to_u64() + 16u64] = near / 6.35
     let pocket_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
-    preview_apply_ssao(ctx, pocket_z, mut pocket_hdr)
+    preview_apply_ssao(ctx, pocket_z, no_water, mut pocket_hdr)
     assert pocket_hdr[mid_off] < 0.45 && pocket_hdr[mid_off] > 0.12
+
+    // Water pixel inside the exact same concave pocket is skipped (matching GPU GTAO skip on MAT_WATER).
+    let water_mask: Vec<u8> = Vec.filled(n_pix, 0u8)
+    water_mask[16u64 * w.to_u64() + 16u64] = 1u8
+    let water_pocket_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
+    preview_apply_ssao(ctx, pocket_z, water_mask, mut water_pocket_hdr)
+    assert std.f32.abs(water_pocket_hdr[mid_off] - 0.5) < 1.0e-6
 
     let border_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
     border_z[16u64 * w.to_u64() + 0u64] = near / 6.35
     let border_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
-    preview_apply_ssao(ctx, border_z, mut border_hdr)
+    preview_apply_ssao(ctx, border_z, no_water, mut border_hdr)
     let border_off = (16u64 * w.to_u64() + 0u64) * 3u64
     assert border_hdr[border_off] < 0.45 && border_hdr[border_off] > 0.12
     assert std.f32.abs(border_hdr[border_off] - pocket_hdr[mid_off]) < 0.06
@@ -1119,7 +1127,7 @@ test "Jimenez multi-bounce AO bounds and screen-space contact AO grounding + hal
         }
     }
     let halo_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
-    preview_apply_ssao(ctx, halo_z, mut halo_hdr)
+    preview_apply_ssao(ctx, halo_z, no_water, mut halo_hdr)
     let bg_near_edge = (16u64 * w.to_u64() + 15u64) * 3u64
     assert std.f32.abs(halo_hdr[bg_near_edge] - 0.5) < 1.0e-5
 }
@@ -1142,13 +1150,13 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
 
     // Steep slope (> 21 deg) splats cooler slate granite (higher B/R ratio) vs warm flat pine-needle duff.
     let duff_tint = core.vec3(0.18, 0.13, 0.06)
-    let flat_col = preview_shade_surface(
+    let flat_col = preview_shade_surface_with_wetness(
         core.vec3(3.2, 1.0, -4.1), core.vec3(0.0, 1.0, 0.0),
-        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+        duff_tint, 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
     )
-    let steep_col = preview_shade_surface(
+    let steep_col = preview_shade_surface_with_wetness(
         core.vec3(3.2, 1.0, -4.1), core.vec3_normalize(core.vec3(0.85, 0.52, 0.0)),
-        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+        duff_tint, 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
     )
     assert steep_col.z / std.f32.max(steep_col.x, 1.0e-5) > flat_col.z / std.f32.max(flat_col.x, 1.0e-5) + 0.35
 
@@ -1162,13 +1170,13 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
             let x = ix.to_f32() * 0.35
             let z = iz.to_f32() * 0.35
             if preview_duff_height(x, z) < 0.18 {
-                let c_brown = preview_shade_surface(
+                let c_brown = preview_shade_surface_with_wetness(
                     core.vec3(x, -1.0, z), core.vec3(0.0, 1.0, 0.0),
-                    duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+                    duff_tint, 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
                 )
-                let c_bright = preview_shade_surface(
+                let c_bright = preview_shade_surface_with_wetness(
                     core.vec3(x, -1.0, z), core.vec3(0.0, 1.0, 0.0),
-                    core.vec3(0.90, 0.90, 0.90), 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+                    core.vec3(0.90, 0.90, 0.90), 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
                 )
                 // Pure moss patch ignores duff vertex tint (w_duff == 0) and is rich olive-emerald.
                 if std.f32.abs(c_brown.x - c_bright.x) < 1.0e-4 && c_brown.y > c_brown.x * 1.6 {
@@ -1182,9 +1190,9 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
         if found_moss { break }
     }
     assert found_moss
-    let moss_flat = preview_shade_surface(
+    let moss_flat = preview_shade_surface_with_wetness(
         core.vec3(moss_x, -1.0, moss_z), core.vec3(0.0, 1.0, 0.0),
-        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+        duff_tint, 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
     )
     assert moss_flat.y > moss_flat.x * 1.6 && moss_flat.y > moss_flat.z * 2.5
     // Even though preview_duff_height < 0.18 at (moss_x, moss_z), moss must NOT get 0.44x duff puddle darkening.
@@ -1209,20 +1217,219 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
         ground_y: 0.0, volumetric_fog: false,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
-    let needle_sss = preview_shade_surface(
+    let needle_sss = preview_shade_surface_with_wetness(
         core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 1.0),
-        core.vec3(0.04, 0.16, 0.03), 1.0, core.MAT_FOLIAGE, 0u32, true, false, back_ctx,
+        core.vec3(0.04, 0.16, 0.03), 1.0, 0.0, core.MAT_FOLIAGE, 0u32, true, false, back_ctx,
     )
-    let twig_sss = preview_shade_surface(
+    let twig_sss = preview_shade_surface_with_wetness(
         core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 1.0),
-        core.vec3(0.04, 0.16, 0.03), 1.0, core.MAT_FOLIAGE, 1u32, true, false, back_ctx,
+        core.vec3(0.04, 0.16, 0.03), 1.0, 0.0, core.MAT_FOLIAGE, 1u32, true, false, back_ctx,
     )
     assert needle_sss.y > twig_sss.y * 2.5
+}
+
+test "M16 MAT_WATER shading exhibits Fresnel reflection increase, shoreline foam, and zero shadow casting" {
+    let sun_dir = core.vec3_normalize(core.vec3(0.55, 0.52, -0.65))
+    let light = PreviewLight {
+        sun_dir: sun_dir,
+        sun_color: core.vec3(7.5, 6.2, 4.4),
+        sky_color: core.vec3(0.42, 0.65, 0.98),
+        ground_color: core.vec3(0.10, 0.15, 0.07),
+    }
+
+    // 1) Overhead view (high N.V -> refracted cobble bed) vs grazing view (low N.V -> bright sky Fresnel reflection).
+    let cam_over = PreviewCamera { eye: core.vec3(0.0, 4.5, 0.15), target: core.vec3(0.0, 0.0, 0.0), fov_y_rad: 0.78 }
+    let cam_graze = PreviewCamera { eye: core.vec3(0.0, 0.35, 6.0), target: core.vec3(0.0, 0.0, 0.0), fov_y_rad: 0.78 }
+    let ctx_over = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam_over, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.24, 0.32, 0.44), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let ctx_graze = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam_graze, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.24, 0.32, 0.44), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    // Calm deep water: flow = (0, -1) -> (0.5, 0.0), riffle = 0.05, depth = 0.48 m -> 0.40 norm.
+    let calm_water_rgb = core.vec3(0.5, 0.0, 0.05)
+    let over_col = preview_shade_surface_with_wetness(
+        core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+        calm_water_rgb, 0.40, 0.0, core.MAT_WATER, 0u32, false, false, ctx_over,
+    )
+    let graze_col = preview_shade_surface_with_wetness(
+        core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+        calm_water_rgb, 0.40, 0.0, core.MAT_WATER, 0u32, false, false, ctx_graze,
+    )
+    assert is_finite_f32(over_col.x) && is_finite_f32(over_col.y) && is_finite_f32(over_col.z)
+    assert is_finite_f32(graze_col.x) && is_finite_f32(graze_col.y) && is_finite_f32(graze_col.z)
+    assert over_col.x >= 0.0 && over_col.y >= 0.0 && over_col.z >= 0.0
+    assert graze_col.x >= 0.0 && graze_col.y >= 0.0 && graze_col.z >= 0.0
+    let luma_over = 0.2126 * over_col.x + 0.7152 * over_col.y + 0.0722 * over_col.z
+    let luma_graze = 0.2126 * graze_col.x + 0.7152 * graze_col.y + 0.0722 * graze_col.z
+    assert luma_graze > luma_over * 1.5
+
+    // 2) Shallow shoreline depth (0.025 m) triggers sparse bright shoreline foam across a patch vs deep calm water.
+    let shallow_luma_sum: f32 = 0.0
+    let deep_luma_sum: f32 = 0.0
+    let peak_shallow_luma: f32 = 0.0
+    for iz in 0u32..8u32 {
+        for ix in 0u32..8u32 {
+            let wp = core.vec3(ix.to_f32() * 0.14 - 0.5, 0.0, iz.to_f32() * 0.14 - 0.5)
+            let sh = preview_shade_surface_with_wetness(
+                wp, core.vec3(0.0, 1.0, 0.0),
+                calm_water_rgb, 0.02, 0.0, core.MAT_WATER, 0u32, false, false, ctx_over,
+            )
+            let dp = preview_shade_surface_with_wetness(
+                wp, core.vec3(0.0, 1.0, 0.0),
+                calm_water_rgb, 0.50, 0.0, core.MAT_WATER, 0u32, false, false, ctx_over,
+            )
+            assert is_finite_f32(sh.x) && is_finite_f32(dp.x)
+            let ls = 0.2126 * sh.x + 0.7152 * sh.y + 0.0722 * sh.z
+            let ld = 0.2126 * dp.x + 0.7152 * dp.y + 0.0722 * dp.z
+            shallow_luma_sum += ls
+            deep_luma_sum += ld
+            if ls > peak_shallow_luma { peak_shallow_luma = ls }
+        }
+    }
+    assert shallow_luma_sum > deep_luma_sum * 1.35
+    assert peak_shallow_luma > (deep_luma_sum / 64.0) * 2.2
+
+    // 3) MAT_WATER never casts opaque shadows onto ground beneath it.
+    let w: u32 = 64u32
+    let h: u32 = 48u32
+    let ground = preview_test_ground_plane(6.0, 0.0)
+    let water_canopy = preview_test_water_plane(1.6, 2.6)
+    let meshes: Vec<RawMesh> = [ground, water_canopy]
+    let cam_sh = PreviewCamera {
+        eye: core.vec3(0.0, 1.2, 5.5),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.72,
+    }
+    let sun_top = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(3.0, 2.8, 2.4),
+        sky_color: core.vec3(0.35, 0.50, 0.78),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+    let inst_ground: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let inst_with_water: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let fog = core.vec3(0.32, 0.42, 0.54)
+    let img_no_water = render_scene_preview(meshes, inst_ground, cam_sh, sun_top, fog, 0.0, w, h)
+    let img_with_water = render_scene_preview(meshes, inst_with_water, cam_sh, sun_top, fog, 0.0, w, h)
+    // Center pixel hits ground at (0, 0, 0) directly beneath the overhead water plane (which is above the view frustum).
+    let luma_no_water = preview_test_pixel_luma(img_no_water, w, 32u32, 24u32)
+    let luma_with_water = preview_test_pixel_luma(img_with_water, w, 32u32, 24u32)
+    assert std.i32.abs(luma_no_water.to_i32() - luma_with_water.to_i32()) <= 2
+
+    // 4) Carved creek terrain + water ribbon render end-to-end cleanly.
+    let creek_terr = gen_terrain_patch_with_creek(-8.0, -20.0, 16.0, 20u32, 101u32)
+    let creek_water = gen_creek_water_mesh(-20.0, -4.0, 24u32, 6u32, 101u32)
+    let cx_mid = creek_center_x(-12.0)
+    let wy_mid = creek_sample(cx_mid, -12.0, 101u32).water_y
+    let creek_cam = PreviewCamera {
+        eye: core.vec3(cx_mid + 0.3, wy_mid + 2.4, -5.5),
+        target: core.vec3(cx_mid, wy_mid - 0.1, -14.0),
+        fov_y_rad: 0.78,
+    }
+    let creek_meshes: Vec<RawMesh> = [creek_terr, creek_water]
+    let creek_insts: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let creek_img = render_scene_preview(creek_meshes, creek_insts, creek_cam, light, fog, wy_mid, w, h)
+    assert creek_img.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(creek_img)
+}
+
+test "M16 MAT_TERRAIN wet shoreline darkens creek banks relative to dry terrain" {
+    // Overhead camera (ndv ~ 1.0) isolates diffuse wet-bank darkening from grazing Fresnel sky sheen.
+    let cam_over = PreviewCamera { eye: core.vec3(2.4, 8.5, -2.8), target: core.vec3(2.4, 2.5, -3.1), fov_y_rad: 0.78 }
+    let iso_light = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(0.0, 0.0, 0.0),
+        sky_color: core.vec3(0.6, 0.6, 0.6),
+        ground_color: core.vec3(0.6, 0.6, 0.6),
+    }
+    let ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam_over, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    let dry_col = preview_shade_surface_with_wetness(
+        core.vec3(2.4, 2.5, -3.1), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.16, 0.10), 1.0, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    let half_wet = preview_shade_surface_with_wetness(
+        core.vec3(2.4, 2.5, -3.1), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.16, 0.10), 1.0, 8.0 / 15.0, core.MAT_TERRAIN, 8u32, false, false, ctx,
+    )
+    let full_wet = preview_shade_surface_with_wetness(
+        core.vec3(2.4, 2.5, -3.1), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.16, 0.10), 1.0, 1.0, core.MAT_TERRAIN, 15u32, false, false, ctx,
+    )
+    let dry_l = 0.2126 * dry_col.x + 0.7152 * dry_col.y + 0.0722 * dry_col.z
+    let half_l = 0.2126 * half_wet.x + 0.7152 * half_wet.y + 0.0722 * half_wet.z
+    let full_l = 0.2126 * full_wet.x + 0.7152 * full_wet.y + 0.0722 * full_wet.z
+    assert is_finite_f32(full_l) && full_l > 0.0
+    assert dry_l > half_l && half_l > full_l
+    assert full_l < dry_l * 0.72
+
+    // At grazing angle, lowered roughness on wet shoreline (0.19 vs ~0.90 dry) adds glossy Fresnel sky sheen.
+    let cam_graze = PreviewCamera { eye: core.vec3(2.4, 3.0, 6.0), target: core.vec3(2.4, 2.5, -3.1), fov_y_rad: 0.78 }
+    let ctx_graze = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam_graze, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let wet_graze = preview_shade_surface_with_wetness(
+        core.vec3(2.4, 2.5, -3.1), core.vec3(0.0, 1.0, 0.0),
+        core.vec3(0.22, 0.16, 0.10), 1.0, 1.0, core.MAT_TERRAIN, 15u32, false, false, ctx_graze,
+    )
+    let wet_graze_l = 0.2126 * wet_graze.x + 0.7152 * wet_graze.y + 0.0722 * wet_graze.z
+    assert wet_graze_l > full_l * 1.4
 }
 
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-half, y, -half),
+            core.vec3(-half, y, half),
+            core.vec3(half, y, half),
+            core.vec3(half, y, -half),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_water_plane(half: f32, y: f32) -> RawMesh {
+    let tint = core.pack_tint_ao(128u8, 0u8, 16u8, 96u8)
+    let mw = core.pack_material_wind(core.MAT_WATER, 0u32, 0u8, 0u8)
     RawMesh {
         positions: [
             core.vec3(-half, y, -half),

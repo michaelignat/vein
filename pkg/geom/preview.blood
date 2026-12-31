@@ -84,8 +84,23 @@ struct PreviewRasterVert {
     normal: core.Vec3
     albedo: core.Vec3
     ao: f32
-    mat_id: u32
-    mat_sub: u32
+    shore_wet: f32
+    mat_packed: u32
+}
+
+@inline(always)
+priv fn preview_pack_mat_sub(mat_id: u32, mat_sub: u32) -> u32 {
+    (mat_id & 0xFFFFu32) | ((mat_sub & 0xFFFFu32) << 16u32)
+}
+
+@inline(always)
+priv fn preview_unpack_mat_id(packed: u32) -> u32 {
+    packed & 0xFFFFu32
+}
+
+@inline(always)
+priv fn preview_unpack_mat_sub(packed: u32) -> u32 {
+    packed >> 16u32
 }
 
 struct PreviewSceneSetup {
@@ -221,6 +236,18 @@ priv fn preview_unpack_srgb_tint_ao(word: u32, srgb_lut: [f32]) -> (core.Vec3, f
     (
         core.vec3(srgb_lut[r.to_u64()], srgb_lut[g.to_u64()], srgb_lut[b.to_u64()]),
         ao.to_f32() * inv255,
+    )
+}
+
+/// Decodes raw linear RGBA8 bytes (`r/255, g/255, b/255, a/255`) for `MAT_WATER`
+/// packed flow direction, riffle, and normalized depth without applying sRGB transfer.
+@inline(always)
+priv fn preview_unpack_linear_tint_ao(word: u32) -> (core.Vec3, f32) {
+    let (r, g, b, a) = core.unpack_tint_ao(word)
+    let inv255: f32 = 1.0 / 255.0
+    (
+        core.vec3(r.to_f32() * inv255, g.to_f32() * inv255, b.to_f32() * inv255),
+        a.to_f32() * inv255,
     )
 }
 
@@ -610,10 +637,12 @@ priv fn preview_sky_channel_path(beta_ext: f32, m_view: f32, m_sun: f32) -> (f32
     (std.f32.max(path, 0.0), t_v, t_s)
 }
 
-/// Exact analytic Rayleigh + Mie + Ozone single-scattering atmosphere matching Astra's M9
-/// physical sky (`r = (0.046, 0.108, 0.265)`, `b = 0.024`, `o = (0.003, 0.009, 0.0004)`,
-/// `m(v) = 1.0 / sqrt(max(v.y, 0.0)^2 + 0.0016)`, Henyey-Greenstein `g = 0.76`, soft solar disk).
-priv fn preview_eval_physical_sky(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3) -> core.Vec3 {
+priv fn preview_eval_physical_sky_impl(
+    rd: core.Vec3,
+    sun_dir: core.Vec3,
+    sun_color: core.Vec3,
+    include_disk: bool,
+) -> core.Vec3 {
     let sun_luma = 0.2126 * std.f32.max(sun_color.x, 0.0) +
         0.7152 * std.f32.max(sun_color.y, 0.0) +
         0.0722 * std.f32.max(sun_color.z, 0.0)
@@ -657,16 +686,33 @@ priv fn preview_eval_physical_sky(rd: core.Vec3, sun_dir: core.Vec3, sun_color: 
     let ms_b = r_b * (1.0 - tv_b) * ms_scale
 
     // Soft golden solar disk + Mie aureole faded smoothly at the horizon for zero pitch seam.
-    let disk_fade = geom_smoothstep(-0.02, 0.03, rd.y)
-    let disk = geom_smoothstep(0.9985, 0.9997, cos_theta) * 14.0
-    let aureole = std.f32.pow(preview_sat(cos_theta), 128.0) * 1.1
-    let sun_term = (disk + aureole) * (e_sun * 0.05) * disk_fade
+    let sun_term = if include_disk {
+        let disk_fade = geom_smoothstep(-0.02, 0.03, rd.y)
+        let disk = geom_smoothstep(0.9985, 0.9997, cos_theta) * 14.0
+        let aureole = std.f32.pow(preview_sat(cos_theta), 128.0) * 1.1
+        (disk + aureole) * (e_sun * 0.05) * disk_fade
+    } else {
+        0.0
+    }
 
     core.vec3(
         scat_r + ms_r + ts_r * sun_term + 0.012 * night_w,
         scat_g + ms_g + ts_g * sun_term + 0.022 * night_w,
         scat_b + ms_b + ts_b * sun_term + 0.040 * night_w,
     )
+}
+
+/// Exact analytic Rayleigh + Mie + Ozone single-scattering atmosphere matching Astra's M9
+/// physical sky (`r = (0.046, 0.108, 0.265)`, `b = 0.024`, `o = (0.003, 0.009, 0.0004)`,
+/// `m(v) = 1.0 / sqrt(max(v.y, 0.0)^2 + 0.0016)`, Henyey-Greenstein `g = 0.76`, soft solar disk).
+priv fn preview_eval_physical_sky(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3) -> core.Vec3 {
+    preview_eval_physical_sky_impl(rd, sun_dir, sun_color, true)
+}
+
+/// Analytic physical sky without the unshadowed solar disk for Fresnel water reflections
+/// (so direct sun sparkle is solely driven by shadow-gated GGX specular).
+priv fn preview_eval_physical_sky_no_disk(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3) -> core.Vec3 {
+    preview_eval_physical_sky_impl(rd, sun_dir, sun_color, false)
 }
 
 @inline(always)
@@ -1082,16 +1128,239 @@ priv fn preview_eval_forest_bounce_gi(
     gi
 }
 
+@inline(always)
+priv fn preview_water_wave_height(
+    wx: f32,
+    wz: f32,
+    fx: f32,
+    fz: f32,
+    riffle: f32,
+    atten0: f32,
+    atten1: f32,
+    atten2: f32,
+) -> f32 {
+    let u = wx * fx + wz * fz
+    let v = -wx * fz + wz * fx
+    let warp_x = (preview_value_noise_2d(wx * 1.25 + 3.1, wz * 1.25 - 4.7, 1301u32) - 0.5) * 0.65
+    let warp_z = (preview_value_noise_2d(wx * 1.25 - 6.3, wz * 1.25 + 2.9, 1307u32) - 0.5) * 0.65
+    // Three rotated domain-warped noise octaves (~0.62 / 0.28 / 0.14 m) for organic glassy ripples.
+    let n0 = preview_value_noise_2d(
+        (u * 0.78 + v * 0.62) * 1.65 + warp_x,
+        (-u * 0.62 + v * 0.78) * 2.25 + warp_z,
+        1319u32,
+    ) - 0.5
+    let n1 = preview_value_noise_2d(
+        (u * 0.39 - v * 0.92) * 3.60 + warp_x * 1.4 + 11.3,
+        (u * 0.92 + v * 0.39) * 3.90 - warp_z * 1.4 - 5.9,
+        1327u32,
+    ) - 0.5
+    let n2 = preview_value_noise_2d(
+        (-u * 0.84 - v * 0.54) * 7.20 - warp_x * 1.8 - 7.1,
+        (u * 0.54 - v * 0.84) * 7.20 + warp_z * 1.8 + 14.7,
+        1361u32,
+    ) - 0.5
+    let slope_amp = std.f32.lerp(0.022, 0.048, riffle)
+    slope_amp * (0.55 * atten0 * n0 + 0.18 * atten1 * n1 + 0.044 * atten2 * n2)
+}
+
+/// Shades M16 alpine creek water (`MAT_WATER`): footprint-attenuated organic capillary ripples,
+/// Schlick Fresnel conifer-valley canopy + sky/cloud reflection, Snell-refracted mossy river-cobble
+/// bed with two-way Beer-Lambert alpine extinction + teal in-scatter, shadow-gated GGX sun sparkle,
+/// and subtle GPU-matched shoreline/riffle foam.
+priv fn preview_shade_water(
+    world_pos: core.Vec3,
+    geo_n: core.Vec3,
+    v: core.Vec3,
+    delta: core.Vec3,
+    dist: f32,
+    water_rgb: core.Vec3,
+    water_depth_norm: f32,
+    ctx: PreviewRenderContext,
+) -> core.Vec3 {
+    let raw_fx = water_rgb.x * 2.0 - 1.0
+    let raw_fz = water_rgb.y * 2.0 - 1.0
+    let fl_len_sq = raw_fx * raw_fx + raw_fz * raw_fz
+    let (fx, fz) = if fl_len_sq > 1.0e-6 {
+        let inv_fl = 1.0 / std.f32.sqrt(fl_len_sq)
+        (raw_fx * inv_fl, raw_fz * inv_fl)
+    } else {
+        (0.0f32, -1.0f32)
+    }
+    let riffle = preview_sat(water_rgb.z)
+    let water_depth = preview_sat(water_depth_norm) * 1.2
+
+    let geo_ndv = std.f32.max(std.f32.abs(core.vec3_dot(geo_n, v)), 0.18)
+    let world_pixel_footprint = (dist * 2.0 * ctx.basis.tan_half_y / std.f32.max(ctx.height.to_f32(), 1.0)) / geo_ndv
+    let atten0 = 1.0 - geom_smoothstep(0.70 * 0.22, 0.70 * 0.65, world_pixel_footprint)
+    let atten1 = 1.0 - geom_smoothstep(0.32 * 0.22, 0.32 * 0.65, world_pixel_footprint)
+    let atten2 = 1.0 - geom_smoothstep(0.15 * 0.22, 0.15 * 0.65, world_pixel_footprint)
+    let shore_damp = std.f32.lerp(0.45, 1.0, geom_smoothstep(0.0, 0.06, water_depth))
+    let wave_fade = (1.0 - geom_smoothstep(24.0, 52.0, dist)) * shore_damp
+    let n = if wave_fade > 1.0e-3 && atten0 > 1.0e-3 {
+        let eps = std.f32.max(0.015, world_pixel_footprint * 0.25)
+        let inv_eps = 1.0 / eps
+        let h0 = preview_water_wave_height(world_pos.x, world_pos.z, fx, fz, riffle, atten0, atten1, atten2)
+        let hx = preview_water_wave_height(world_pos.x + eps, world_pos.z, fx, fz, riffle, atten0, atten1, atten2)
+        let hz = preview_water_wave_height(world_pos.x, world_pos.z + eps, fx, fz, riffle, atten0, atten1, atten2)
+        let grad = core.vec3((hx - h0) * inv_eps, 0.0, (hz - h0) * inv_eps)
+        preview_perturb_normal(geo_n, grad, wave_fade)
+    } else {
+        geo_n
+    }
+
+    let ndv = std.f32.max(core.vec3_dot(n, v), 1.0e-4)
+    let ndl = preview_sat(core.vec3_dot(n, ctx.sun_dir))
+    let geo_ndl = preview_sat(core.vec3_dot(geo_n, ctx.sun_dir))
+    let water_shadow = if ctx.shadow.enabled {
+        preview_sample_shadow_pcf(ctx.shadow, world_pos, geo_n, geo_ndl)
+    } else {
+        1.0
+    }
+
+    let f0_water: f32 = 0.020373
+    let fresnel = preview_f_schlick(ndv, f0_water)
+
+    // Physical sky (no solar disk) + cloud deck occluded at low angles by conifer-valley canopy.
+    let two_ndv = 2.0 * ndv
+    let r_raw = core.vec3(two_ndv * n.x - v.x, two_ndv * n.y - v.y, two_ndv * n.z - v.z)
+    let r_dir = safe_normalize_up(core.vec3(r_raw.x, std.f32.max(r_raw.y, 0.02), r_raw.z))
+    let sun_intensity = 0.2126 * std.f32.max(ctx.light.sun_color.x, 0.0) +
+        0.7152 * std.f32.max(ctx.light.sun_color.y, 0.0) +
+        0.0722 * std.f32.max(ctx.light.sun_color.z, 0.0)
+    let sky_no_disk = preview_eval_physical_sky_no_disk(r_dir, ctx.sun_dir, ctx.light.sun_color)
+    let sky_refl = preview_eval_cloud_deck(sky_no_disk, r_dir, ctx.sun_dir, sun_intensity, world_pos)
+    // Valley walls + tall conifers occlude low grazing sky angles, opening into dappled sky gaps overhead.
+    let canopy_n = preview_fbm_2d(world_pos.x * 0.30 + r_dir.x * 4.2, world_pos.z * 0.30 + r_dir.z * 4.2, 1409u32)
+    let canopy_open_base = geom_smoothstep(0.08, 0.48, r_dir.y)
+    let canopy_dapple = geom_smoothstep(0.22, 0.78, canopy_n)
+    let canopy_open = canopy_open_base * std.f32.lerp(0.22, 0.88, canopy_dapple)
+    let canopy_scale = std.f32.max(sun_intensity, 0.2) * std.f32.lerp(0.75, 1.10, canopy_n) * std.f32.lerp(0.40, 0.90, water_shadow)
+    let canopy_col = core.vec3(0.014 * canopy_scale, 0.030 * canopy_scale, 0.013 * canopy_scale)
+    // Softly cool the overhead reflected sky so water reads crisp alpine blue-emerald instead of milky grey.
+    let sky_tinted = core.vec3(sky_refl.x * 0.62, sky_refl.y * 0.76, sky_refl.z * 0.96)
+    let refl_col = preview_vec3_lerp(canopy_col, sky_tinted, canopy_open)
+
+    // Snell-refracted mossy granite river-cobble streambed with two-way Beer-Lambert extinction.
+    let eta: f32 = 0.7501875
+    let sin2_t = eta * eta * std.f32.max(1.0 - ndv * ndv, 0.0)
+    let cos_t = std.f32.sqrt(std.f32.max(1.0 - sin2_t, 0.04))
+    let k_r = eta * ndv - cos_t
+    let refr_x = -eta * v.x + k_r * n.x
+    let refr_y = std.f32.min(-eta * v.y + k_r * n.y, -0.15)
+    let refr_z = -eta * v.z + k_r * n.z
+    let path_m = water_depth / std.f32.max(-refr_y, 0.20)
+    let bed_x = world_pos.x + refr_x * path_m
+    let bed_z = world_pos.z + refr_z * path_m
+
+    let cobble_macro = preview_value_noise_2d(bed_x * 1.9 + 5.1, bed_z * 1.9 - 3.4, 1501u32)
+    let cobble_lg = preview_value_noise_2d(bed_x * 4.2 + 2.3, bed_z * 4.2 - 1.7, 1511u32)
+    let cobble_sm = preview_value_noise_2d(bed_x * 10.5 - 6.1, bed_z * 10.5 + 8.4, 1543u32)
+    let cobble_h = cobble_macro * 0.36 + cobble_lg * 0.42 + cobble_sm * 0.22
+    let pebble_tone = std.f32.lerp(0.38, 1.38, cobble_h)
+    let stone_alb = core.vec3(0.095 * pebble_tone, 0.086 * pebble_tone, 0.070 * pebble_tone)
+    let bed_moss_w = (1.0 - geom_smoothstep(0.28, 0.60, cobble_h)) * 0.65
+    let bed_alb = preview_vec3_lerp(stone_alb, core.vec3(0.022, 0.062, 0.018), bed_moss_w)
+
+    let sun_up = preview_sat(ctx.sun_dir.y)
+    let sin_sun_sq = std.f32.max(1.0 - sun_up * sun_up, 0.0)
+    let cos_sun_in = std.f32.sqrt(preview_sat(1.0 - sin_sun_sq * (eta * eta)))
+    let in_path_m = water_depth / std.f32.max(cos_sun_in, 0.25)
+    let in_trans = core.vec3(
+        std.f32.exp(-in_path_m * 0.65),
+        std.f32.exp(-in_path_m * 0.19),
+        std.f32.exp(-in_path_m * 0.095),
+    )
+    let amb_trans = core.vec3(
+        std.f32.exp(-water_depth * 0.65),
+        std.f32.exp(-water_depth * 0.19),
+        std.f32.exp(-water_depth * 0.095),
+    )
+    let sun_trans_in = 1.0 - preview_f_schlick(sun_up, f0_water)
+    let bed_sun = preview_vec3_mul(
+        core.vec3_scale(ctx.light.sun_color, sun_up * std.f32.INV_PI * water_shadow * sun_trans_in),
+        in_trans,
+    )
+    let bed_gi = preview_vec3_mul(
+        preview_eval_forest_bounce_gi(core.vec3(0.0, 1.0, 0.0), 0.85, water_shadow, sun_up * water_shadow, false, ctx),
+        amb_trans,
+    )
+    let bed_lit = preview_vec3_mul(bed_alb, core.vec3_add(bed_sun, bed_gi))
+
+    let ext_r = std.f32.exp(-path_m * 0.65)
+    let ext_g = std.f32.exp(-path_m * 0.19)
+    let ext_b = std.f32.exp(-path_m * 0.095)
+    let scatter_col = preview_vec3_mul(
+        core.vec3(0.018, 0.055, 0.062),
+        core.vec3_add(
+            core.vec3_scale(ctx.light.sky_color, 0.45),
+            core.vec3_scale(ctx.light.sun_color, sun_up * std.f32.INV_PI * water_shadow * 0.35),
+        ),
+    )
+    let refr_col = core.vec3(
+        bed_lit.x * ext_r + scatter_col.x * (1.0 - ext_r),
+        bed_lit.y * ext_g + scatter_col.y * (1.0 - ext_g),
+        bed_lit.z * ext_b + scatter_col.z * (1.0 - ext_b),
+    )
+
+    // Shadow-gated GGX sun sparkle (footprint-stabilized roughness matching GPU).
+    let water_rough = preview_sat(std.f32.max(
+        std.f32.lerp(0.065, 0.18, riffle),
+        geom_smoothstep(0.01, 0.18, world_pixel_footprint) * 0.22,
+    ))
+    let water_alpha = water_rough * water_rough
+    let h_raw = core.vec3_add(ctx.sun_dir, v)
+    let h_len_sq = core.vec3_len_sq(h_raw)
+    let (ndh, vdh) = if h_len_sq > 1.0e-12 {
+        let hv = core.vec3_scale(h_raw, 1.0 / std.f32.sqrt(h_len_sq))
+        (preview_sat(core.vec3_dot(n, hv)), preview_sat(core.vec3_dot(v, hv)))
+    } else {
+        (0.0f32, ndv)
+    }
+    let f_sun = preview_f_schlick(vdh, f0_water)
+    let spec_brdf = preview_d_ggx(ndh, water_alpha) * preview_vis_smith_joint_approx(ndv, ndl, water_alpha) * f_sun
+    let sun_sparkle = core.vec3_scale(ctx.light.sun_color, spec_brdf * ndl * water_shadow)
+
+    // Subtle shoreline & riffle foam matching GPU weights (0.12 shallow + 0.30 rapid).
+    let foam_n_lo = preview_value_noise_2d(world_pos.x * 3.2 + fx * 1.1, world_pos.z * 3.2 + fz * 1.1, 1657u32)
+    let foam_n_hi = preview_value_noise_2d(world_pos.x * 7.8 - fz * 1.7, world_pos.z * 7.8 + fx * 1.7, 1693u32)
+    let foam_n = std.f32.lerp(foam_n_lo, foam_n_lo * 0.60 + foam_n_hi * 0.40, atten1)
+    let breakup = geom_smoothstep(0.38, 0.76, foam_n)
+    let shallow_foam = 1.0 - geom_smoothstep(0.025, 0.16, water_depth)
+    let rapid_foam = geom_smoothstep(0.55, 0.95, riffle)
+    let foam = preview_sat((0.12 * shallow_foam + 0.30 * rapid_foam) * breakup)
+    let foam_irr = core.vec3_add(
+        core.vec3_scale(ctx.light.sun_color, geo_ndl * std.f32.INV_PI * water_shadow),
+        preview_eval_forest_bounce_gi(geo_n, 0.92, water_shadow, geo_ndl * water_shadow, false, ctx),
+    )
+    let foam_lit = preview_vec3_mul(core.vec3(0.82, 0.86, 0.88), foam_irr)
+
+    // Soften shallow ribbon-to-bank transition for depth < 0.08 m.
+    let edge_soft = geom_smoothstep(0.0, 0.08, water_depth)
+    let eff_fresnel = fresnel * std.f32.lerp(0.06, 1.0, edge_soft)
+    let water_body = preview_vec3_lerp(refr_col, refl_col, eff_fresnel)
+    let lit = preview_vec3_lerp(
+        core.vec3_add(water_body, core.vec3_scale(sun_sparkle, std.f32.lerp(0.15, 1.0, edge_soft))),
+        foam_lit,
+        foam,
+    )
+    if dist > 1.0e-4 {
+        preview_apply_atmosphere(lit, core.vec3_scale(delta, 1.0 / dist), dist, ctx)
+    } else {
+        lit
+    }
+}
+
 /// Shades a surface point using Vein's M7 visibility-buffer lighting model:
 /// world-space material micro-detail + analytical micro-normal bump perturbation,
 /// material + sub-material GGX microfacet BRDF (`D_GGX * Vis_SmithJointApprox * F_Schlick`),
 /// PCF 3x3 directional shadows, backlit foliage SSS, hemisphere bounce * baked AO,
-/// moss velvet sheen, and analytic exponential height fog with Henyey-Greenstein Mie sun in-scattering.
-priv fn preview_shade_surface(
+/// moss velvet sheen, M16 alpine creek water + wet shoreline banks, and analytic height fog.
+priv fn preview_shade_surface_with_wetness(
     world_pos: core.Vec3,
     normal: core.Vec3,
     base_albedo: core.Vec3,
     ao: f32,
+    shore_wet: f32,
     mat_id: u32,
     mat_sub: u32,
     two_sided: bool,
@@ -1109,12 +1378,19 @@ priv fn preview_shade_surface(
         return core.vec3_scale(base_albedo, (0.42 + 0.58 * (ndl_c * 0.72 + preview_sat(geo_n.y * 0.5 + 0.5) * 0.28)) * 1.25)
     }
 
+    if mat_id == core.MAT_WATER {
+        return preview_shade_water(world_pos, geo_n, v, delta, dist, base_albedo, ao, ctx)
+    }
+
     let n = geo_n
     let bump_fade = 1.0 - geom_smoothstep(24.0, 45.0, dist)
     let albedo = base_albedo
     let micro_ao: f32 = 1.0
     let roughness: f32 = 0.55
     let f0: f32 = 0.040
+    let terrain_moss_w: f32 = 0.0
+    let terrain_moss_alb = core.vec3_zero()
+    let terrain_moss_h: f32 = 0.5
     if mat_id == core.MAT_BARK {
         if mat_sub == 1u32 {
             // Shelf polypore / mushroom sub-material: soft matte cap without bark furrows.
@@ -1170,6 +1446,7 @@ priv fn preview_shade_surface(
         let wz = world_pos.z
         let patch = preview_value_noise_2d(wx / 4.6 + 1.7, wz / 4.6 - 2.3, 701u32)
         let humid = preview_value_noise_2d(wx / 18.0 - 5.1, wz / 18.0 + 3.4, 733u32)
+        let eff_humid = preview_sat(std.f32.max(humid, shore_wet))
         let region_n = preview_value_noise_2d(wx / 45.0 + 9.2, wz / 45.0 + 6.8, 769u32)
         let slope = 1.0 - preview_sat(geo_n.y)
         let elev = wy + 4.0
@@ -1180,7 +1457,7 @@ priv fn preview_shade_surface(
         let raw_rock = preview_sat(slope_rock * (0.85 + 0.25 * region_n) + elev_rock * geom_smoothstep(0.04, 0.18, slope))
         let flatness = 1.0 - geom_smoothstep(0.08, 0.24, slope)
         let low_elev_damp = 1.0 - geom_smoothstep(3.5, 9.5, elev)
-        let moss_field = patch * 0.62 + humid * 0.28 + low_elev_damp * 0.22
+        let moss_field = patch * 0.62 + eff_humid * 0.28 + low_elev_damp * 0.22
         let raw_moss = flatness * geom_smoothstep(0.32, 0.78, moss_field) * 0.85
         let raw_duff = std.f32.max(1.0 - raw_rock - raw_moss, 0.05)
         let inv_base = 1.0 / std.f32.max(raw_duff + raw_moss + raw_rock, 1.0e-5)
@@ -1233,25 +1510,30 @@ priv fn preview_shade_surface(
             (base_duff, base_moss, base_rock)
         }
 
-        // Isolate wet_scree to granite and duff puddle wetness strictly to duff before blending.
-        let scree_band = w_rock * (1.0 - w_rock) * 4.0 * geom_smoothstep(0.32, 0.78, humid)
-        let scree_damp = w_rock * geom_smoothstep(0.58, 0.88, humid) * (1.0 - geom_smoothstep(0.22, 0.58, h_rock)) * 0.30
+        // Combine shoreline wetness with granite scree & duff puddles without double-compounding darkening.
+        let shore_dark = std.f32.lerp(1.0, 0.58, shore_wet)
+        let scree_band = w_rock * (1.0 - w_rock) * 4.0 * geom_smoothstep(0.32, 0.78, eff_humid)
+        let scree_damp = w_rock * geom_smoothstep(0.58, 0.88, eff_humid) * (1.0 - geom_smoothstep(0.22, 0.58, h_rock)) * 0.30
         let wet_scree = preview_sat((scree_band + scree_damp) * 0.32)
-        let rock_alb = core.vec3_scale(rock_alb_raw, std.f32.lerp(1.0, 0.72, wet_scree))
+        let rock_alb = core.vec3_scale(rock_alb_raw, std.f32.min(std.f32.lerp(1.0, 0.72, wet_scree), shore_dark))
 
         let (_, raw_duff_wet) = preview_crevice_masks(h_duff, geo_n.y)
-        let duff_alb = core.vec3_scale(duff_alb_raw, std.f32.lerp(1.0, 0.44, raw_duff_wet))
+        let duff_alb = core.vec3_scale(duff_alb_raw, std.f32.min(std.f32.lerp(1.0, 0.44, raw_duff_wet), shore_dark))
+        let moss_alb_wet = core.vec3_scale(moss_alb, shore_dark)
 
         // 18 m / 45 m aerial humus breakup + clamped final reflectance.
         let humus_scale = std.f32.lerp(0.86, 1.16, humid * 0.58 + region_n * 0.42)
         let humus_tint = preview_vec3_lerp(core.vec3(1.05, 0.98, 0.91), core.vec3(0.93, 1.03, 0.95), region_n)
         let splat_alb = core.vec3(
-            duff_alb.x * w_duff + moss_alb.x * w_moss + rock_alb.x * w_rock,
-            duff_alb.y * w_duff + moss_alb.y * w_moss + rock_alb.y * w_rock,
-            duff_alb.z * w_duff + moss_alb.z * w_moss + rock_alb.z * w_rock,
+            duff_alb.x * w_duff + moss_alb_wet.x * w_moss + rock_alb.x * w_rock,
+            duff_alb.y * w_duff + moss_alb_wet.y * w_moss + rock_alb.y * w_rock,
+            duff_alb.z * w_duff + moss_alb_wet.z * w_moss + rock_alb.z * w_rock,
         )
         let terr_alb = core.vec3_scale(preview_vec3_mul(splat_alb, humus_tint), humus_scale)
         albedo = core.vec3(preview_sat(terr_alb.x), preview_sat(terr_alb.y), preview_sat(terr_alb.z))
+        terrain_moss_w = w_moss
+        terrain_moss_alb = moss_alb_wet
+        terrain_moss_h = h_moss
 
         if bump_fade > 1.0e-3 {
             let gx: f32 = 0.0
@@ -1259,7 +1541,7 @@ priv fn preview_shade_surface(
             let gz: f32 = 0.0
             if w_duff > 1.0e-4 {
                 let eps_d: f32 = 0.040
-                let scale_d = (0.045 * (1.0 - raw_duff_wet * 0.82) * w_duff) / eps_d
+                let scale_d = (0.045 * (1.0 - std.f32.max(raw_duff_wet, shore_wet * 0.65) * 0.82) * w_duff) / eps_d
                 let hdx = preview_duff_height(wx + eps_d, wz)
                 let hdz = preview_duff_height(wx, wz + eps_d)
                 gx += (hdx - h_duff) * scale_d
@@ -1290,11 +1572,14 @@ priv fn preview_shade_surface(
         let moss_ao = std.f32.lerp(0.78, 1.0, moss_clump)
         let rock_ao = std.f32.lerp(0.82, 1.0, rock_macro)
         micro_ao = duff_ao * w_duff + moss_ao * w_moss + rock_ao * w_rock
-        let duff_rough = std.f32.lerp(0.90, 0.16, raw_duff_wet)
-        let rock_rough = std.f32.lerp(0.74, 0.42, wet_scree)
-        roughness = duff_rough * w_duff + 0.94 * w_moss + rock_rough * w_rock
+        let shore_rough_t = shore_wet * 0.85
+        let duff_rough = std.f32.min(std.f32.lerp(0.90, 0.16, raw_duff_wet), std.f32.lerp(0.90, 0.19, shore_rough_t))
+        let moss_rough = std.f32.lerp(0.94, 0.19, shore_rough_t)
+        let rock_rough = std.f32.min(std.f32.lerp(0.74, 0.42, wet_scree), std.f32.lerp(0.74, 0.19, shore_rough_t))
+        roughness = duff_rough * w_duff + moss_rough * w_moss + rock_rough * w_rock
         let duff_f0 = std.f32.lerp(0.030, 0.040, raw_duff_wet)
-        f0 = duff_f0 * w_duff + 0.028 * w_moss + 0.040 * w_rock
+        let base_f0 = duff_f0 * w_duff + 0.028 * w_moss + 0.040 * w_rock
+        f0 = std.f32.lerp(base_f0, 0.038, shore_wet)
     } else if mat_id == core.MAT_MOSS {
         let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
         let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
@@ -1389,8 +1674,18 @@ priv fn preview_shade_surface(
 
     let sheen = if mat_id == core.MAT_MOSS {
         let om = 1.0 - ndv
+        let wet_damp = 1.0 - 0.7 * shore_wet
         let sheen_col = core.vec3(albedo.x * 0.45 + 0.012, albedo.y * 0.45 + 0.032, albedo.z * 0.45 + 0.006)
-        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(gi_irr, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), om * om * om * eff_ao)
+        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(gi_irr, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), om * om * om * eff_ao * wet_damp)
+    } else if mat_id == core.MAT_TERRAIN && terrain_moss_w > 1.0e-4 {
+        let om = 1.0 - ndv
+        let velvet = om * om * om * std.f32.lerp(0.65, 1.25, terrain_moss_h) * terrain_moss_w * (1.0 - 0.7 * shore_wet)
+        let sheen_col = core.vec3(
+            preview_sat(terrain_moss_alb.x) * 0.40 + 0.012,
+            preview_sat(terrain_moss_alb.y) * 0.40 + 0.032,
+            preview_sat(terrain_moss_alb.z) * 0.40 + 0.006,
+        )
+        core.vec3_scale(preview_vec3_mul(sheen_col, core.vec3_add(gi_irr, core.vec3_scale(ctx.light.sun_color, (0.25 + 0.75 * direct_scale) * std.f32.INV_PI))), velvet * eff_ao)
     } else {
         core.vec3_zero()
     }
@@ -1419,8 +1714,8 @@ priv fn preview_lerp_vert(a: PreviewRasterVert, b: PreviewRasterVert, t: f32) ->
         normal: preview_vec3_lerp(a.normal, b.normal, t),
         albedo: preview_vec3_lerp(a.albedo, b.albedo, t),
         ao: std.f32.lerp(a.ao, b.ao, t),
-        mat_id: if t < 0.5 { a.mat_id } else { b.mat_id },
-        mat_sub: if t < 0.5 { a.mat_sub } else { b.mat_sub },
+        shore_wet: std.f32.lerp(a.shore_wet, b.shore_wet, t),
+        mat_packed: if t < 0.5 { a.mat_packed } else { b.mat_packed },
     }
 }
 
@@ -1433,6 +1728,7 @@ priv fn preview_rasterize_clipped_tri(
     ctx: PreviewRenderContext,
     mut hdr_out: Vec<f32>,
     mut zbuf: Vec<f32>,
+    mut water_mask: Vec<u8>,
 ) {
     let wf = ctx.width.to_f32()
     let hf = ctx.height.to_f32()
@@ -1443,8 +1739,8 @@ priv fn preview_rasterize_clipped_tri(
     let x2 = (v2.clip.x * iw2 * 0.5 + 0.5) * wf; let y2 = (0.5 - v2.clip.y * iw2 * 0.5) * hf
 
     let area = (x2 - x0) * (y1 - y0) - (y2 - y0) * (x1 - x0)
-    let allow_two_sided = two_sided || preview_is_foliage_mat(v0.mat_id) ||
-        preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
+    let allow_two_sided = two_sided || preview_is_foliage_mat(preview_unpack_mat_id(v0.mat_packed)) ||
+        preview_is_foliage_mat(preview_unpack_mat_id(v1.mat_packed)) || preview_is_foliage_mat(preview_unpack_mat_id(v2.mat_packed))
     if area < 0.0 {
         if !allow_two_sided { return }
         let tv = v1; v1 = v2; v2 = tv
@@ -1470,6 +1766,7 @@ priv fn preview_rasterize_clipped_tri(
     let n0_w = core.vec3_scale(v0.normal, iw0);    let n1_w = core.vec3_scale(v1.normal, iw1);    let n2_w = core.vec3_scale(v2.normal, iw2)
     let c0_w = core.vec3_scale(v0.albedo, iw0);    let c1_w = core.vec3_scale(v1.albedo, iw1);    let c2_w = core.vec3_scale(v2.albedo, iw2)
     let ao0_w = v0.ao * iw0; let ao1_w = v1.ao * iw1; let ao2_w = v2.ao * iw2
+    let sw0_w = v0.shore_wet * iw0; let sw1_w = v1.shore_wet * iw1; let sw2_w = v2.shore_wet * iw2
 
     let dx0 = y2 - y1; let dy0 = x1 - x2
     let dx1 = y0 - y2; let dy1 = x2 - x0
@@ -1479,6 +1776,7 @@ priv fn preview_rasterize_clipped_tri(
     let row_e1 = (start_px - x2) * dx1 + (start_py - y2) * dy1
     let row_e2 = (start_px - x0) * dx2 + (start_py - y0) * dy2
     let w_u64 = ctx.width.to_u64()
+    let track_water = water_mask.len() >= w_u64 * ctx.height.to_u64()
 
     for py in min_y..=max_y {
         let e0 = row_e0; let e1 = row_e1; let e2 = row_e2
@@ -1497,15 +1795,21 @@ priv fn preview_rasterize_clipped_tri(
                     let raw_alb = preview_bary_vec3(b0, b1, b2, c0_w, c1_w, c2_w, w)
                     let albedo = core.vec3(preview_sat(raw_alb.x), preview_sat(raw_alb.y), preview_sat(raw_alb.z))
                     let ao = preview_sat((b0 * ao0_w + b1 * ao1_w + b2 * ao2_w) * w)
-                    let (mat_id, mat_sub) = if b0 >= b1 && b0 >= b2 {
-                        (v0.mat_id, v0.mat_sub)
+                    let shore_wet = preview_sat((b0 * sw0_w + b1 * sw1_w + b2 * sw2_w) * w)
+                    let mat_packed = if b0 >= b1 && b0 >= b2 {
+                        v0.mat_packed
                     } else if b1 >= b2 {
-                        (v1.mat_id, v1.mat_sub)
+                        v1.mat_packed
                     } else {
-                        (v2.mat_id, v2.mat_sub)
+                        v2.mat_packed
                     }
-                    let lit = preview_shade_surface(
-                        world_pos, normal, albedo, ao, mat_id, mat_sub,
+                    let mat_id = preview_unpack_mat_id(mat_packed)
+                    let mat_sub = preview_unpack_mat_sub(mat_packed)
+                    if track_water {
+                        water_mask[pidx] = if mat_id == core.MAT_WATER { 1u8 } else { 0u8 }
+                    }
+                    let lit = preview_shade_surface_with_wetness(
+                        world_pos, normal, albedo, ao, shore_wet, mat_id, mat_sub,
                         allow_two_sided, cluster_mode, ctx,
                     )
                     let ho = pidx * 3u64
@@ -1560,20 +1864,21 @@ priv fn preview_submit_triangle(
     ctx: PreviewRenderContext,
     mut hdr_out: Vec<f32>,
     mut zbuf: Vec<f32>,
+    mut water_mask: Vec<u8>,
 ) {
     let near = ctx.basis.near
     if v0.clip.w >= near && v1.clip.w >= near && v2.clip.w >= near {
-        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
+        preview_rasterize_clipped_tri(v0, v1, v2, two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf, mut water_mask)
         return
     }
     if v0.clip.w < near && v1.clip.w < near && v2.clip.w < near { return }
 
     let (poly, n_out) = preview_clip_near_poly(v0, v1, v2, near)
     if n_out >= 3u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[1], poly[2], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf, mut water_mask)
     }
     if n_out == 4u64 {
-        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf)
+        preview_rasterize_clipped_tri(poly[0], poly[2], poly[3], two_sided, cluster_mode, ctx, mut hdr_out, mut zbuf, mut water_mask)
     }
 }
 
@@ -1606,11 +1911,38 @@ priv fn preview_transform_aabb(local: core.Aabb, inst: PreviewInstance) -> core.
     out
 }
 
-priv fn preview_shadow_rasterize_mesh_instance(mesh: RawMesh, inst: PreviewInstance, mut sm: PreviewShadowMap) {
+/// Scans a mesh's `material_wind` once and returns `(all_water, has_any_water)`.
+priv fn preview_mesh_water_flags(mesh: RawMesh) -> (bool, bool) {
+    let n_verts = mesh.positions.len()
+    let mw_len = mesh.material_wind.len()
+    if n_verts == 0u64 || mw_len == 0u64 {
+        return (false, false)
+    }
+    let check_len = if mw_len < n_verts { mw_len } else { n_verts }
+    let all_water = mw_len >= n_verts
+    let has_water = false
+    for i in 0..check_len {
+        let (mat_id, _, _, _) = core.unpack_material_wind(mesh.material_wind[i])
+        if mat_id == core.MAT_WATER {
+            has_water = true
+        } else {
+            all_water = false
+        }
+    }
+    (all_water, has_water)
+}
+
+priv fn preview_shadow_rasterize_mesh_instance(
+    mesh: RawMesh,
+    inst: PreviewInstance,
+    has_water_tris: bool,
+    mut sm: PreviewShadowMap,
+) {
     if !sm.enabled || mesh.positions.len() == 0u64 || mesh.indices.len() < 3u64 {
         return
     }
     let n_verts = mesh.positions.len()
+    let mw_len = mesh.material_wind.len()
     let (sy, cy) = std.f32.sin_cos(inst.yaw_rad)
     let projected: Vec<core.Vec3> = Vec.with_capacity(n_verts)
     for i in 0..n_verts {
@@ -1621,6 +1953,12 @@ priv fn preview_shadow_rasterize_mesh_instance(mesh: RawMesh, inst: PreviewInsta
         let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
         if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
+        if has_water_tris && mw_len > 0u64 {
+            let m0 = if i0 < mw_len { let (id, _, _, _) = core.unpack_material_wind(mesh.material_wind[i0]); id } else { core.MAT_TERRAIN }
+            let m1 = if i1 < mw_len { let (id, _, _, _) = core.unpack_material_wind(mesh.material_wind[i1]); id } else { core.MAT_TERRAIN }
+            let m2 = if i2 < mw_len { let (id, _, _, _) = core.unpack_material_wind(mesh.material_wind[i2]); id } else { core.MAT_TERRAIN }
+            if m0 == core.MAT_WATER || m1 == core.MAT_WATER || m2 == core.MAT_WATER { continue }
+        }
         preview_shadow_rasterize_projected_tri(projected[i0], projected[i1], projected[i2], mut sm)
     }
 }
@@ -1644,11 +1982,17 @@ priv fn preview_transform_mesh_verts(
         let ny = ln.y * inv_sy
         let nz = ln.z * inv_sz
         let wn = safe_normalize_up(core.vec3(nx * cy + nz * sy, ny, -nx * sy + nz * cy))
-        let (albedo, ao) = preview_unpack_srgb_tint_ao(tint_word, ctx.srgb_lut)
         let (mat_id, mat_sub, _, _) = core.unpack_material_wind(mw)
+        let (albedo, ao) = if mat_id == core.MAT_WATER {
+            preview_unpack_linear_tint_ao(tint_word)
+        } else {
+            preview_unpack_srgb_tint_ao(tint_word, ctx.srgb_lut)
+        }
+        let shore_wet = if mat_id == core.MAT_TERRAIN { preview_sat(mat_sub.to_f32() / 15.0) } else { 0.0 }
         verts.push(PreviewRasterVert {
             clip: core.mat4_mul_vec4(ctx.basis.vp, core.vec4(wp.x, wp.y, wp.z, 1.0)),
-            world_pos: wp, normal: wn, albedo: albedo, ao: ao, mat_id: mat_id, mat_sub: mat_sub,
+            world_pos: wp, normal: wn, albedo: albedo, ao: ao, shore_wet: shore_wet,
+            mat_packed: preview_pack_mat_sub(mat_id, mat_sub),
         })
     }
     verts
@@ -1660,6 +2004,7 @@ priv fn preview_rasterize_mesh_instance(
     ctx: PreviewRenderContext,
     mut hdr_out: Vec<f32>,
     mut zbuf: Vec<f32>,
+    mut water_mask: Vec<u8>,
 ) {
     let n_verts = mesh.positions.len()
     if n_verts == 0u64 || mesh.indices.len() < 3u64 {
@@ -1673,9 +2018,9 @@ priv fn preview_rasterize_mesh_instance(
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
         if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
         if flip_winding {
-            preview_submit_triangle(verts[i0], verts[i2], verts[i1], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf)
+            preview_submit_triangle(verts[i0], verts[i2], verts[i1], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf, mut water_mask)
         } else {
-            preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf)
+            preview_submit_triangle(verts[i0], verts[i1], verts[i2], mesh.two_sided, false, ctx, mut hdr_out, mut zbuf, mut water_mask)
         }
     }
 }
@@ -1689,11 +2034,19 @@ priv fn preview_make_cooked_vert(
 ) -> PreviewRasterVert {
     let p = core.vec3(v.px, v.py, v.pz)
     let (mat_id, mat_sub, _, _) = core.unpack_material_wind(v.material_wind)
-    let (albedo, ao) = if color_by_cluster { (cluster_col, 1.0f32) } else { preview_unpack_srgb_tint_ao(v.tint_ao, srgb_lut) }
+    let (albedo, ao) = if color_by_cluster {
+        (cluster_col, 1.0f32)
+    } else if mat_id == core.MAT_WATER {
+        preview_unpack_linear_tint_ao(v.tint_ao)
+    } else {
+        preview_unpack_srgb_tint_ao(v.tint_ao, srgb_lut)
+    }
+    let shore_wet = if mat_id == core.MAT_TERRAIN { preview_sat(mat_sub.to_f32() / 15.0) } else { 0.0 }
     PreviewRasterVert {
         clip: core.mat4_mul_vec4(vp, core.vec4(p.x, p.y, p.z, 1.0)),
         world_pos: p, normal: core.unpack_normal_oct16(v.packed_normal),
-        albedo: albedo, ao: ao, mat_id: mat_id, mat_sub: mat_sub,
+        albedo: albedo, ao: ao, shore_wet: shore_wet,
+        mat_packed: preview_pack_mat_sub(mat_id, mat_sub),
     }
 }
 
@@ -1741,7 +2094,10 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
     } else {
         preview_shadow_map_disabled()
     }
-    preview_shadow_rasterize_mesh_instance(mesh, ident, mut shadow)
+    let (all_water, has_water) = preview_mesh_water_flags(mesh)
+    if !all_water {
+        preview_shadow_rasterize_mesh_instance(mesh, ident, has_water, mut shadow)
+    }
 
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
@@ -1753,7 +2109,8 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
     let pixel_count = width.to_u64() * height.to_u64()
     let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
-    preview_rasterize_mesh_instance(mesh, ident, ctx, mut hdr, mut zbuf)
+    let no_water_mask: Vec<u8> = []
+    preview_rasterize_mesh_instance(mesh, ident, ctx, mut hdr, mut zbuf, mut no_water_mask)
     preview_fill_background_hdr(ctx, preview_ground_from_aabb(bounds_box, has_asset), zbuf, mut hdr)
     preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
 }
@@ -1767,9 +2124,14 @@ priv fn preview_prepare_scene_setup(
 ) -> PreviewSceneSetup {
     let n_meshes = meshes.len()
     let mesh_bounds: Vec<core.Aabb> = Vec.with_capacity(n_meshes)
+    let mesh_all_water: Vec<bool> = Vec.with_capacity(n_meshes)
+    let mesh_has_water: Vec<bool> = Vec.with_capacity(n_meshes)
     for m in 0..n_meshes {
         let (mb, _) = core.bounds_from_points(meshes[m].positions)
         mesh_bounds.push(mb)
+        let (all_w, has_w) = preview_mesh_water_flags(meshes[m])
+        mesh_all_water.push(all_w)
+        mesh_has_water.push(has_w)
     }
 
     // Fit the shadow AABB tightly around the foreground clearing so oversized terrain patches
@@ -1840,7 +2202,7 @@ priv fn preview_prepare_scene_setup(
     let min_caster_r_sq: f32 = 0.45 * 0.45
     for i in 0..n_inst {
         let mi = instances[i].mesh_index.to_u64()
-        if mi >= n_meshes { continue }
+        if mi >= n_meshes || mesh_all_water[mi] { continue }
         let wb = inst_bounds[i]
         if !(wb.min.x <= wb.max.x) { continue }
         let hx = (wb.max.x - wb.min.x) * 0.5
@@ -1848,7 +2210,7 @@ priv fn preview_prepare_scene_setup(
         let hz = (wb.max.z - wb.min.z) * 0.5
         if hx * hx + hy * hy + hz * hz < min_caster_r_sq { continue }
         if !preview_shadow_intersects_aabb(shadow, wb) { continue }
-        preview_shadow_rasterize_mesh_instance(meshes[mi], instances[i], mut shadow)
+        preview_shadow_rasterize_mesh_instance(meshes[mi], instances[i], mesh_has_water[mi], mut shadow)
     }
     PreviewSceneSetup { inst_bounds: inst_bounds, shadow: shadow }
 }
@@ -2421,10 +2783,12 @@ priv fn preview_ssao_axis_occ(
 
 /// Post-raster 8-direction (4 symmetric opposing axes) screen-space contact AO pass with
 /// flat-slope cancellation, strict depth-discontinuity halo rejection, border-safe valid-axis
-/// normalization, luminance-weighted direct-light preservation, and Jimenez multi-bounce colored AO.
+/// normalization, luminance-weighted direct-light preservation, water-pixel skip (matching GPU GTAO),
+/// and Jimenez multi-bounce colored AO.
 priv fn preview_apply_ssao(
     ctx: PreviewRenderContext,
     zbuf: [f32],
+    water_mask: [u8],
     mut hdr: Vec<f32>,
 ) {
     let pixel_count = ctx.width.to_u64() * ctx.height.to_u64()
@@ -2441,12 +2805,14 @@ priv fn preview_apply_ssao(
     let max_x = ctx.width.to_i32() - 1
     let max_y = ctx.height.to_i32() - 1
     let w_u64 = ctx.width.to_u64()
+    let has_water_mask = water_mask.len() >= pixel_count
 
     for py in 0u32..ctx.height {
         let py_i = py.to_i32()
         let row = py.to_u64() * w_u64
         for px in 0u32..ctx.width {
             let pidx = row + px.to_u64()
+            if has_water_mask && water_mask[pidx] != 0u8 { continue }
             let z_c = zbuf[pidx]
             if !(z_c > z_min) { continue }
 
@@ -2508,9 +2874,10 @@ priv fn preview_finish_scene_hdr(
     ctx: PreviewRenderContext,
     ground_y: f32,
     zbuf: [f32],
+    water_mask: [u8],
     mut hdr: Vec<f32>,
 ) -> Vec<u8> {
-    preview_apply_ssao(ctx, zbuf, mut hdr)
+    preview_apply_ssao(ctx, zbuf, water_mask, mut hdr)
     preview_apply_volumetric_godrays(ctx, ground_y, zbuf, mut hdr)
     preview_apply_karis_bloom(ctx.width, ctx.height, mut hdr)
     preview_apply_lens_vignette(ctx.width, ctx.height, mut hdr)
@@ -2548,6 +2915,7 @@ pub fn render_scene_preview(
     let pixel_count = width.to_u64() * height.to_u64()
     let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let water_mask: Vec<u8> = Vec.filled(pixel_count, 0u8)
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
 
     let frustum = core.frustum_from_vp_rev_z(ctx.basis.vp)
@@ -2555,10 +2923,10 @@ pub fn render_scene_preview(
     for di in 0..draw_indices.len() {
         let i = draw_indices[di]
         let mi = instances[i].mesh_index.to_u64()
-        preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut hdr, mut zbuf)
+        preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut hdr, mut zbuf, mut water_mask)
     }
     preview_fill_background_hdr(ctx, no_disc, zbuf, mut hdr)
-    preview_finish_scene_hdr(ctx, ground_y, zbuf, mut hdr)
+    preview_finish_scene_hdr(ctx, ground_y, zbuf, water_mask, mut hdr)
 }
 
 /// Renders a multi-instance scene with zero-mean centered rotated-grid sub-pixel anti-aliasing
@@ -2600,6 +2968,8 @@ pub fn render_scene_preview_aa(
     let sample_hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
     let resolved_z: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let sample_water: Vec<u8> = Vec.filled(pixel_count, 0u8)
+    let resolved_water: Vec<u8> = Vec.filled(pixel_count, 0u8)
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: ground_y, cx: 0.0, cz: 0.0, foot_r: 1.0 }
     let inv_w = 1.0 / width.to_f32()
     let inv_h = 1.0 / height.to_f32()
@@ -2614,7 +2984,7 @@ pub fn render_scene_preview_aa(
         for di in 0..draw_indices.len() {
             let i = draw_indices[di]
             let mi = instances[i].mesh_index.to_u64()
-            preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut sample_hdr, mut zbuf)
+            preview_rasterize_mesh_instance(meshes[mi], instances[i], ctx, mut sample_hdr, mut zbuf, mut sample_water)
         }
         for py in 0..height {
             let row_idx = py.to_u64() * w_u64
@@ -2627,8 +2997,10 @@ pub fn render_scene_preview_aa(
                     accum_hdr[ho + 2u64] += sample_hdr[ho + 2u64]
                     if zbuf[pidx] > resolved_z[pidx] {
                         resolved_z[pidx] = zbuf[pidx]
+                        resolved_water[pidx] = sample_water[pidx]
                     }
                     zbuf[pidx] = 0.0
+                    sample_water[pidx] = 0u8
                 } else {
                     let rd = preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h)
                     let bg = preview_eval_background(rd, ctx, no_disc)
@@ -2645,7 +3017,7 @@ pub fn render_scene_preview_aa(
         accum_hdr[i] *= inv_n
     }
     ctx.basis = preview_make_camera_basis(cam, width, height)
-    preview_finish_scene_hdr(ctx, ground_y, resolved_z, mut accum_hdr)
+    preview_finish_scene_hdr(ctx, ground_y, resolved_z, resolved_water, mut accum_hdr)
 }
 
 /// Renders a cooked 64v/124t meshlet `CookedMesh` directly from 24-byte `ClusterVertex`
@@ -2687,10 +3059,17 @@ pub fn render_cooked_mesh_preview(
                 shadow_verts.push(preview_shadow_project(shadow, core.vec3(cv.px, cv.py, cv.pz)))
             }
             for t in 0..(tri_buf.len() / 3u64) {
+                let l0 = tri_buf[t * 3u64].to_u64()
+                let l1 = tri_buf[t * 3u64 + 1u64].to_u64()
+                let l2 = tri_buf[t * 3u64 + 2u64].to_u64()
+                let (m0, _, _, _) = core.unpack_material_wind(cooked.vertices[v_off + l0].material_wind)
+                let (m1, _, _, _) = core.unpack_material_wind(cooked.vertices[v_off + l1].material_wind)
+                let (m2, _, _, _) = core.unpack_material_wind(cooked.vertices[v_off + l2].material_wind)
+                if m0 == core.MAT_WATER || m1 == core.MAT_WATER || m2 == core.MAT_WATER { continue }
                 preview_shadow_rasterize_projected_tri(
-                    shadow_verts[tri_buf[t * 3u64].to_u64()],
-                    shadow_verts[tri_buf[t * 3u64 + 1u64].to_u64()],
-                    shadow_verts[tri_buf[t * 3u64 + 2u64].to_u64()],
+                    shadow_verts[l0],
+                    shadow_verts[l1],
+                    shadow_verts[l2],
                     mut shadow,
                 )
             }
@@ -2707,6 +3086,7 @@ pub fn render_cooked_mesh_preview(
     let pixel_count = width.to_u64() * height.to_u64()
     let hdr: Vec<f32> = Vec.filled(pixel_count * 3u64, 0.0)
     let zbuf: Vec<f32> = Vec.filled(pixel_count, 0.0)
+    let no_water_mask: Vec<u8> = []
 
     let raster_verts: Vec<PreviewRasterVert> = Vec.with_capacity(64u64)
     for c_idx in 0..cooked.clusters.len() {
@@ -2723,9 +3103,10 @@ pub fn render_cooked_mesh_preview(
             let v0 = raster_verts[tri_buf[t * 3u64].to_u64()]
             let v1 = raster_verts[tri_buf[t * 3u64 + 1u64].to_u64()]
             let v2 = raster_verts[tri_buf[t * 3u64 + 2u64].to_u64()]
-            let two_sided = preview_is_foliage_mat(v0.mat_id) ||
-                preview_is_foliage_mat(v1.mat_id) || preview_is_foliage_mat(v2.mat_id)
-            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, ctx, mut hdr, mut zbuf)
+            let two_sided = preview_is_foliage_mat(preview_unpack_mat_id(v0.mat_packed)) ||
+                preview_is_foliage_mat(preview_unpack_mat_id(v1.mat_packed)) ||
+                preview_is_foliage_mat(preview_unpack_mat_id(v2.mat_packed))
+            preview_submit_triangle(v0, v1, v2, two_sided, color_by_cluster, ctx, mut hdr, mut zbuf, mut no_water_mask)
         }
     }
     preview_fill_background_hdr(ctx, preview_ground_from_aabb(box_all, has_asset), zbuf, mut hdr)

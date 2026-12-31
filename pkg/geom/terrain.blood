@@ -110,36 +110,17 @@ priv fn blend_terrain_octave_row(
     }
 }
 
-/// Generates a heightfield terrain chunk mesh ready for `meshlet_build` and `clod_build`.
-/// Evaluates the 4-octave fBM height grid once per vertex (+ 1-ring border halo for seamless
-/// patch-boundary normals) using ping-ponged 2D lattice rows + SIMD8 blending, and derives
-/// normals directly from grid neighbor differences via SIMD8 normalization.
-pub fn gen_terrain_patch(
+/// Evaluates the 4-octave fBM terrain height grid on a `(halo_w x halo_w)` grid with a
+/// 1-ring border halo (`origin - step` .. `origin + (res + 1) * step`) using ping-ponged
+/// 2D lattice rows and SIMD8 blending.
+priv fn eval_terrain_halo_heights(
     origin_x: f32,
     origin_z: f32,
-    patch_size: f32,
-    grid_res: u32,
+    step: f32,
+    halo_w: u64,
     seed: u32,
-) -> RawMesh {
-    if !(patch_size > 0.0) {
-        return RawMesh {
-            positions: [],
-            normals: [],
-            tint_ao: [],
-            material_wind: [],
-            indices: [],
-            two_sided: false,
-        }
-    }
-
-    let res = if grid_res < 2 { 2 } else { grid_res }
-    let res_u64 = res.to_u64()
-    let vps = res_u64 + 1u64
-    let verts_per_side = res + 1
-    let step = patch_size / res.to_f32()
-    let halo_w = vps + 2u64
+) -> Vec<f32> {
     let halo_len = halo_w * halo_w
-
     let heights: Vec<f32> = Vec.filled(halo_len, 0.0)
     let col_ix: Vec<i32> = Vec.filled(halo_w, 0)
     let col_ux: Vec<f32> = Vec.filled(halo_w, 0.0)
@@ -199,12 +180,27 @@ pub fn gen_terrain_patch(
         amp *= 0.48
         freq *= 2.07
     }
+    heights
+}
 
+/// Assembles terrain positions, SIMD8 finite-difference normals, biome palette tints, baked
+/// curvature AO, and CCW triangle indices from a pre-evaluated `(res + 3)^2` halo height grid.
+priv fn build_terrain_mesh_from_halo(
+    origin_x: f32,
+    origin_z: f32,
+    step: f32,
+    res: u32,
+    heights: [f32],
+    move material_wind: Vec<u32>,
+) -> RawMesh {
+    let res_u64 = res.to_u64()
+    let vps = res_u64 + 1u64
+    let verts_per_side = res + 1
+    let halo_w = vps + 2u64
     let vert_count = vps * vps
     let positions: Vec<core.Vec3> = Vec.with_capacity(vert_count)
     let normals: Vec<core.Vec3> = Vec.with_capacity(vert_count)
     let tint_ao: Vec<u32> = Vec.with_capacity(vert_count)
-    let material_wind: Vec<u32> = Vec.filled(vert_count, core.pack_material_wind(core.MAT_TERRAIN, 0, 0u8, 0u8))
     let indices: Vec<u32> = Vec.with_capacity(res_u64 * res_u64 * 6u64)
     let two_step = 2.0 * step
     let two_step_sq = two_step * two_step
@@ -401,6 +397,332 @@ pub fn gen_terrain_patch(
             let i10 = i00 + 1
             let i01 = i00 + verts_per_side
             let i11 = i01 + 1
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+        }
+    }
+
+    RawMesh {
+        positions: positions,
+        normals: normals,
+        tint_ao: tint_ao,
+        material_wind: material_wind,
+        indices: indices,
+        two_sided: false,
+    }
+}
+
+/// Generates a heightfield terrain chunk mesh ready for `meshlet_build` and `clod_build`.
+/// Evaluates the 4-octave fBM height grid once per vertex (+ 1-ring border halo for seamless
+/// patch-boundary normals) using ping-ponged 2D lattice rows + SIMD8 blending, and derives
+/// normals directly from grid neighbor differences via SIMD8 normalization.
+pub fn gen_terrain_patch(
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_res: u32,
+    seed: u32,
+) -> RawMesh {
+    if !(patch_size > 0.0) {
+        return RawMesh {
+            positions: [],
+            normals: [],
+            tint_ao: [],
+            material_wind: [],
+            indices: [],
+            two_sided: false,
+        }
+    }
+
+    let res = if grid_res < 2 { 2 } else { grid_res }
+    let vps = res.to_u64() + 1u64
+    let step = patch_size / res.to_f32()
+    let halo_w = vps + 2u64
+    let heights = eval_terrain_halo_heights(origin_x, origin_z, step, halo_w, seed)
+    let material_wind: Vec<u32> = Vec.filled(vps * vps, core.pack_material_wind(core.MAT_TERRAIN, 0, 0u8, 0u8))
+    build_terrain_mesh_from_halo(origin_x, origin_z, step, res, heights, move material_wind)
+}
+
+// ============================================================================
+// M16 Alpine Forest Creek Analytics, Carved Terrain & Water Ribbon Mesh
+// ============================================================================
+
+/// Analytic creek centerline X coordinate as a function of world Z.
+pub fn creek_center_x(z: f32) -> f32 {
+    let base = 0.65 + 1.35 * std.f32.sin(0.090 * z + 1.18)
+    let d1 = (z + 11.5) / 2.6
+    let d2 = (z + 16.1) / 1.8
+    base + 0.85 * std.f32.exp(-(d1 * d1)) - 0.92 * std.f32.exp(-(d2 * d2))
+}
+
+/// Exact derivative `d(creek_center_x)/dz` for smooth downstream flow tangents.
+priv fn creek_center_dx_dz(z: f32) -> f32 {
+    let d_base = 1.35 * 0.090 * std.f32.cos(0.090 * z + 1.18)
+    let d1 = (z + 11.5) / 2.6
+    let d2 = (z + 16.1) / 1.8
+    let dd1 = 0.85 * std.f32.exp(-(d1 * d1)) * (-2.0 * d1 / 2.6)
+    let dd2 = -0.92 * std.f32.exp(-(d2 * d2)) * (-2.0 * d2 / 1.8)
+    d_base + dd1 + dd2
+}
+
+/// Analytic creek half-width in meters (`0.80..1.20 m`), pinching naturally through the midsection.
+pub fn creek_half_width(z: f32) -> f32 {
+    let d = (z + 16.0) / 7.5
+    let pinch = std.f32.exp(-(d * d))
+    let ripple = 0.08 * std.f32.sin(z * 0.27 + 0.6)
+    std.f32.clamp(1.10 - 0.30 * pinch + ripple, 0.80, 1.20)
+}
+
+/// Analytic carved channel depth below the leveled bank datum (`0.42..0.62 m`).
+pub fn creek_depth(z: f32) -> f32 {
+    let d = (z + 16.0) / 7.5
+    let pinch = std.f32.exp(-(d * d))
+    std.f32.clamp(0.52 - 0.06 * pinch + 0.06 * std.f32.sin(z * 0.19 - 0.4), 0.42, 0.62)
+}
+
+/// Smooth longitudinal envelope fading the creek out cleanly in the valley hollow
+/// (`z in [-34, -24]`) and behind the camera (`z in [14, 22]`) so it never climbs distant hills.
+pub fn creek_envelope(z: f32) -> f32 {
+    geom_smoothstep(-34.0, -24.0, z) * (1.0 - geom_smoothstep(14.0, 22.0, z))
+}
+
+/// Complete carved-bed, waterline, shoreline wetness, flow tangent, and riffle query at `(x, z)`.
+@derive(Copy)
+pub struct CreekSample {
+    pub carved_height: f32
+    pub water_y: f32
+    pub water_depth: f32
+    pub wetness: f32
+    pub bank_dist: f32
+    pub flow_x: f32
+    pub flow_z: f32
+    pub riffle: f32
+}
+
+priv fn creek_sample_with_heights(
+    x: f32,
+    z: f32,
+    raw_h: f32,
+    cx: f32,
+    hw: f32,
+    depth: f32,
+    center_h: f32,
+) -> CreekSample {
+    let env = creek_envelope(z)
+    let dx = std.f32.abs(x - cx)
+    // Hold level_w = 1.0 past the ribbon edge + grid margin so cross-slope banks stay strictly above water_y.
+    let level_w = (1.0 - geom_smoothstep(hw + 0.45, hw + 2.2, dx)) * env
+    let leveled_h = std.f32.lerp(raw_h, center_h, level_w)
+
+    let u = std.f32.clamp(dx / hw, 0.0, 1.0)
+    let one_minus_u2 = 1.0 - u * u
+    let bed_factor = one_minus_u2 * one_minus_u2
+    let carved_h = leveled_h - (depth * env) * bed_factor
+
+    let water_y = center_h - 0.12
+    let water_depth = if dx <= hw + 0.25 {
+        std.f32.max(water_y - carved_h, 0.0) * env
+    } else {
+        0.0
+    }
+    let bank_dist = std.f32.max(dx - hw, 0.0)
+
+    let raw_wetness = if water_depth > 0.0 {
+        1.0
+    } else {
+        let above_water = std.f32.max(carved_h - water_y, 0.0)
+        let wet_h = 1.0 - geom_smoothstep(0.0, 0.65, above_water)
+        let wet_d = 1.0 - geom_smoothstep(0.0, 1.35, bank_dist)
+        wet_h * wet_d
+    }
+    let wetness = raw_wetness * env
+
+    // Smooth downstream tangent flowing toward valley -Z along (-dcx/dz, -1.0).
+    let tx = -creek_center_dx_dz(z)
+    let tz: f32 = -1.0
+    let inv_flow = 1.0 / std.f32.sqrt(tx * tx + tz * tz)
+    let flow_x = tx * inv_flow
+    let flow_z = tz * inv_flow
+
+    let dp = (z + 16.0) / 5.5
+    let pinch_riffle = std.f32.exp(-(dp * dp)) * 0.55
+    let bank_riffle = geom_smoothstep(0.55, 0.92, u) * 0.40
+    let wave_riffle = 0.08 + 0.08 * (0.5 + 0.5 * std.f32.sin(z * 0.65 + 0.9))
+    let riffle = std.f32.clamp(wave_riffle + pinch_riffle + bank_riffle, 0.0, 1.0)
+
+    CreekSample {
+        carved_height: carved_h,
+        water_y: water_y,
+        water_depth: water_depth,
+        wetness: wetness,
+        bank_dist: bank_dist,
+        flow_x: flow_x,
+        flow_z: flow_z,
+        riffle: riffle,
+    }
+}
+
+/// Evaluates the carved creek bed elevation, waterline, depth, shoreline wetness,
+/// downstream flow tangent, and riffle intensity at world `(x, z)`.
+pub fn creek_sample(x: f32, z: f32, terrain_seed: u32) -> CreekSample {
+    let cx = creek_center_x(z)
+    let hw = creek_half_width(z)
+    let depth = creek_depth(z)
+    let center_h = terrain_height(cx, z, terrain_seed)
+    let raw_h = terrain_height(x, z, terrain_seed)
+    creek_sample_with_heights(x, z, raw_h, cx, hw, depth, center_h)
+}
+
+/// Generates a heightfield terrain chunk mesh with the alpine creek channel carved cleanly
+/// across both interior and 1-ring halo vertices (preserving smooth carved bank normals)
+/// and shoreline wetness quantized into `material_wind` sub-material `0..=15` (`bend=0, flutter=0`).
+pub fn gen_terrain_patch_with_creek(
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_res: u32,
+    seed: u32,
+) -> RawMesh {
+    if !(patch_size > 0.0) {
+        return RawMesh {
+            positions: [],
+            normals: [],
+            tint_ao: [],
+            material_wind: [],
+            indices: [],
+            two_sided: false,
+        }
+    }
+
+    let res = if grid_res < 2 { 2 } else { grid_res }
+    let vps = res.to_u64() + 1u64
+    let step = patch_size / res.to_f32()
+    let halo_w = vps + 2u64
+    let heights = eval_terrain_halo_heights(origin_x, origin_z, step, halo_w, seed)
+    let material_wind: Vec<u32> = Vec.filled(vps * vps, core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8))
+
+    for hz in 0..halo_w {
+        let wz = origin_z + (hz.to_i32() - 1).to_f32() * step
+        let env = creek_envelope(wz)
+        if env <= 0.0 { continue }
+        let cx = creek_center_x(wz)
+        let hw = creek_half_width(wz)
+        let depth = creek_depth(wz)
+        let center_h = terrain_height(cx, wz, seed)
+        let row_off = hz * halo_w
+        let interior_z = hz >= 1u64 && hz <= vps
+        let reach = hw + 2.2
+
+        for hx in 0..halo_w {
+            let wx = origin_x + (hx.to_i32() - 1).to_f32() * step
+            if std.f32.abs(wx - cx) < reach {
+                let sample = creek_sample_with_heights(wx, wz, heights[row_off + hx], cx, hw, depth, center_h)
+                heights[row_off + hx] = sample.carved_height
+                if interior_z && hx >= 1u64 && hx <= vps {
+                    let wet_sub = std.f32.round(std.f32.clamp(sample.wetness, 0.0, 1.0) * 15.0).to_u32()
+                    let v_idx = (hz - 1u64) * vps + (hx - 1u64)
+                    material_wind[v_idx] = core.pack_material_wind(core.MAT_TERRAIN, wet_sub, 0u8, 0u8)
+                }
+            }
+        }
+    }
+
+    build_terrain_mesh_from_halo(origin_x, origin_z, step, res, heights, move material_wind)
+}
+
+@inline(always)
+priv fn pack_unit_f32_u8(v: f32) -> u8 {
+    let q = std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_i32()
+    if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+/// Generates a subdivided outward-upward CCW alpine creek water ribbon mesh spanning
+/// `z in [z_min, z_max]` and `x in [cx - (hw + 0.18), cx + (hw + 0.18)]` so both edges tuck
+/// cleanly into the carved terrain banks. Packs raw linear `(flow_x, flow_z, riffle, depth/1.2)`
+/// bytes into `tint_ao` and `core.MAT_WATER` (`sub=0, bend=0, flutter=0`) into `material_wind`.
+pub fn gen_creek_water_mesh(
+    z_min: f32,
+    z_max: f32,
+    length_steps: u32,
+    width_steps: u32,
+    terrain_seed: u32,
+) -> RawMesh {
+    if !(z_max > z_min) {
+        return RawMesh {
+            positions: [],
+            normals: [],
+            tint_ao: [],
+            material_wind: [],
+            indices: [],
+            two_sided: false,
+        }
+    }
+
+    let l_steps = if length_steps < 1u32 { 1u32 } else { length_steps }
+    let w_steps = if width_steps < 1u32 { 1u32 } else { width_steps }
+    let rows = l_steps + 1u32
+    let cols = w_steps + 1u32
+    let vert_count = rows.to_u64() * cols.to_u64()
+    let tri_count = l_steps.to_u64() * w_steps.to_u64() * 2u64
+
+    let positions: Vec<core.Vec3> = Vec.with_capacity(vert_count)
+    let normals: Vec<core.Vec3> = Vec.with_capacity(vert_count)
+    let tint_ao: Vec<u32> = Vec.with_capacity(vert_count)
+    let material_wind: Vec<u32> = Vec.filled(vert_count, core.pack_material_wind(core.MAT_WATER, 0u32, 0u8, 0u8))
+    let indices: Vec<u32> = Vec.with_capacity(tri_count * 3u64)
+
+    let inv_l = 1.0 / l_steps.to_f32()
+    let inv_w = 1.0 / w_steps.to_f32()
+    let dz_eps: f32 = 0.25
+
+    for iz in 0u32..rows {
+        let tz = iz.to_f32() * inv_l
+        let z = std.f32.lerp(z_min, z_max, tz)
+        let cx = creek_center_x(z)
+        let hw = creek_half_width(z)
+        let span_hw = hw + 0.18
+        let depth = creek_depth(z)
+        let center_h = terrain_height(cx, z, terrain_seed)
+
+        let wy_m = terrain_height(creek_center_x(z - dz_eps), z - dz_eps, terrain_seed) - 0.12
+        let wy_p = terrain_height(creek_center_x(z + dz_eps), z + dz_eps, terrain_seed) - 0.12
+        let dy_dz = (wy_p - wy_m) / (2.0 * dz_eps)
+        let water_n = core.vec3_normalize(core.vec3(0.0, 1.0, -dy_dz))
+
+        for ix in 0u32..cols {
+            let tx = ix.to_f32() * inv_w
+            let x = cx + (tx * 2.0 - 1.0) * span_hw
+            let raw_h = terrain_height(x, z, terrain_seed)
+            let sample = creek_sample_with_heights(x, z, raw_h, cx, hw, depth, center_h)
+
+            // Tuck outermost ribbon skirt vertices 0.05 m below water_y so edges seat cleanly beneath banks.
+            let wy = if ix == 0u32 || ix == w_steps {
+                sample.water_y - 0.05
+            } else {
+                sample.water_y
+            }
+            positions.push(core.vec3(x, wy, z))
+            normals.push(water_n)
+            tint_ao.push(core.pack_tint_ao(
+                pack_unit_f32_u8(sample.flow_x * 0.5 + 0.5),
+                pack_unit_f32_u8(sample.flow_z * 0.5 + 0.5),
+                pack_unit_f32_u8(sample.riffle),
+                pack_unit_f32_u8(sample.water_depth / 1.2),
+            ))
+        }
+    }
+
+    for iz in 0u32..l_steps {
+        let row_i = iz * cols
+        for ix in 0u32..w_steps {
+            let i00 = row_i + ix
+            let i10 = i00 + 1u32
+            let i01 = i00 + cols
+            let i11 = i01 + 1u32
             indices.push(i00)
             indices.push(i01)
             indices.push(i10)

@@ -76,3 +76,166 @@ test "sparse 4x4x4 foliage voxelizer packs occupied voxels with valid popcount a
     }
     assert sum_occupied.to_u64() == vox.attrs.len()
 }
+
+test "creek_sample carves below water_y, levels banks cleanly, and bounds wetness, flow, and riffle" {
+    let seed: u32 = 101u32
+    let z_samples: [f32; 5] = [-22.0, -16.0, -11.5, -4.0, 6.0]
+    for i in 0u64..5u64 {
+        let z = z_samples[i]
+        let cx = creek_center_x(z)
+        let hw = creek_half_width(z)
+        let depth = creek_depth(z)
+        assert hw >= 0.80 && hw <= 1.20
+        assert depth >= 0.42 && depth <= 0.62
+        assert creek_envelope(z) == 1.0
+
+        // Centerline carves strictly below water_y with 0.30..0.50 m clear depth and full wetness.
+        let center = creek_sample(cx, z, seed)
+        assert center.carved_height < center.water_y
+        assert center.water_depth >= 0.29 && center.water_depth <= 0.51
+        assert center.wetness == 1.0
+        assert center.bank_dist == 0.0
+        let flow_len = std.f32.sqrt(center.flow_x * center.flow_x + center.flow_z * center.flow_z)
+        assert std.f32.abs(flow_len - 1.0) < 1.0e-4
+        assert center.flow_z < 0.0
+
+        // Water ribbon edges (cx +/- (hw + 0.18)) and cross-slope margin (cx +/- (hw + 0.25)) hold full 0.12 m freeboard.
+        let left_edge = creek_sample(cx - (hw + 0.18), z, seed)
+        let right_edge = creek_sample(cx + (hw + 0.18), z, seed)
+        let left_margin = creek_sample(cx - (hw + 0.25), z, seed)
+        let right_margin = creek_sample(cx + (hw + 0.25), z, seed)
+        assert std.f32.abs(left_edge.carved_height - (left_edge.water_y + 0.12)) < 1.0e-4
+        assert std.f32.abs(right_edge.carved_height - (right_edge.water_y + 0.12)) < 1.0e-4
+        assert std.f32.abs(left_margin.carved_height - (left_margin.water_y + 0.12)) < 1.0e-4
+        assert std.f32.abs(right_margin.carved_height - (right_margin.water_y + 0.12)) < 1.0e-4
+        assert left_edge.water_depth == 0.0
+        assert right_edge.water_depth == 0.0
+        assert left_margin.water_depth == 0.0
+        assert right_margin.water_depth == 0.0
+
+        // Far away on either side: zero carving, zero water depth, zero wetness.
+        let far_l = creek_sample(cx - 12.0, z, seed)
+        let far_r = creek_sample(cx + 12.0, z, seed)
+        assert std.f32.abs(far_l.carved_height - terrain_height(cx - 12.0, z, seed)) < 1.0e-4
+        assert std.f32.abs(far_r.carved_height - terrain_height(cx + 12.0, z, seed)) < 1.0e-4
+        assert far_l.water_depth == 0.0 && far_r.water_depth == 0.0
+        assert far_l.wetness == 0.0 && far_r.wetness == 0.0
+    }
+
+    // Longitudinal creek envelope terminates cleanly in the valley hollow (distant hill untouched).
+    assert creek_envelope(-36.0) == 0.0
+    assert creek_envelope(-34.0) == 0.0
+    let env_taper = creek_envelope(-29.0)
+    assert env_taper > 0.0 && env_taper < 1.0
+    assert creek_envelope(-24.0) == 1.0
+    assert creek_envelope(14.0) == 1.0
+    assert creek_envelope(22.0) == 0.0
+    let cx_hill = creek_center_x(-36.0)
+    let hill = creek_sample(cx_hill, -36.0, seed)
+    assert std.f32.abs(hill.carved_height - terrain_height(cx_hill, -36.0, seed)) < 1.0e-5
+    assert hill.water_depth == 0.0
+    assert hill.wetness == 0.0
+
+    // Riffle is stronger in the pinched midsection (z = -16) and near banks than open centerline.
+    let calm_mid = creek_sample(creek_center_x(2.0), 2.0, seed)
+    let pinch_mid = creek_sample(creek_center_x(-16.0), -16.0, seed)
+    let near_bank = creek_sample(creek_center_x(2.0) + creek_half_width(2.0) * 0.85, 2.0, seed)
+    assert pinch_mid.riffle > calm_mid.riffle + 0.30
+    assert near_bank.riffle > calm_mid.riffle + 0.20
+}
+
+test "gen_terrain_patch_with_creek packs wet_sub 0..=15 with zero wind and matches creek_sample" {
+    let seed: u32 = 101u32
+    let patch = gen_terrain_patch_with_creek(-10.0, -24.0, 20.0, 40u32, seed)
+    assert patch.positions.len() == 41u64 * 41u64
+    assert patch.material_wind.len() == patch.positions.len()
+    assert !patch.two_sided
+
+    let wet_count: u64 = 0u64
+    let dry_count: u64 = 0u64
+    let carved_count: u64 = 0u64
+    for i in 0..patch.positions.len() {
+        let p = patch.positions[i]
+        let s = creek_sample(p.x, p.z, seed)
+        assert std.f32.abs(p.y - s.carved_height) < 1.0e-4
+        let n = patch.normals[i]
+        assert std.f32.abs(core.vec3_len(n) - 1.0) < 1.0e-3
+        assert n.y > 0.0
+
+        let (mat_id, wet_sub, bend, flutter) = core.unpack_material_wind(patch.material_wind[i])
+        assert mat_id == core.MAT_TERRAIN
+        assert wet_sub <= 15u32
+        assert bend == 0u8 && flutter == 0u8
+        if wet_sub == 15u32 { wet_count += 1u64 }
+        if wet_sub == 0u32 { dry_count += 1u64 }
+        if p.y < terrain_height(p.x, p.z, seed) - 0.20 { carved_count += 1u64 }
+    }
+    assert wet_count > 20u64
+    assert dry_count > 200u64
+    assert carved_count > 20u64
+
+    // Empty guard for non-positive patch size.
+    assert gen_terrain_patch_with_creek(0.0, 0.0, 0.0, 8u32, seed).positions.len() == 0u64
+}
+
+test "gen_creek_water_mesh emits finite upward CCW MAT_WATER ribbon that cooks via meshlet_build" {
+    let seed: u32 = 101u32
+    assert gen_creek_water_mesh(0.0, -5.0, 8u32, 4u32, seed).positions.len() == 0u64
+
+    let water = gen_creek_water_mesh(-24.0, 4.0, 32u32, 6u32, seed)
+    assert !water.two_sided
+    assert water.positions.len() == 33u64 * 7u64
+    assert water.indices.len() == 32u64 * 6u64 * 6u64
+
+    let has_deep_center = false
+    let has_zero_edge = false
+    for i in 0..water.positions.len() {
+        let p = water.positions[i]
+        let n = water.normals[i]
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+        assert std.f32.is_finite(n.x) && std.f32.is_finite(n.y) && std.f32.is_finite(n.z)
+        assert std.f32.abs(core.vec3_len(n) - 1.0) < 1.0e-4
+        assert n.y > 0.7
+
+        let (mat_id, sub, bend, flutter) = core.unpack_material_wind(water.material_wind[i])
+        assert mat_id == core.MAT_WATER && sub == 0u32 && bend == 0u8 && flutter == 0u8
+
+        let (_, g_u8, _, a_u8) = core.unpack_tint_ao(water.tint_ao[i])
+        // Downstream flow_z < 0 -> encoded byte < 128.
+        assert g_u8 < 128u8
+        if a_u8 > 50u8 { has_deep_center = true }
+        if a_u8 == 0u8 { has_zero_edge = true }
+    }
+    assert has_deep_center && has_zero_edge
+
+    // Outermost skirt vertices (ix == 0 and ix == 6) tuck 0.05 m below water_y.
+    let mid_row = 16u64 * 7u64
+    let skirt_l = water.positions[mid_row]
+    let skirt_r = water.positions[mid_row + 6u64]
+    let mid_c = water.positions[mid_row + 3u64]
+    assert std.f32.abs(skirt_l.y - (mid_c.y - 0.05)) < 1.0e-4
+    assert std.f32.abs(skirt_r.y - (mid_c.y - 0.05)) < 1.0e-4
+
+    // Every triangle must be upward-facing CCW ((p1 - p0) x (p2 - p0)).y > 0.
+    for t in 0..(water.indices.len() / 3u64) {
+        let p0 = water.positions[water.indices[t * 3u64].to_u64()]
+        let p1 = water.positions[water.indices[t * 3u64 + 1u64].to_u64()]
+        let p2 = water.positions[water.indices[t * 3u64 + 2u64].to_u64()]
+        let cross_n = core.vec3_cross(core.vec3_sub(p1, p0), core.vec3_sub(p2, p0))
+        assert cross_n.y > 0.0
+    }
+
+    // Cooks cleanly into valid meshlet clusters with MAT_WATER preserved.
+    let cooked = meshlet_build(water, 0.01, 0.2, 0u32)
+    assert cooked.clusters.len() >= 1u64
+    let cooked_tris: u32 = 0u32
+    for c_idx in 0..cooked.clusters.len() {
+        let (vc, tc) = core.unpack_cluster_counts(cooked.clusters[c_idx].counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        cooked_tris += tc
+    }
+    assert cooked_tris == (water.indices.len() / 3u64).to_u32()
+    let (v0_mat, _, _, _) = core.unpack_material_wind(cooked.vertices[0u64].material_wind)
+    assert v0_mat == core.MAT_WATER
+}

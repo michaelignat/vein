@@ -120,7 +120,8 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
         float worldRadius = cl.radius * maxScale;
 
         float minRadius = uCull.projParams.w;
-        bool visible = (minRadius <= 0.0 || worldRadius >= minRadius) &&
+        bool visible = (uCull.disableNormalCone == 0u || inst.materialId != MAT_WATER) &&
+            (minRadius <= 0.0 || worldRadius >= minRadius) &&
             frustumContainsSphere(worldCenter, worldRadius);
 
         // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise),

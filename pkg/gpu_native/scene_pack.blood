@@ -12,6 +12,7 @@ pub const GPU_ASSET_BLUE_SPRUCE: u32 = 3u32
 pub const GPU_ASSET_HERO_BLUE_SPRUCE: u32 = 12u32
 pub const GPU_ASSET_MOSSY_STUMP: u32 = 13u32
 pub const GPU_ASSET_NURSE_LOG: u32 = 14u32
+pub const GPU_ASSET_CREEK_WATER: u32 = 15u32
 const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
 // Matches Metal 3 Apple9 2D indirect mesh grid safe capacity: floor(1048575 / 1024) * 1024,
 // well within Vulkan 1.3's 4,194,304 minimum.
@@ -456,10 +457,21 @@ priv fn pack_terrain_rgba32f(terrain: geom.RawMesh) -> Vec<f32> {
     for i in 0u64..n {
         let p = terrain.positions[i]
         let nm = if i < terrain.normals.len() { terrain.normals[i] } else { core.vec3(0.0, 1.0, 0.0) }
+        let wet_sub: u32 = if i < terrain.material_wind.len() {
+            let (_, sub, _, _) = core.unpack_material_wind(terrain.material_wind[i])
+            sub
+        } else {
+            0u32
+        }
+        let scale: f32 = if wet_sub > 0u32 {
+            1.0 + 2.0 * (wet_sub.to_f32() / 15.0)
+        } else {
+            1.0
+        }
         out.push(p.y)
-        out.push(nm.x)
-        out.push(nm.y)
-        out.push(nm.z)
+        out.push(nm.x * scale)
+        out.push(nm.y * scale)
+        out.push(nm.z * scale)
     }
     out
 }
@@ -469,7 +481,7 @@ priv fn pack_terrain_rgba32f(terrain: geom.RawMesh) -> Vec<f32> {
 /// terrain height+normal field, and world-transformed 4^3 voxel GI bricks.
 pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     let (origin_x, origin_z, patch_size, grid_cells, gc_cap): (f32, f32, f32, u32, u32) = match preset {
-        .Clearing => (-80.0, -120.0, 160.0, 64u32, 65536u32)
+        .Clearing => (-80.0, -120.0, 160.0, 256u32, 65536u32)
         .Dense => (-160.0, -240.0, 320.0, 96u32, 65536u32)
         .Aerial => (-240.0, -360.0, 480.0, 96u32, 0u32)
     }
@@ -480,7 +492,11 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     let triangles: Vec<u32> = Vec.with_capacity(131072u64)
 
     // 0: Terrain patch CLOD + height/normal field matching scatter_groundcover.slang.
-    let terrain_raw = geom.gen_terrain_patch(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
+    let terrain_raw = match preset {
+        .Clearing => geom.gen_terrain_patch_with_creek(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
+        .Dense => geom.gen_terrain_patch(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
+        .Aerial => geom.gen_terrain_patch(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
+    }
     let terrain_field = pack_terrain_rgba32f(terrain_raw)
     let terrain_res = grid_cells + 1u32
     let terrain_inv_step = grid_cells.to_f32() / patch_size
@@ -686,6 +702,26 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
 
     match preset {
         .Clearing => {
+            // 15: M16 Alpine Creek water ribbon (MAT_WATER skips CSM shadows in cull_clusters.slang).
+            let water_raw = geom.gen_creek_water_mesh(-31.0, 14.0, 120u32, 14u32, GPU_FOREST_TERRAIN_SEED)
+            let water_tris = water_raw.indices.len() / 3u64
+            let water_cooked = geom.meshlet_build(water_raw, 0.0, std.f32.MAX, 0u32)
+            let range_water = append_mesh_buffers(
+                GPU_ASSET_CREEK_WATER, core.MAT_WATER, water_tris,
+                water_cooked.clusters, water_cooked.vertices, water_cooked.packed_triangles,
+                mut clusters, mut vertices, mut triangles,
+            )
+            place_instance(
+                range_water,
+                core.vec3_zero(),
+                core.quat_identity(),
+                core.vec3(1.0, 1.0, 1.0),
+                700u32,
+                mut instances,
+                mut work_items,
+                mut total_raw_triangles,
+            )
+
             // 4 Hero foreground Douglas Firs framing the sunlit clearing.
             let hero_coords: [(f32, f32, f32, f32, f32); 4] = [
                 (-13.2, -10.8, 0.40, 1.04, 1.08),
@@ -740,6 +776,9 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 if dm_x * dm_x + dm_z * dm_z < 8.0 * 8.0 {
                     continue
                 }
+                if std.f32.abs(x - geom.creek_center_x(z)) < geom.creek_half_width(z) + 2.2 {
+                    continue
+                }
                 let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
                 if n.y < 0.72 {
                     continue
@@ -762,7 +801,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             let boulders: [(f32, f32, f32, f32, f32); 4] = [
                 (-4.6, -11.2, 0.65, 1.12, 1.02),
                 (5.2, -12.4, 2.40, 1.08, 0.96),
-                (-2.0, -19.0, 4.10, 0.96, 0.90),
+                (-2.6, -19.0, 4.10, 0.96, 0.90),
                 (6.2, -18.2, 1.25, 1.18, 1.06),
             ]
             for i in 0u64..4u64 {
@@ -805,15 +844,15 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 (-6.0, -9.2, 0.30, 1.18),
                 (-3.2, -9.6, 1.85, 1.08),
                 (-0.6, -8.0, 2.75, 1.16),
-                (2.4, -9.5, 3.15, 1.14),
+                (3.2, -9.5, 3.15, 1.14),
                 (4.4, -8.2, 5.45, 1.20),
                 (6.4, -10.8, 4.50, 1.20),
                 (-7.8, -12.4, 1.15, 1.22),
                 (-4.8, -14.6, 2.25, 1.12),
-                (0.4, -13.6, 5.10, 1.05),
+                (-1.2, -13.6, 5.10, 1.05),
                 (4.8, -15.2, 0.95, 1.14),
                 (8.2, -14.2, 4.05, 1.24),
-                (-0.8, -19.8, 3.70, 1.18),
+                (-1.5, -20.2, 3.70, 1.18),
             ]
             for i in 0u64..12u64 {
                 let (x, z, yaw, s) = ferns[i]
@@ -826,7 +865,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 origin_x + 12.0, origin_z + 12.0, patch_size - 24.0,
-                8u32, 2u32, 16u32, 4u32, 3u32, 0xC1EA_7000u32,
+                8u32, 2u32, 16u32, 4u32, 3u32, 0xC1EA_7000u32, 1.3,
                 range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
@@ -873,7 +912,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 -90.0, -140.0, 180.0,
-                48u32, 16u32, 120u32, 24u32, 14u32, 0xDE15_7000u32,
+                48u32, 16u32, 120u32, 24u32, 14u32, 0xDE15_7000u32, 0.0,
                 range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
@@ -908,7 +947,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 -150.0, -240.0, 300.0,
-                64u32, 24u32, 80u32, 32u32, 20u32, 0xAE12_7000u32,
+                64u32, 24u32, 80u32, 32u32, 20u32, 0xAE12_7000u32, 0.0,
                 range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
@@ -1061,22 +1100,33 @@ priv fn scatter_prop_kind(
     scale_span: f32,
     scale_y_mul: f32,
     y_offset: f32,
+    creek_exclude_margin: f32,
     range: PackedAssetRange,
     mut instances: Vec<NativeInstanceGpu>,
     mut work_items: Vec<NativeCullWorkItem>,
     mut total_raw_triangles: u64,
 ) {
-    for i in 0u32..count {
-        let h0 = core.hash_u32(seed ^ i.wrapping_mul(mul_i))
+    let placed: u32 = 0u32
+    let attempt: u32 = 0u32
+    let max_attempts = count * 8u32
+    while placed < count && attempt < max_attempts {
+        let h0 = core.hash_u32(seed ^ attempt.wrapping_mul(mul_i))
         let h1 = core.hash_u32(h0 ^ xor_h1)
         let x = origin_x + core.hash_to_f32_01(h0) * area_size
         let z = origin_z + core.hash_to_f32_01(h1) * area_size
+        attempt += 1u32
+        if creek_exclude_margin > 0.0
+            && std.f32.abs(x - geom.creek_center_x(z)) < geom.creek_half_width(z) + creek_exclude_margin
+        {
+            continue
+        }
         let yaw = core.hash_to_f32_01(h0 ^ xor_yaw) * std.f32.TAU
         let s = scale_base + core.hash_to_f32_01(h1 ^ xor_scale) * scale_span
         let _ = place_on_terrain(
             range, terrain_field, terrain_meta, x, z, yaw, s, s * scale_y_mul, y_offset, h0,
             mut instances, mut work_items, mut total_raw_triangles,
         )
+        placed += 1u32
     }
 }
 
@@ -1092,6 +1142,7 @@ priv fn scatter_floor_props(
     stumps: u32,
     nurse_logs: u32,
     seed: u32,
+    creek_exclude_margin: f32,
     range_boulder: PackedAssetRange,
     range_log: PackedAssetRange,
     range_fern: PackedAssetRange,
@@ -1101,34 +1152,39 @@ priv fn scatter_floor_props(
     mut work_items: Vec<NativeCullWorkItem>,
     mut total_raw_triangles: u64,
 ) {
+    let log_creek_margin = if creek_exclude_margin > 0.0 {
+        std.f32.max(creek_exclude_margin, 2.6)
+    } else {
+        0.0
+    }
     scatter_prop_kind(
         terrain_field, terrain_meta, origin_x, origin_z, area_size,
         boulders, seed, 73856093u32, 0x9E37_79B9u32, 0x1234u32, 0x5678u32,
-        0.78, 0.56, 0.92, -0.10, range_boulder,
+        0.78, 0.56, 0.92, -0.10, creek_exclude_margin, range_boulder,
         mut instances, mut work_items, mut total_raw_triangles,
     )
     scatter_prop_kind(
         terrain_field, terrain_meta, origin_x, origin_z, area_size,
         logs, seed + 0x1000u32, 19349663u32, 0x85EB_CA6Bu32, 0x2222u32, 0x3333u32,
-        0.85, 0.35, 1.0, -0.02, range_log,
+        0.85, 0.35, 1.0, -0.02, log_creek_margin, range_log,
         mut instances, mut work_items, mut total_raw_triangles,
     )
     scatter_prop_kind(
         terrain_field, terrain_meta, origin_x, origin_z, area_size,
         ferns, seed + 0x2000u32, 83492791u32, 0xC2B2_AE35u32, 0x4444u32, 0x5555u32,
-        0.85, 0.45, 0.95, -0.04, range_fern,
+        0.85, 0.45, 0.95, -0.04, creek_exclude_margin, range_fern,
         mut instances, mut work_items, mut total_raw_triangles,
     )
     scatter_prop_kind(
         terrain_field, terrain_meta, origin_x, origin_z, area_size,
         stumps, seed + 0x3000u32, 49979687u32, 0x7F4A_7C15u32, 0x6666u32, 0x7777u32,
-        0.86, 0.34, 0.98, -0.04, range_stump,
+        0.86, 0.34, 0.98, -0.04, creek_exclude_margin, range_stump,
         mut instances, mut work_items, mut total_raw_triangles,
     )
     scatter_prop_kind(
         terrain_field, terrain_meta, origin_x, origin_z, area_size,
         nurse_logs, seed + 0x4000u32, 67867967u32, 0x517C_C1B7u32, 0x8888u32, 0x9999u32,
-        0.88, 0.30, 1.0, -0.02, range_nurse_log,
+        0.88, 0.30, 1.0, -0.02, log_creek_margin, range_nurse_log,
         mut instances, mut work_items, mut total_raw_triangles,
     )
 }

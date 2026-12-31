@@ -16,6 +16,7 @@ public static const uint MAT_ROCK = 3u;
 public static const uint MAT_MOSS = 4u;
 public static const uint MAT_FERN = 5u;
 public static const uint MAT_CHARACTER = 6u;
+public static const uint MAT_WATER = 7u;
 
 // 48 bytes
 public struct InstanceGpu {
@@ -411,13 +412,13 @@ public uint voxelAttrIndex(VoxelBrickHeader b, uint bit) {
     return b.attributeOffset + countbits(b.occupancyLo) + countbits(b.occupancyHi & hiMask);
 }
 
-// Single-scattering physical sky (Rayleigh + Mie + Ozone) + solar disk.
+// Single-scattering physical sky (Rayleigh + Mie + Ozone) + optional solar disk.
 // Optical depth coefficients:
 //   Rayleigh r = (0.046, 0.108, 0.265)
 //   Mie      b = 0.024 (Henyey-Greenstein g = 0.76)
 //   Ozone    o = (0.003, 0.009, 0.0004)
 //   Air mass m(v) = 1 / sqrt(max(v.y, 0)^2 + 0.0016)
-public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensity) {
+float3 evaluatePhysicalSkyCore(float3 rayDir, float3 sunDir, float sunIntensity, bool includeSunDisk) {
     float rayLenSq = dot(rayDir, rayDir);
     float3 v = (rayLenSq > 1e-10) ? (rayDir * rsqrt(rayLenSq)) : float3(0.0, 1.0, 0.0);
     float sunLenSq = dot(sunDir, sunDir);
@@ -460,9 +461,12 @@ public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensi
     float3 tsHalf = exp(-min(tauS * 0.5, float3(80.0, 80.0, 80.0)));
     float3 multiScatter = (1.0 - tv) * tsHalf * float3(0.06, 0.09, 0.14) * max(sunIntensity, 0.0) * sunVis;
 
-    float horizonMask = smoothstep(-0.02, 0.02, v.y);
-    float diskMask = smoothstep(0.9994, 0.99985, cosTheta) * horizonMask * sunVis;
-    float3 solarDisk = diskMask * tv * float3(1.0, 0.96, 0.90) * max(sunIntensity, 0.0) * 12.0;
+    float3 solarDisk = float3(0.0, 0.0, 0.0);
+    if (includeSunDisk) {
+        float horizonMask = smoothstep(-0.02, 0.02, v.y);
+        float diskMask = smoothstep(0.9994, 0.99985, cosTheta) * horizonMask * sunVis;
+        solarDisk = diskMask * tv * float3(1.0, 0.96, 0.90) * max(sunIntensity, 0.0) * 12.0;
+    }
 
     float3 sky = inscatter + multiScatter + solarDisk;
     if (v.y < 0.0) {
@@ -470,6 +474,14 @@ public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensi
         sky = lerp(sky, sky * float3(0.45, 0.48, 0.42), below);
     }
     return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensity) {
+    return evaluatePhysicalSkyCore(rayDir, sunDir, sunIntensity, true);
+}
+
+public float3 evaluatePhysicalSkyNoSunDisk(float3 rayDir, float3 sunDir, float sunIntensity) {
+    return evaluatePhysicalSkyCore(rayDir, sunDir, sunIntensity, false);
 }
 
 // 37-degree 2D rotation for anti-tiling and organic multi-octave noise.
