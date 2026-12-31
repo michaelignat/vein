@@ -3459,11 +3459,8 @@ int32_t vein_gpu_render_headless(
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
         for (uint32_t c = 0u; c < VEIN_CSM_CASCADE_COUNT; ++c) {
-            VeinCullUniforms csm_cull_u = cull_u;
-            memcpy(csm_cull_u.frustum_planes, csm.frustum_planes[c], sizeof(csm_cull_u.frustum_planes));
-            csm_cull_u.work_item_count = csm_work_count;
-            csm_cull_u.enable_hiz = 0u;
-            csm_cull_u.disable_normal_cone = 1u;
+            VeinCullUniforms csm_cull_u;
+            vein_fill_csm_cull_uniforms(&csm_cull_u, &cull_u, &csm, c, csm_work_count);
 
             VeinViewUniforms csm_view_u = view_u;
             memcpy(csm_view_u.view_proj, csm.light_vp[c], sizeof(csm_view_u.view_proj));

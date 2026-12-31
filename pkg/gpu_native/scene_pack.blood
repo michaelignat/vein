@@ -7,6 +7,8 @@ namespace gpu_native
 
 pub const GPU_FOREST_TERRAIN_SEED: u32 = 101u32
 pub const GPU_ASSET_HERO_DOUGLAS_FIR: u32 = 1u32
+pub const GPU_ASSET_DOUGLAS_FIR: u32 = 2u32
+pub const GPU_ASSET_BLUE_SPRUCE: u32 = 3u32
 pub const GPU_ASSET_HERO_BLUE_SPRUCE: u32 = 12u32
 pub const GPU_ASSET_MOSSY_STUMP: u32 = 13u32
 pub const GPU_ASSET_NURSE_LOG: u32 = 14u32
@@ -189,7 +191,7 @@ priv fn sample_terrain_patch_height(
     let cells_f = (meta.res - 1u32).to_f32()
     let gx_f = (x - meta.origin_x) * meta.inv_step
     let gz_f = (z - meta.origin_z) * meta.inv_step
-    if gx_f < 0.0 || gz_f < 0.0 || gx_f > cells_f || gz_f > cells_f {
+    if !(gx_f >= 0.0 && gz_f >= 0.0 && gx_f <= cells_f && gz_f <= cells_f) {
         return geom.terrain_height(x, z, GPU_FOREST_TERRAIN_SEED)
     }
     let max_cell = (meta.res - 2u32).to_u64()
@@ -418,7 +420,7 @@ priv fn preset_camera_eye(preset: GpuForestPreset, terrain_seed: u32) -> core.Ve
         .Dense => {
             let ex: f32 = 0.0
             let ez: f32 = 10.0
-            core.vec3(ex, geom.terrain_height(ex, ez, terrain_seed) + 2.8, ez)
+            core.vec3(ex, geom.terrain_height(ex, ez, terrain_seed) + 3.1, ez)
         }
         .Aerial => {
             let ex: f32 = 0.0
@@ -438,7 +440,7 @@ priv fn preset_camera_target(preset: GpuForestPreset, terrain_seed: u32) -> core
         .Dense => {
             let tx: f32 = 0.0
             let tz: f32 = -50.0
-            core.vec3(tx, geom.terrain_height(tx, tz, terrain_seed) + 6.0, tz)
+            core.vec3(tx, geom.terrain_height(tx, tz, terrain_seed) + 6.5, tz)
         }
         .Aerial => {
             let tx: f32 = 0.0
@@ -502,7 +504,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     let hero_vox = geom.voxelize_mesh_to_bricks(hero_raw, 0.65)
     let hero_dag = geom.clod_build(hero_raw, 5u32)
     let range_hero = append_mesh_buffers(
-        1u32, core.MAT_FOLIAGE, hero_tris,
+        GPU_ASSET_HERO_DOUGLAS_FIR, core.MAT_FOLIAGE, hero_tris,
         hero_dag.clusters, hero_dag.vertices, hero_dag.packed_triangles,
         mut clusters, mut vertices, mut triangles,
     )
@@ -512,7 +514,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     let fir_vox = geom.voxelize_mesh_to_bricks(fir_raw, 0.65)
     let fir_dag = geom.clod_build(fir_raw, 5u32)
     let range_fir = append_mesh_buffers(
-        2u32, core.MAT_FOLIAGE, fir_tris,
+        GPU_ASSET_DOUGLAS_FIR, core.MAT_FOLIAGE, fir_tris,
         fir_dag.clusters, fir_dag.vertices, fir_dag.packed_triangles,
         mut clusters, mut vertices, mut triangles,
     )
@@ -522,7 +524,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     let spruce_vox = geom.voxelize_mesh_to_bricks(spruce_raw, 0.65)
     let spruce_dag = geom.clod_build(spruce_raw, 5u32)
     let range_spruce = append_mesh_buffers(
-        3u32, core.MAT_FOLIAGE, spruce_tris,
+        GPU_ASSET_BLUE_SPRUCE, core.MAT_FOLIAGE, spruce_tris,
         spruce_dag.clusters, spruce_dag.vertices, spruce_dag.packed_triangles,
         mut clusters, mut vertices, mut triangles,
     )
@@ -727,14 +729,14 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 let z = origin_z + 5.0 + core.hash_to_f32_01(h1) * (patch_size - 10.0)
                 attempt += 1u32
 
-                // Keep the sunlit clearing around (0, -14) and camera around (0.6, 4.8) open.
+                // Keep the sunlit clearing around (0, -14) and camera around (eye.x, eye.z) open.
                 let dc_x = x - 0.0
                 let dc_z = z - (-14.0)
                 if dc_x * dc_x + dc_z * dc_z < 10.5 * 10.5 {
                     continue
                 }
-                let dm_x = x - 0.6
-                let dm_z = z - 4.8
+                let dm_x = x - eye.x
+                let dm_z = z - eye.z
                 if dm_x * dm_x + dm_z * dm_z < 8.0 * 8.0 {
                     continue
                 }
@@ -864,7 +866,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_conifer_grid(
                 terrain_field, terrain_meta,
                 origin_x + 4.0, origin_z + 4.0, patch_size - 8.0,
-                50u32, 0.965, 0.0, 10.0, 4.8, 0.70, 0xDE15_E001u32,
+                50u32, 0.965, eye.x, eye.z, 9.0, 5.5, -24.0, 0.70, 0xDE15_E001u32,
                 eye, range_fir, range_spruce,
                 mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
             )
@@ -899,7 +901,7 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             scatter_conifer_grid(
                 terrain_field, terrain_meta,
                 origin_x + 6.0, origin_z + 6.0, patch_size - 12.0,
-                68u32, 0.975, 0.0, 60.0, 6.0, 0.66, 0xAE12_F001u32,
+                68u32, 0.975, eye.x, eye.z, 6.0, 0.0, 0.0, 0.66, 0xAE12_F001u32,
                 eye, range_fir, range_spruce,
                 mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
             )
@@ -973,6 +975,8 @@ priv fn scatter_conifer_grid(
     cam_x: f32,
     cam_z: f32,
     cam_clear_r: f32,
+    trail_half_w: f32,
+    trail_z_min: f32,
     min_normal_y: f32,
     seed: u32,
     eye: core.Vec3,
@@ -983,6 +987,9 @@ priv fn scatter_conifer_grid(
     mut tree_voxels: Vec<TreeVoxelPlacement>,
     mut total_raw_triangles: u64,
 ) {
+    if grid_side == 0u32 {
+        return
+    }
     let cell = area_size / grid_side.to_f32()
     let clear_r_sq = cam_clear_r * cam_clear_r
 
@@ -1000,6 +1007,9 @@ priv fn scatter_conifer_grid(
             let dx = x - cam_x
             let dz = z - cam_z
             if dx * dx + dz * dz < clear_r_sq {
+                continue
+            }
+            if trail_half_w > 0.0 && z <= cam_z && z >= trail_z_min && std.f32.abs(x - cam_x) < trail_half_w {
                 continue
             }
             let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
@@ -1149,7 +1159,7 @@ pub fn gpu_forest_camera(
     let target = preset_camera_target(preset, GPU_FOREST_TERRAIN_SEED)
     let (fov_y, near_plane, ground_y): (f32, f32, f32) = match preset {
         .Clearing => (0.78, 0.25, geom.terrain_height(0.0, -24.0, GPU_FOREST_TERRAIN_SEED) - 6.8)
-        .Dense => (0.96, 0.25, geom.terrain_height(0.0, -40.0, GPU_FOREST_TERRAIN_SEED) - 7.5)
+        .Dense => (0.90, 0.25, geom.terrain_height(0.0, -40.0, GPU_FOREST_TERRAIN_SEED) - 7.5)
         .Aerial => (0.88, 0.50, geom.terrain_height(0.0, -120.0, GPU_FOREST_TERRAIN_SEED) - 8.0)
     }
 

@@ -25,7 +25,7 @@ pub fn sim_cull_clusters(
     mut out_visible: Vec<VisibleCluster>,
 ) -> u32 {
     out_visible.clear()
-    let safe_lod_scale = std.f32.max(lod_scale, 1.0e-4)
+    let safe_lod_scale = if lod_scale > 1.0e-4 { lod_scale } else { 1.0e-4 }
     let n_inst = instances.len()
     let n_cl = clusters.len()
 
@@ -41,6 +41,7 @@ pub fn sim_cull_clusters(
 
         let q = core.unpack_quat_snorm16(inst.rot_xy, inst.rot_zw)
         let scale = core.vec3(inst.scale_x, inst.scale_y, inst.scale_z)
+        let inst_pos = core.vec3(inst.pos_x, inst.pos_y, inst.pos_z)
         let scaled_center = core.vec3(
             cl.center_x * scale.x,
             cl.center_y * scale.y,
@@ -48,7 +49,7 @@ pub fn sim_cull_clusters(
         )
         let world_center = core.vec3_add(
             core.quat_rotate_vec3(q, scaled_center),
-            core.vec3(inst.pos_x, inst.pos_y, inst.pos_z),
+            inst_pos,
         )
         let max_scale = core.max_abs_scale(scale)
         let min_scale = core.min_abs_scale(scale)
@@ -79,12 +80,16 @@ pub fn sim_cull_clusters(
             }
         }
 
-        // CLOD DAG cut test: render iff scaledLodError <= threshold < scaledParentError.
-        let dist_to_cam = std.f32.max(core.vec3_len(core.vec3_sub(world_center, camera_pos)) - world_radius, 0.1)
+        // Instance-consistent CLOD DAG cut test matching shaders/cull_clusters.slang:
+        // evaluate against inst_pos so every cluster in an instance sees one threshold,
+        // and guard FLT_MAX parent_error against fast-math overflow.
+        let raw_dist = core.vec3_len(core.vec3_sub(inst_pos, camera_pos))
+        let dist_to_cam = if raw_dist > 0.1 { raw_dist } else { 0.1 }
         let threshold = dist_to_cam / safe_lod_scale
-        let scaled_lod_err = cl.lod_error * max_scale
-        let scaled_parent_err = cl.parent_error * max_scale
-        if !(scaled_lod_err <= threshold && threshold < scaled_parent_err) {
+        let safe_max_scale = if max_scale > 1.0e-6 { max_scale } else { 1.0e-6 }
+        let unscaled_threshold = threshold / safe_max_scale
+        let below_parent = cl.parent_error >= 1.0e30 || unscaled_threshold < cl.parent_error
+        if !(cl.lod_error <= unscaled_threshold && below_parent) {
             continue
         }
 

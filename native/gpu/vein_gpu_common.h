@@ -46,6 +46,7 @@ typedef struct VeinCsmCascades {
     float frustum_planes[VEIN_CSM_CASCADE_COUNT][24]; // 6 inward-facing unit planes per cascade
     float cascade_splits[4];                          // xyz = 20, 90, 400; w = enableCSM (0 or 1)
     float texel_depth_scale[4];                       // xyz = texelWorld / depthRange; w = shadowMapSize
+    float texel_world[VEIN_CSM_CASCADE_COUNT];        // world-space shadow texel size per cascade
 } VeinCsmCascades;
 
 static inline uint32_t vein_div_ceil_u32(uint32_t a, uint32_t b) {
@@ -294,6 +295,7 @@ static inline void vein_fill_cull_uniforms(
     memcpy(out->frustum_planes, camera->frustum_planes, sizeof(out->frustum_planes));
     memcpy(out->camera_pos_and_lod_scale, camera->camera_pos_and_lod_scale, sizeof(out->camera_pos_and_lod_scale));
     memcpy(out->proj_params, camera->proj_params, sizeof(out->proj_params));
+    out->proj_params[3] = 0.0f;
     out->work_item_count = work_item_count;
     out->max_visible_clusters = max_visible_clusters;
     out->hiz_width = hiz_width;
@@ -565,6 +567,7 @@ static inline void vein_compute_csm_cascades(
         fp[20] = -light_z[0]; fp[21] = -light_z[1]; fp[22] = -light_z[2]; fp[23] =  z_max_light;
 
         out->texel_depth_scale[c] = texel_world / depth_range;
+        out->texel_world[c] = texel_world;
     }
 }
 
@@ -575,6 +578,34 @@ static inline void vein_apply_csm_to_shade_uniforms(
     memcpy(out->light_vp, csm->light_vp, sizeof(out->light_vp));
     memcpy(out->cascade_splits, csm->cascade_splits, sizeof(out->cascade_splits));
     memcpy(out->cascade_texel_depth_scale, csm->texel_depth_scale, sizeof(out->cascade_texel_depth_scale));
+}
+
+static inline void vein_fill_csm_cull_uniforms(
+    VeinCullUniforms *out,
+    const VeinCullUniforms *main_cull,
+    const VeinCsmCascades *csm,
+    uint32_t cascade_idx,
+    uint32_t csm_work_count
+) {
+    *out = *main_cull;
+    const uint32_t ci = (cascade_idx < VEIN_CSM_CASCADE_COUNT) ? cascade_idx : (VEIN_CSM_CASCADE_COUNT - 1u);
+    memcpy(out->frustum_planes, csm->frustum_planes[ci], sizeof(out->frustum_planes));
+    out->work_item_count = csm_work_count;
+    out->enable_hiz = 0u;
+    out->disable_normal_cone = 1u;
+
+    const float texel_world = fmaxf(0.0f, csm->texel_world[ci]);
+
+    if (ci == 0u) {
+        out->proj_params[0] = 0.0f;
+        out->proj_params[3] = 0.0f;
+    } else if (ci == 1u) {
+        out->proj_params[0] = 0.50f * texel_world;
+        out->proj_params[3] = 0.50f * texel_world;
+    } else {
+        out->proj_params[0] = 0.75f * texel_world;
+        out->proj_params[3] = 0.75f * texel_world;
+    }
 }
 
 static inline int32_t vein_validate_pbr_texture_upload(

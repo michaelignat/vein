@@ -271,6 +271,67 @@ int main(int argc, char **argv) {
     assert(shade_u.cascade_splits[3] == 1.0f);
     assert(memcmp(shade_u.light_vp, csm.light_vp, sizeof(csm.light_vp)) == 0);
 
+    // M14 CSM texel-aware LOD floor & sub-texel shadow radius cull uniform tests.
+    {
+        VeinCamera csm_cam = default_cam;
+        csm_cam.camera_pos_and_lod_scale[3] = 950.0f;
+        csm_cam.proj_params[3] = 42.0f; // Must be zeroed by vein_fill_cull_uniforms on main pass.
+
+        VeinCullUniforms main_cull;
+        vein_fill_cull_uniforms(&main_cull, &csm_cam, 1234u, 4096u, 640u, 360u, 10u, 1u, 0u);
+        assert(main_cull.proj_params[0] == csm_cam.proj_params[0]);
+        assert(main_cull.proj_params[3] == 0.0f);
+        assert(main_cull.enable_hiz == 1u);
+        assert(main_cull.disable_normal_cone == 0u);
+
+        const float map_size = csm.texel_depth_scale[3];
+        for (uint32_t c = 0u; c < VEIN_CSM_CASCADE_COUNT; ++c) {
+            const float *fp = csm.frustum_planes[c];
+            const float expected_texel = (fp[3] + fp[7]) / map_size;
+            assert(csm.texel_world[c] > 0.0f);
+            assert(fabsf(csm.texel_world[c] - expected_texel) < 1e-5f);
+        }
+        const float texel_c1 = csm.texel_world[1];
+        const float texel_c2 = csm.texel_world[2];
+        assert(texel_c1 > csm.texel_world[0] && texel_c2 > texel_c1);
+
+        VeinCullUniforms c0_u, c1_u, c2_u, c5_u;
+        vein_fill_csm_cull_uniforms(&c0_u, &main_cull, &csm, 0u, 777u);
+        vein_fill_csm_cull_uniforms(&c1_u, &main_cull, &csm, 1u, 777u);
+        vein_fill_csm_cull_uniforms(&c2_u, &main_cull, &csm, 2u, 777u);
+        vein_fill_csm_cull_uniforms(&c5_u, &main_cull, &csm, 5u, 777u);
+
+        // Cascade 0: exact LOD0 parity (zero floor, zero min shadow radius).
+        assert(c0_u.proj_params[0] == 0.0f);
+        assert(c0_u.proj_params[3] == 0.0f);
+        assert(c0_u.enable_hiz == 0u);
+        assert(c0_u.disable_normal_cone == 1u);
+        assert(c0_u.work_item_count == 777u);
+        assert(memcmp(c0_u.camera_pos_and_lod_scale, main_cull.camera_pos_and_lod_scale, sizeof(c0_u.camera_pos_and_lod_scale)) == 0);
+        assert(memcmp(c0_u.frustum_planes, csm.frustum_planes[0], sizeof(c0_u.frustum_planes)) == 0);
+
+        // Cascade 1: 0.50 * texel_world_c1 for both LOD error floor and min shadow caster radius.
+        assert(c1_u.proj_params[0] > 0.0f && fabsf(c1_u.proj_params[0] - 0.50f * texel_c1) < 1e-6f);
+        assert(c1_u.proj_params[3] > 0.0f && fabsf(c1_u.proj_params[3] - 0.50f * texel_c1) < 1e-6f);
+        assert(c1_u.enable_hiz == 0u && c1_u.disable_normal_cone == 1u && c1_u.work_item_count == 777u);
+        assert(memcmp(c1_u.camera_pos_and_lod_scale, main_cull.camera_pos_and_lod_scale, sizeof(c1_u.camera_pos_and_lod_scale)) == 0);
+        assert(memcmp(c1_u.frustum_planes, csm.frustum_planes[1], sizeof(c1_u.frustum_planes)) == 0);
+
+        // Cascade 2: 0.75 * texel_world_c2 > C1 for both LOD error floor and min shadow caster radius.
+        assert(c2_u.proj_params[0] > c1_u.proj_params[0] && fabsf(c2_u.proj_params[0] - 0.75f * texel_c2) < 1e-6f);
+        assert(c2_u.proj_params[3] > c1_u.proj_params[3] && fabsf(c2_u.proj_params[3] - 0.75f * texel_c2) < 1e-6f);
+        assert(c2_u.enable_hiz == 0u && c2_u.disable_normal_cone == 1u && c2_u.work_item_count == 777u);
+        assert(memcmp(c2_u.camera_pos_and_lod_scale, main_cull.camera_pos_and_lod_scale, sizeof(c2_u.camera_pos_and_lod_scale)) == 0);
+        assert(memcmp(c2_u.frustum_planes, csm.frustum_planes[2], sizeof(c2_u.frustum_planes)) == 0);
+
+        // Out-of-range cascade index (5u) clamps cleanly to cascade 2.
+        assert(c5_u.proj_params[0] == c2_u.proj_params[0]);
+        assert(c5_u.proj_params[3] == c2_u.proj_params[3]);
+        assert(c5_u.enable_hiz == 0u && c5_u.disable_normal_cone == 1u && c5_u.work_item_count == 777u);
+        assert(memcmp(c5_u.frustum_planes, csm.frustum_planes[2], sizeof(c5_u.frustum_planes)) == 0);
+        assert(memcmp(&c5_u, &c2_u, sizeof(c2_u)) == 0);
+    }
+
     // Fallback neutral PBR texel check (linear modulation * 0.5 => 128/255).
     uint8_t fb_albedo[VEIN_PBR_LAYER_COUNT][4];
     uint8_t fb_normal[VEIN_PBR_LAYER_COUNT][4];

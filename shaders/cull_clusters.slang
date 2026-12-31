@@ -4,7 +4,7 @@ struct CullUniforms {
     column_major float4x4 view;
     float4 frustumPlanes[6];
     float4 cameraPosAndLodScale; // xyz = camera world pos, w = pixelsPerUnit / maxErrorPx
-    float4 projParams;           // x = proj[0][0], y = proj[1][1], z = nearPlane, w = 0
+    float4 projParams;           // x = proj[0][0] (or CSM world error floor when enableHiZ==0 && disableNormalCone!=0), y = proj[1][1], z = nearPlane, w = minShadowRadius
     uint workItemCount;
     uint maxVisibleClusters;
     uint hizWidth;
@@ -119,7 +119,9 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
         float minScale = min(absScale.x, min(absScale.y, absScale.z));
         float worldRadius = cl.radius * maxScale;
 
-        bool visible = frustumContainsSphere(worldCenter, worldRadius);
+        float minRadius = uCull.projParams.w;
+        bool visible = (minRadius <= 0.0 || worldRadius >= minRadius) &&
+            frustumContainsSphere(worldCenter, worldRadius);
 
         // Normal cone backface cull: only valid for uniform positive scale (conservative otherwise),
         // and disabled during shadow cascade passes where back-facing-to-camera clusters still cast shadows.
@@ -139,13 +141,20 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        // Projected CLOD DAG cut test using shared group sphere stamped onto ClusterHeader.
-        if (visible) {
-            float distToCam = max(length(worldCenter - uCull.cameraPosAndLodScale.xyz) - worldRadius, 0.1);
+        // Instance-consistent CLOD DAG cut: every cluster in an instance evaluates the exact
+        // same threshold so parent/child intervals [lodError, parentError) partition [0, +inf)
+        // with zero holes and zero overlaps while ClusterHeader spheres stay tight for Hi-Z/frustum.
+        if (visible && (cl.lodError > 0.0 || cl.parentError < 1e30)) {
+            float3 instPos = float3(inst.posX, inst.posY, inst.posZ);
+            float distToCam = max(length(instPos - uCull.cameraPosAndLodScale.xyz), 0.1);
             float threshold = distToCam / max(uCull.cameraPosAndLodScale.w, 1e-4);
-            float scaledLodErr = cl.lodError * maxScale;
-            float scaledParentErr = cl.parentError * maxScale;
-            if (!(scaledLodErr <= threshold && threshold < scaledParentErr)) {
+            if (uCull.enableHiZ == 0u && uCull.disableNormalCone != 0u && uCull.projParams.x > 0.0) {
+                threshold = max(threshold, uCull.projParams.x);
+            }
+            float unscaledThreshold = threshold / max(maxScale, 1e-6);
+            bool passLo = (cl.lodError <= unscaledThreshold);
+            bool passHi = (cl.parentError >= 1e30) || (unscaledThreshold < cl.parentError);
+            if (!(passLo && passHi)) {
                 visible = false;
             }
         }

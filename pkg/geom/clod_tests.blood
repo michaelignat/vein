@@ -30,17 +30,33 @@ test "clod DAG builds monotonic shared-bound hierarchy and selects crack-free cu
         assert tc > 0 && tc <= core.MESHLET_MAX_TRIS
     }
 
-    // All children in each non-root group share identical transition bounds & parent_error.
+    // Every non-root group stores its enclosing group sphere on `dag.groups[g_idx]` and stamps
+    // matching `parent_error` onto its children while preserving tight per-cluster spheres.
+    let saw_tighter_child = false
     for g_idx in 0..(dag.groups.len() - 1) {
         let g = dag.groups[g_idx]
+        let g_center = core.vec3(g.center_x, g.center_y, g.center_z)
+        assert g.radius > 0.0
         for k in 0..g.cluster_count.to_u64() {
             let cid = dag.cluster_refs[g.first_cluster_ref.to_u64() + k]
             let ch = dag.clusters[cid.to_u64()]
-            assert ch.center_x == g.center_x && ch.center_y == g.center_y && ch.center_z == g.center_z
-            assert ch.radius == g.radius
+            assert ch.group_id == g_idx.to_u32()
             assert ch.parent_error == g.parent_error
+            assert ch.radius > 0.0
+            if g.cluster_count > 1u32 && ch.radius < g.radius - 1.0e-3 {
+                saw_tighter_child = true
+            }
+            let (vc, _) = core.unpack_cluster_counts(ch.counts)
+            let ch_center = core.vec3(ch.center_x, ch.center_y, ch.center_z)
+            for vi in 0..vc.to_u64() {
+                let v = dag.vertices[ch.vertex_offset.to_u64() + vi]
+                let vp = core.vec3(v.px, v.py, v.pz)
+                assert core.vec3_len(core.vec3_sub(vp, ch_center)) <= ch.radius + 1.0e-3
+                assert core.vec3_len(core.vec3_sub(vp, g_center)) <= g.radius + 1.0e-3
+            }
         }
     }
+    assert saw_tighter_child
 
     let cut: Vec<u32> = Vec.with_capacity(dag.clusters.len())
     let near_n = clod_cut_zero_alloc(dag, core.vec3(0.0, 4.0, 1.0), 400.0, mut cut)
@@ -56,4 +72,140 @@ test "clod DAG builds monotonic shared-bound hierarchy and selects crack-free cu
     assert near_tris >= mid_tris
     assert mid_tris >= far_tris
     assert far_tris < near_tris
+}
+
+test "clod_build produces smooth multi-level foliage transitions at 1440p and preserves solid monotonicity" {
+    let fir = gen_douglas_fir(42u32)
+    assert fir.two_sided
+    let fir_dag = clod_build(fir, 5u32)
+    assert fir_dag.level_count >= 3u32
+
+    let lod0_count: u32 = 0u32
+    for i in 0u64..fir_dag.clusters.len() {
+        let ch = fir_dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        if ch.lod_error == 0.0 {
+            lod0_count += 1u32
+        }
+    }
+    assert lod0_count > 0u32
+
+    let cut: Vec<u32> = Vec.with_capacity(fir_dag.clusters.len())
+    let cx = fir_dag.bounds.cx
+    let cy = fir_dag.bounds.cy
+    let cz = fir_dag.bounds.cz
+
+    let n20 = clod_cut_zero_alloc(fir_dag, core.vec3(cx, cy, cz + 20.0), 1000.0, mut cut)
+    let t20 = sum_cut_triangles(fir_dag, cut)
+    assert n20 == lod0_count
+    for i in 0u64..cut.len() {
+        assert fir_dag.clusters[cut[i].to_u64()].lod_error == 0.0
+    }
+
+    let n65 = clod_cut_zero_alloc(fir_dag, core.vec3(cx, cy, cz + 65.0), 1000.0, mut cut)
+    let t65 = sum_cut_triangles(fir_dag, cut)
+
+    let n150 = clod_cut_zero_alloc(fir_dag, core.vec3(cx, cy, cz + 150.0), 1000.0, mut cut)
+    let t150 = sum_cut_triangles(fir_dag, cut)
+
+    let n320 = clod_cut_zero_alloc(fir_dag, core.vec3(cx, cy, cz + 320.0), 1000.0, mut cut)
+    let t320 = sum_cut_triangles(fir_dag, cut)
+
+    assert n20 > n65 && n65 > n150 && n150 > n320 && n320 > 0u32
+    assert t20 > t65 && t65 > t150 && t150 > t320 && t320 > 0u32
+    assert n320 * 4u32 < n20
+
+    // Solid mesh (two_sided == false) keeps locked seams, strict monotonicity, and monotonically reducing cuts.
+    let boulder = gen_mossy_boulder(123u32, 1.4)
+    assert !boulder.two_sided
+    let b_dag = clod_build(boulder, 5u32)
+    assert b_dag.level_count >= 2u32
+    for i in 0u64..b_dag.clusters.len() {
+        let ch = b_dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+    }
+
+    let b_cut: Vec<u32> = Vec.with_capacity(b_dag.clusters.len())
+    let bcx = b_dag.bounds.cx
+    let bcy = b_dag.bounds.cy
+    let bcz = b_dag.bounds.cz
+    let bn_near = clod_cut_zero_alloc(b_dag, core.vec3(bcx, bcy, bcz + 5.0), 1000.0, mut b_cut)
+    let bt_near = sum_cut_triangles(b_dag, b_cut)
+    let bn_mid = clod_cut_zero_alloc(b_dag, core.vec3(bcx, bcy, bcz + 120.0), 1000.0, mut b_cut)
+    let bt_mid = sum_cut_triangles(b_dag, b_cut)
+    let bn_far = clod_cut_zero_alloc(b_dag, core.vec3(bcx, bcy, bcz + 2000.0), 1000.0, mut b_cut)
+    let bt_far = sum_cut_triangles(b_dag, b_cut)
+    assert bn_near >= bn_mid && bn_mid >= bn_far && bn_far > 0u32
+    assert bt_near >= bt_mid && bt_mid >= bt_far && bt_far > 0u32
+    assert bt_far < bt_near
+}
+
+test "clod_select_cut forms an exact cover along every root-to-leaf DAG path across 40 distances" {
+    let fir_dag = clod_build(gen_douglas_fir(42u32), 5u32)
+    let boulder_dag = clod_build(gen_mossy_boulder(123u32, 1.4), 5u32)
+
+    assert_exact_cover_sweep(fir_dag, 1000.0)
+    assert_exact_cover_sweep(boulder_dag, 1000.0)
+}
+
+priv fn assert_exact_cover_sweep(dag: ClodAsset, lod_scale: f32) {
+    let n_cl = dag.clusters.len()
+    let cut: Vec<u32> = Vec.with_capacity(n_cl)
+    let selected: Vec<u32> = Vec.filled(n_cl, 0u32)
+    let min_path: Vec<u32> = Vec.filled(n_cl, 0u32)
+    let max_path: Vec<u32> = Vec.filled(n_cl, 0u32)
+    let root_group = dag.groups[dag.root_group_id.to_u64()]
+    assert root_group.cluster_count > 0u32
+
+    for step in 0u32..40u32 {
+        // Dense logarithmic-like sweep covering 5m..500m plus extreme distances.
+        let t = step.to_f32() / 39.0
+        let dist = 5.0 * std.f32.pow(100.0, t)
+        let n_sel = clod_cut_zero_alloc(dag, core.vec3(0.0, 2.0, dist), lod_scale, mut cut)
+        assert n_sel > 0u32
+
+        for i in 0u64..n_cl {
+            selected[i] = 0u32
+            min_path[i] = 0u32
+            max_path[i] = 0u32
+        }
+        for i in 0u64..cut.len() {
+            let cid = cut[i].to_u64()
+            assert cid < n_cl
+            assert selected[cid] == 0u32
+            selected[cid] = 1u32
+        }
+
+        // Clusters are appended bottom-up (LOD0 leaves first), so a single pass computes the
+        // exact min/max selected-cluster count over all paths from each node down to every leaf.
+        for cid in 0u64..n_cl {
+            let ch = dag.clusters[cid]
+            let s = selected[cid]
+            if ch.lod_error == 0.0 {
+                min_path[cid] = s
+                max_path[cid] = s
+            } else {
+                let g = dag.groups[ch.generating_group_id.to_u64()]
+                assert g.cluster_count > 0u32
+                let c_min: u32 = 0xFFFF_FFFFu32
+                let c_max: u32 = 0u32
+                for k in 0u64..g.cluster_count.to_u64() {
+                    let child_cid = dag.cluster_refs[g.first_cluster_ref.to_u64() + k].to_u64()
+                    assert child_cid < cid
+                    if min_path[child_cid] < c_min { c_min = min_path[child_cid] }
+                    if max_path[child_cid] > c_max { c_max = max_path[child_cid] }
+                }
+                min_path[cid] = s + c_min
+                max_path[cid] = s + c_max
+            }
+        }
+
+        // Every root-to-leaf path in the DAG must contain EXACTLY ONE selected cluster:
+        // count == 0 would be a hole; count >= 2 would be a double-draw overlap.
+        for k in 0u64..root_group.cluster_count.to_u64() {
+            let rcid = dag.cluster_refs[root_group.first_cluster_ref.to_u64() + k].to_u64()
+            assert min_path[rcid] == 1u32
+            assert max_path[rcid] == 1u32
+        }
+    }
 }

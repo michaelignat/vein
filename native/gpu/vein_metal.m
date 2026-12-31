@@ -1580,11 +1580,8 @@ static int32_t metal_render_frame(
                     [blit endEncoding];
                 }
 
-                VeinCullUniforms csmCullU = cullU;
-                memcpy(csmCullU.frustum_planes, csm.frustum_planes[c], sizeof(csmCullU.frustum_planes));
-                csmCullU.work_item_count = csmWorkCount;
-                csmCullU.enable_hiz = 0u;
-                csmCullU.disable_normal_cone = 1u;
+                VeinCullUniforms csmCullU;
+                vein_fill_csm_cull_uniforms(&csmCullU, &cullU, &csm, c, csmWorkCount);
 
                 VeinViewUniforms csmViewU = viewU;
                 memcpy(csmViewU.view_proj, csm.light_vp[c], sizeof(csmViewU.view_proj));

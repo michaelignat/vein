@@ -39,6 +39,26 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.voxel_bricks.len() <= 2048u64
                 assert forest.work_items.len() + forest.groundcover_capacity.to_u64() > 262144u64
                 assert max_vis.to_u64() == forest.work_items.len() + forest.groundcover_capacity.to_u64()
+
+                // Verify Dense camera clearance (>= 8.5m) and foreground corridor aisle are free of conifers.
+                let dense_eye = preset_camera_eye(.Dense, GPU_FOREST_TERRAIN_SEED)
+                for i in 0u64..forest.instances.len() {
+                    let inst = forest.instances[i]
+                    let aid = inst.asset_id
+                    let is_conifer = aid == GPU_ASSET_HERO_DOUGLAS_FIR
+                        || aid == GPU_ASSET_DOUGLAS_FIR
+                        || aid == GPU_ASSET_BLUE_SPRUCE
+                        || aid == GPU_ASSET_HERO_BLUE_SPRUCE
+                    if is_conifer {
+                        let dx = inst.pos_x - dense_eye.x
+                        let dz = inst.pos_z - dense_eye.z
+                        assert dx * dx + dz * dz >= 8.5 * 8.5
+                        let in_aisle = std.f32.abs(inst.pos_x) < 5.0
+                            && inst.pos_z >= -22.0
+                            && inst.pos_z <= 10.0
+                        assert !in_aisle
+                    }
+                }
             }
             .Aerial => {
                 assert forest.static_instance_count >= 3500u32
@@ -47,6 +67,7 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.voxel_bricks.len() == 0u64
                 assert forest.voxel_attrs.len() == 0u64
                 assert forest.work_items.len() > 262144u64
+                assert forest.work_items.len() <= GPU_FOREST_MAX_VISIBLE_CLUSTERS
                 assert max_vis.to_u64() == forest.work_items.len()
             }
         }
