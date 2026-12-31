@@ -62,21 +62,141 @@ float3 sanitizeHdr3(float3 c) {
     );
 }
 
-// Fast 4-tap screen-space ambient occlusion in Reverse-Z depth buffer.
-float computeScreenSpaceAO(uint2 px, float centerDepth) {
-    int2 offsets[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
-    int2 maxPx = int2(int(uShade.screenWidth) - 1, int(uShade.screenHeight) - 1);
-    float occ = 0.0;
+float evalHorizonIntegral(float horizon, float nv, float b) {
+    float c = clamp(horizon, -1.0, 1.0);
+    float s = sqrt(max(1.0 - c * c, 0.0));
+    float h = acos(c);
+    return 0.5 * (nv * s * s + b * (h - s * c));
+}
+
+// Fast 6-tap temporal Horizon GTAO in Reverse-Z depth buffer (1 IGN slice x 2 sides x 3 quadratic steps).
+float computeHorizonGtao(uint2 pixel, float depth, float3 geomN, float3 V, float jAO, float frameMod) {
+    float nearZ = max(uShade.nearPlane, 1e-4);
+    float viewZ = nearZ / max(depth, 1e-8);
+    if (depth <= 0.0 || viewZ >= 55.0) {
+        return 1.0;
+    }
+
+    float fade = 1.0 - smoothstep(30.0, 55.0, viewZ);
+    if (fade <= 1e-4) {
+        return 1.0;
+    }
+
+    float2 screenSize = float2(float(uShade.screenWidth), float(uShade.screenHeight));
+    float2 invScreen = 1.0 / max(screenSize, float2(1.0, 1.0));
+    float fy = max(length(uShade.viewProj[1].xyz), 0.5);
+    float radiusPx = clamp(0.5 * screenSize.y * fy * (0.85 / viewZ), 2.5, 24.0);
+
+    float angle = 3.14159265 * jAO;
+    float2 dir = float2(cos(angle), sin(angle));
+    float jitter = frac(dot(float2(pixel), float2(0.75487767, 0.56984029)) + frameMod);
+
+    // Precompute camera-relative ray basis once per pixel from uTaa.invVP (zero per-sample mat4 muls).
+    // For infinite Reverse-Z, Q(ndc + off, d) - Q(ndc, depth) = ray * (sampleZ - viewZ) + (dx * off.x + dy * off.y) * sampleZ.
+    float2 centerPx = float2(pixel) + 0.5;
+    float2 ndcP = float2(centerPx.x * invScreen.x * 2.0 - 1.0, 1.0 - centerPx.y * invScreen.y * 2.0);
+    float3 ray = mul(uTaa.invVP, float4(ndcP, 0.0, 1.0)).xyz;
+    float3 dx = mul(uTaa.invVP, float4(2.0 * invScreen.x, 0.0, 0.0, 0.0)).xyz;
+    float3 dy = mul(uTaa.invVP, float4(0.0, -2.0 * invScreen.y, 0.0, 0.0)).xyz;
+
+    float3 rawSlice = dx * dir.x + dy * dir.y;
+    float3 sliceOrtho = rawSlice - V * dot(rawSlice, V);
+    float sliceLenSq = dot(sliceOrtho, sliceOrtho);
+    if (sliceLenSq <= 1e-12) {
+        return 1.0;
+    }
+    float3 sliceT = sliceOrtho * rsqrt(sliceLenSq);
+
+    float3 planeN = cross(sliceT, V);
+    float3 projN = geomN - planeN * dot(geomN, planeN);
+    float projNLenSq = dot(projN, projN);
+    if (projNLenSq <= 1e-10) {
+        return 1.0;
+    }
+    float3 nSlice = projN * rsqrt(projNLenSq);
+
+    float nv = dot(nSlice, V);
+    if (nv <= 1e-4) {
+        return 1.0;
+    }
+    float nt = dot(nSlice, sliceT);
+    float invNLen = rsqrt(max(nv * nv + nt * nt, 1e-8));
+    nv = clamp(nv * invNLen, 0.0, 1.0);
+    nt = clamp(nt * invNLen, -1.0, 1.0);
+
+    int screenW = int(uShade.screenWidth);
+    int screenH = int(uShade.screenHeight);
+
+    float bPlus = nt;
+    float bMinus = -nt;
+    float h0Plus = clamp(-bPlus, -1.0, 1.0);
+    float h0Minus = clamp(-bMinus, -1.0, 1.0);
+    float horizonPlus = h0Plus;
+    float horizonMinus = h0Minus;
+
     [unroll]
-    for (int i = 0; i < 4; ++i) {
-        int2 c = clamp(int2(px) + offsets[i], int2(0, 0), maxPx);
-        float d = gDepth.Load(int3(c, 0));
-        // In Reverse-Z, larger depth is closer to the camera -> occluder.
-        if (d > centerDepth + 0.0005 && d < centerDepth + 0.03) {
-            occ += 0.25;
+    for (int sideIdx = 0; sideIdx < 2; ++sideIdx) {
+        float side = (sideIdx == 0) ? 1.0 : -1.0;
+        float h0 = (sideIdx == 0) ? h0Plus : h0Minus;
+        float maxH = h0;
+        [unroll]
+        for (int i = 0; i < 3; ++i) {
+            float t = (float(i) + 0.35 + 0.65 * jitter) / 3.0;
+            float stepPx = max(1.0, radiusPx * t * t);
+            int2 samplePx = int2(floor(centerPx + dir * (side * stepPx)));
+            if (samplePx.x < 0 || samplePx.x >= screenW || samplePx.y < 0 || samplePx.y >= screenH) {
+                continue;
+            }
+            if (samplePx.x == int(pixel.x) && samplePx.y == int(pixel.y)) {
+                continue;
+            }
+            float d = gDepth.Load(int3(samplePx, 0));
+            if (d <= 0.0) {
+                continue;
+            }
+            float sampleZ = nearZ / max(d, 1e-8);
+            if (abs(sampleZ - viewZ) >= 0.85) {
+                continue;
+            }
+            float2 pxOff = float2(samplePx - int2(pixel));
+            float3 delta = ray * (sampleZ - viewZ) + (dx * pxOff.x + dy * pxOff.y) * sampleZ;
+            float r2 = dot(delta, delta);
+            if (r2 <= 1e-8 || r2 >= 0.7225) {
+                continue;
+            }
+            float r = sqrt(r2);
+            float nDotD = dot(geomN, delta);
+            if (nDotD <= 0.008 + 0.015 * r) {
+                continue;
+            }
+            float weight = 1.0 - smoothstep(0.0625, 0.7225, r2);
+            float sh = clamp(dot(delta / r, V), -1.0, 1.0);
+            maxH = max(maxH, lerp(h0, sh, weight));
+        }
+        if (sideIdx == 0) {
+            horizonPlus = maxH;
+        } else {
+            horizonMinus = maxH;
         }
     }
-    return 1.0 - occ * 0.65;
+
+    if (horizonPlus <= h0Plus && horizonMinus <= h0Minus) {
+        return 1.0;
+    }
+    float i0Total = max(nv + nt * asin(clamp(nt, -1.0, 1.0)), 1e-5);
+    float iPlus = evalHorizonIntegral(horizonPlus, nv, bPlus);
+    float iMinus = evalHorizonIntegral(horizonMinus, nv, bMinus);
+    float visibility = saturate((iPlus + iMinus) / i0Total);
+    return lerp(1.0, visibility, 0.78 * fade);
+}
+
+// Jimenez multi-bounce colored ambient occlusion approximation.
+float3 multiBounceAO(float visibility, float3 albedo) {
+    float3 a =  2.0404 * albedo - 0.3324;
+    float3 b = -4.7951 * albedo + 0.6417;
+    float3 c =  2.7552 * albedo + 0.6903;
+    float x = saturate(visibility);
+    return saturate(max(float3(x, x, x), ((x * a + b) * x + c) * x));
 }
 
 // Three-step Reverse-Z screen-space contact shadows reusing gDepth (biased along geometric normal).
@@ -405,9 +525,10 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             gMotion[tid.xy] = float2(0.0, 0.0);
             return;
         }
-        // Sky background (Reverse-Z clear value is 0.0) using Rayleigh+Mie+Ozone physical sky.
+        // Sky background (Reverse-Z clear value is 0.0) using Rayleigh+Mie+Ozone physical sky + PNW clouds.
         float3 R = computeSkyRay(tid.xy);
         float3 physSky = evaluatePhysicalSky(R, L, uShade.sunDirAndIntensity.w);
+        physSky = evaluateCloudDeck(physSky, R, L, uShade.sunDirAndIntensity.w, uShade.cameraPosAndTime);
         float3 skyHdr;
         if (uM9.control.z != 0u) {
             float4 skyFog = gVolumetricFog.SampleLevel(gLinearClamp, float3(pixelUv, 63.5 / 64.0), 0.0);
@@ -555,8 +676,10 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
 
     // Orient two-sided foliage normal toward viewer.
     bool isTwoSidedFoliage = (matId == MAT_FOLIAGE || matId == MAT_FERN);
+    bool isFoliageUnderside = false;
     if (isTwoSidedFoliage && dot(worldN, V) < 0.0) {
         worldN = -worldN;
+        isFoliageUnderside = true;
     }
     float3 geomN = worldN;
 
@@ -574,11 +697,156 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float3 mossSheen = float3(0.0, 0.0, 0.0);
     float instVar = float(inst.variationSeed & 0xFFu) / 255.0;
 
-    if (matId < MAT_CHARACTER) {
+    if (matId == MAT_TERRAIN) {
+        // Height-blended 3-layer world-space terrain splatting (duff, granite, moss)
+        // + 37-degree dual-frequency anti-tiling on dominant duff/rock layer.
+        float patchNoise = valueNoise2D(worldPos.xz * (1.0 / 4.6));
+        float humidNoise = valueNoise2D(worldPos.xz * (1.0 / 18.0) + float2(17.3, -9.1));
+        float regionNoise = valueNoise2D(worldPos.xz * (1.0 / 45.0) + float2(-23.7, 31.4));
+
+        float slope = 1.0 - saturate(geomN.y);
+        float elev = worldPos.y + 4.0;
+        float lowHollow = 1.0 - smoothstep(1.5, 9.5, elev);
+        float moisture = saturate(0.55 * humidNoise + 0.25 * regionNoise + 0.35 * lowHollow + 0.15 * (patchNoise - 0.5));
+
+        float rockDrive = slope + 0.025 * (patchNoise - 0.5) + 0.02 * smoothstep(5.0, 14.0, elev);
+        float rockMask = smoothstep(0.055, 0.145, rockDrive);
+        float flatBank = 1.0 - smoothstep(0.04, 0.16, slope);
+        float mossMask = smoothstep(0.46, 0.74, moisture * 0.65 + patchNoise * 0.35) * flatBank;
+        float3 base = float3((1.0 - rockMask) * (1.0 - mossMask), rockMask, (1.0 - rockMask) * mossMask);
+
+        uint texW = 1u, texH = 1u, texLayers = 1u, texMips = 1u;
+        gAlbedoAO.GetDimensions(0u, texW, texH, texLayers, texMips);
+        float maxMip = float(max(texMips, 1u) - 1u);
+        float worldPixelFootprint = (dist / max(float(uShade.screenHeight) * 0.85, 1.0)) / max(abs(dot(geomN, V)), 0.18);
+
+        float2 duffUv = worldPos.xz * 0.35;
+        float2 rockUv = worldPos.xz * 0.45;
+        float2 mossUv = worldPos.xz * 1.20;
+
+        float duffMip = clamp(log2(max(worldPixelFootprint * 0.35 * float(texW), 1.0)), 0.0, maxMip);
+        float rockMip = clamp(log2(max(worldPixelFootprint * 0.45 * float(texW), 1.0)), 0.0, maxMip);
+        float mossMip = clamp(log2(max(worldPixelFootprint * 1.20 * float(texW), 1.0)), 0.0, maxMip);
+        float terrainMip = duffMip;
+
+        float4 duffAA = float4(0.5, 0.5, 0.5, 1.0);
+        float4 duffNRH = float4(0.5, 0.5, 0.85, 0.5);
+        if (base.x > 1e-4) {
+            duffAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
+            duffNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
+        }
+
+        float4 rockAA = float4(0.5, 0.5, 0.5, 1.0);
+        float4 rockNRH = float4(0.5, 0.5, 0.78, 0.5);
+        if (base.y > 1e-4) {
+            rockAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
+            rockNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
+        }
+
+        float4 mossAA = float4(0.5, 0.5, 0.5, 1.0);
+        float4 mossNRH = float4(0.5, 0.5, 0.90, 0.5);
+        if (base.z > 1e-4) {
+            mossAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
+            mossNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
+        }
+
+        float3 layerHeights = float3(duffNRH.a, rockNRH.a, mossNRH.a);
+        float3 score = base + 0.38 * (layerHeights - 0.5);
+        float3 activeScore = select(base > 1e-4, score, float3(-1.0, -1.0, -1.0));
+        float peak = max(activeScore.x, max(activeScore.y, activeScore.z));
+        float width = lerp(0.075, 0.19, smoothstep(3.0, 7.0, terrainMip));
+        float3 splatW = max(score - peak + width, float3(0.0, 0.0, 0.0)) * base;
+        splatW *= splatW;
+        float splatSum = splatW.x + splatW.y + splatW.z;
+        splatW = (splatSum > 1e-6) ? (splatW / splatSum) : base;
+
+        float2 duffTanXY = duffNRH.rg * 2.0 - 1.0;
+        float2 rockTanXY = rockNRH.rg * 2.0 - 1.0;
+        float2 mossTanXY = mossNRH.rg * 2.0 - 1.0;
+
+        // Single rotated-37 deg macro dual-frequency sample on dominant duff or rock layer.
+        const float cos37 = 0.79863551;
+        const float sin37 = 0.60181502;
+        if (splatW.x >= splatW.y && splatW.x > splatW.z) {
+            float secondW = max(splatW.y, splatW.z);
+            float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.x - secondW)
+                * (1.0 - smoothstep(4.5, 7.5, duffMip));
+            if (macroBlend > 1e-4) {
+                float2 macroUv = rotate37(duffUv) * 0.273 + float2(0.173, 0.691);
+                float macroMip = clamp(log2(max(worldPixelFootprint * (0.35 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
+                float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
+                float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
+                float2 mXY = macroNRH.rg * 2.0 - 1.0;
+                float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
+                duffAA = lerp(duffAA, macroAA, macroBlend);
+                duffTanXY = lerp(duffTanXY, mInvRotXY, macroBlend);
+                duffNRH.ba = lerp(duffNRH.ba, macroNRH.ba, macroBlend);
+            }
+        } else if (splatW.y > splatW.x && splatW.y > splatW.z) {
+            float secondW = max(splatW.x, splatW.z);
+            float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.y - secondW)
+                * (1.0 - smoothstep(4.5, 7.5, rockMip));
+            if (macroBlend > 1e-4) {
+                float2 macroUv = rotate37(rockUv) * 0.273 + float2(0.173, 0.691);
+                float macroMip = clamp(log2(max(worldPixelFootprint * (0.45 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
+                float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
+                float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
+                float2 mXY = macroNRH.rg * 2.0 - 1.0;
+                float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
+                rockAA = lerp(rockAA, macroAA, macroBlend);
+                rockTanXY = lerp(rockTanXY, mInvRotXY, macroBlend);
+                rockNRH.ba = lerp(rockNRH.ba, macroNRH.ba, macroBlend);
+            }
+        }
+
+        float3 duffAlbedo = vertexTint * (duffAA.rgb * 2.0);
+        float3 rockAlbedo = float3(0.115, 0.130, 0.142) * (rockAA.rgb * 2.0);
+        float3 mossAlbedo = float3(0.028, 0.074, 0.016) * (mossAA.rgb * 2.0);
+
+        float duffRough = duffNRH.b;
+        float rockRough = rockNRH.b;
+        float mossRough = mossNRH.b;
+
+        // Apply wet scree darkening/roughness to granite and slope-gated puddle wetness to duff before blending.
+        float wetRock = smoothstep(0.45, 0.85, moisture) * (1.0 - smoothstep(0.25, 0.65, rockNRH.a));
+        rockAlbedo *= lerp(1.0, 0.64, wetRock);
+        rockRough = lerp(rockRough, 0.28, wetRock);
+
+        float moistureMask = smoothstep(0.32, 0.78, moisture);
+        float duffCrevice = 1.0 - smoothstep(0.18, 0.38, duffNRH.a);
+        float duffPuddle = duffCrevice * smoothstep(0.65, 0.94, geomN.y) * moistureMask;
+        duffAlbedo *= lerp(1.0, 0.55, duffPuddle);
+        duffRough = lerp(duffRough, 0.18, duffPuddle);
+        duffTanXY *= (1.0 - duffPuddle * 0.92);
+
+        albedo = duffAlbedo * splatW.x + rockAlbedo * splatW.y + mossAlbedo * splatW.z;
+        microAO = duffAA.a * splatW.x + rockAA.a * splatW.y + mossAA.a * splatW.z;
+        rough = duffRough * splatW.x + rockRough * splatW.y + mossRough * splatW.z;
+
+        float2 blendTanXY = duffTanXY * splatW.x + rockTanXY * splatW.y + mossTanXY * splatW.z;
+        float3 tn = normalize(float3(blendTanXY, sqrt(saturate(1.0 - dot(blendTanXY, blendTanXY)))));
+
+        float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+        float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+        float3 T = normalize(rawT - geomN * dot(rawT, geomN));
+        float3 crossB = cross(geomN, T);
+        float3 B = crossB * (dot(crossB, rawB) < 0.0 ? -1.0 : 1.0);
+        worldN = normalize(T * tn.x + B * tn.y + geomN * tn.z);
+
+        // 18m/45m aerial-scale humus/moisture breakup.
+        float3 aerialTint = lerp(float3(0.84, 0.87, 0.80), float3(1.12, 1.07, 0.98), 0.60 * regionNoise + 0.40 * (1.0 - humidNoise));
+        albedo *= lerp(aerialTint, float3(1.0, 1.0, 1.0), splatW.y * 0.45);
+        albedo *= lerp(1.0, 0.86, moisture * 0.65);
+
+        if (splatW.z > 1e-4) {
+            float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0) * lerp(0.65, 1.25, mossNRH.a);
+            mossSheen = (saturate(mossAlbedo) * 0.40 + float3(0.012, 0.032, 0.006)) * velvet * splatW.z;
+        }
+        F0 = lerp(0.030, 0.040, splatW.y);
+    } else if (matId < MAT_CHARACTER) {
         float uvScale = materialUvScale(matId);
-        bool useWorldSpace = (matId == MAT_TERRAIN);
-        float3 texPos = useWorldSpace ? worldPos : localPos;
-        float3 axisN = useWorldSpace ? worldN : unitLocalN;
+        float3 texPos = localPos;
+        float3 axisN = unitLocalN;
         float3 absN = abs(axisN);
 
         float2 texUv;
@@ -617,8 +885,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float texHeight = texNormalRH.a;
 
         // Perturb world normal using an orthonormal tangent frame derived from geomN and dominant axis.
-        float3 worldRawT = useWorldSpace ? rawT : rotateByQuat(q, rawT);
-        float3 worldRawB = useWorldSpace ? rawB : rotateByQuat(q, rawB);
+        float3 worldRawT = rotateByQuat(q, rawT);
+        float3 worldRawB = rotateByQuat(q, rawB);
         float3 T = normalize(worldRawT - geomN * dot(worldRawT, geomN));
         float3 crossB = cross(geomN, T);
         float3 B = crossB * (dot(crossB, worldRawB) < 0.0 ? -1.0 : 1.0);
@@ -628,16 +896,10 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         microAO = texMicroAO;
         rough = texRough;
 
-        // Height-driven crevice moss and single-application slope-gated puddle wetness.
+        // Height-driven crevice moss for bark and boulders.
         float c = 1.0 - smoothstep(0.18, 0.38, texHeight);
         float m = c * smoothstep(-0.15, 0.65, geomN.y);
-        float w = c * smoothstep(0.65, 0.94, geomN.y);
-        if (matId == MAT_TERRAIN) {
-            albedo *= lerp(1.0, 0.55, w);
-            rough = lerp(rough, 0.18, w);
-            worldN = normalize(lerp(worldN, geomN, w * 0.92));
-            F0 = 0.030;
-        } else if (matId == MAT_BARK) {
+        if (matId == MAT_BARK) {
             if (subMat == 1u) {
                 albedo *= lerp(0.94, 1.06, instVar);
                 rough = max(texRough, 0.58);
@@ -652,13 +914,17 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             }
         } else if (isTwoSidedFoliage) {
             bool isFern = (matId == MAT_FERN);
+            bool isWoodySub = (!isFern && subMat == 1u);
             float3 tintLo = isFern ? float3(0.92, 0.98, 0.88) : float3(0.91, 0.97, 0.92);
             float3 tintHi = isFern ? float3(1.08, 1.04, 0.92) : float3(1.09, 1.03, 0.90);
             albedo *= lerp(tintLo, tintHi, instVar);
-            if (!isFern && subMat == 1u) {
-                rough = saturate(texRough + 0.06);
+            float exposed = smoothstep(0.32, 0.88, vertexAO * microAO);
+            float cuticle = exposed * smoothstep(0.30, 0.82, texHeight) * (isWoodySub ? 0.25 : 1.0);
+            rough = lerp(texRough, isFern ? 0.24 : 0.28, cuticle * 0.65);
+            if (isWoodySub) {
+                rough = saturate(rough + 0.10);
             }
-            F0 = 0.035;
+            F0 = lerp(0.032, isFern ? 0.052 : 0.048, cuticle);
         } else if (matId == MAT_ROCK) {
             albedo = lerp(albedo, float3(0.042, 0.088, 0.022), m);
             rough = lerp(texRough, 0.90, m);
@@ -698,12 +964,14 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
     float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
 
-    // Decoupled temporal interleaved gradient noise (IGN) across CSM, contact shadows, and VCT.
+    // Decoupled temporal interleaved gradient noise (IGN) across CSM, contact shadows, GTAO, and VCT.
     float ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))
         + float(uM9.control.x & 15u) * 0.618034);
     float ignContact = frac(ign + 0.381966);
     float ignGiRot = frac(ign + 0.618034);
     float ignGiDist = frac(ign + 0.754877);
+    float ignGtao = frac(ign + 0.245122);
+    float frameMod = float(uM9.control.x & 15u) * 0.75487767;
 
     float csmAngle = 6.2831853 * ign;
     float csmSin = sin(csmAngle);
@@ -713,19 +981,35 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
     float shadow = contactShadow * csmShadow;
 
-    float ssao = computeScreenSpaceAO(tid.xy, depth);
-    float ao = saturate(ssao * vertexAO * microAO);
+    float gtao = computeHorizonGtao(tid.xy, depth, geomN, V, ignGtao, frameMod);
+    float3 ao = saturate(vertexAO * microAO) * multiBounceAO(gtao, albedo);
 
     float3 sss = float3(0.0, 0.0, 0.0);
     if (isTwoSidedFoliage) {
-        float sssTerm = 0.55 * saturate(-dot(worldN, L)) * (0.25 + 0.75 * pow(saturate(dot(-L, V)), 6.0));
-        float3 leafTint = albedo * float3(1.28, 1.38, 0.62);
-        sss = leafTint * sunLight * sssTerm * lerp(0.45, 1.0, vertexAO);
+        float back = saturate(-dot(worldN, L));
+        float fwd = saturate(dot(-L, V));
+        float f2 = fwd * fwd;
+        float f4 = f2 * f2;
+        float f8 = f4 * f4;
+        float grazing = 1.0 - nV;
+        float exposure = smoothstep(0.20, 0.90, vertexAO * microAO);
+        float sssTerm = 0.42 * back * (0.16 + 0.52 * f4 + 0.32 * f8)
+            * (0.78 + 0.22 * grazing) * lerp(0.16, 1.0, exposure);
+        if (matId == MAT_FOLIAGE && subMat == 1u) {
+            sssTerm *= 0.15;
+        }
+        float3 leafTint = albedo * float3(1.42, 1.48, 0.48);
+        sss = leafTint * sunLight * sssTerm;
     }
 
     // Indirect ambient: 3-cone IGN-rotated Voxel GI when enabled, otherwise hemispherical sky + ground bounce.
     float skyFactor = saturate(worldN.y * 0.5 + 0.5);
     float3 skyBounce = uShade.skyColorAndAmbient.rgb * (0.28 + 0.72 * skyFactor) * (0.48 + uShade.skyColorAndAmbient.w);
+    if (isTwoSidedFoliage) {
+        float underside = isFoliageUnderside ? saturate(0.55 - 0.45 * worldN.y) : saturate(-worldN.y);
+        float openness = saturate(vertexAO * microAO);
+        skyBounce *= lerp(float3(1.0, 1.0, 1.0), float3(0.83, 1.015, 1.18), underside * openness);
+    }
     float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
     float3 ambient;
     if (uM9.control.y != 0u) {

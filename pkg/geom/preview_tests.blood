@@ -978,6 +978,248 @@ test "M11 crevice moss/wetness masks and physical lens vignette stay within cali
     assert buf[c_off] > buf[0u64] + 0.14
 }
 
+test "preview_eval_cloud_deck leaves horizon sky unchanged and produces finite forward-scattered PNW clouds" {
+    let base_sky = core.vec3(0.24, 0.42, 0.78)
+    let sun_dir = core.vec3_normalize(core.vec3(0.60, 0.36, -0.71))
+    let cam_pos = core.vec3(0.0, 2.5, 4.0)
+
+    // Normalized rays at or below y = 0.010 and NaN rays must return the input sky unchanged.
+    let nan_val = 0.0 / 0.0
+    let low_rays: [core.Vec3; 5] = [
+        core.vec3_normalize(core.vec3(0.5, -0.20, -0.8)),
+        core.vec3_normalize(core.vec3(0.6, 0.0, -0.8)),
+        core.vec3(0.0, 0.010, -std.f32.sqrt(1.0 - 0.010 * 0.010)),
+        core.vec3(0.0, nan_val, -1.0),
+        core.vec3(nan_val, 0.40, -0.90),
+    ]
+    for i in 0u64..5u64 {
+        let out = preview_eval_cloud_deck(base_sky, low_rays[i], sun_dir, 6.5, cam_pos)
+        assert out.x == base_sky.x && out.y == base_sky.y && out.z == base_sky.z
+    }
+
+    // Above horizon: every sampled direction is finite, non-negative, and cloud-covered rays
+    // exhibit strictly brighter Henyey-Greenstein forward scattering when aligned with the sun
+    // and strictly darker night-ambient radiance when sun_intensity == 0.
+    let found_cloud = false
+    let near_luma_sum: f32 = 0.0
+    let opp_luma_sum: f32 = 0.0
+    for iz in 0u32..5u32 {
+        for ix in 0u32..5u32 {
+            let rx = (ix.to_f32() - 2.0) * 0.45 + 0.15
+            let rz = (iz.to_f32() - 2.0) * 0.45 - 0.65
+            let rd = core.vec3_normalize(core.vec3(rx, 0.36, rz))
+            let sun_near = rd
+            let sun_opp = core.vec3_normalize(core.vec3(-rd.x, 0.36, -rd.z))
+
+            let c_near = preview_eval_cloud_deck(base_sky, rd, sun_near, 6.5, cam_pos)
+            let c_opp = preview_eval_cloud_deck(base_sky, rd, sun_opp, 6.5, cam_pos)
+            let c_zero = preview_eval_cloud_deck(base_sky, rd, sun_near, 0.0, cam_pos)
+            assert is_finite_f32(c_near.x) && is_finite_f32(c_near.y) && is_finite_f32(c_near.z)
+            assert is_finite_f32(c_opp.x) && is_finite_f32(c_opp.y) && is_finite_f32(c_opp.z)
+            assert is_finite_f32(c_zero.x) && is_finite_f32(c_zero.y) && is_finite_f32(c_zero.z)
+            assert c_near.x >= 0.0 && c_near.y >= 0.0 && c_near.z >= 0.0
+            assert c_opp.x >= 0.0 && c_opp.y >= 0.0 && c_opp.z >= 0.0
+            assert c_zero.x >= 0.0 && c_zero.y >= 0.0 && c_zero.z >= 0.0
+
+            let l_near = 0.2126 * c_near.x + 0.7152 * c_near.y + 0.0722 * c_near.z
+            let l_opp = 0.2126 * c_opp.x + 0.7152 * c_opp.y + 0.0722 * c_opp.z
+            let l_zero = 0.2126 * c_zero.x + 0.7152 * c_zero.y + 0.0722 * c_zero.z
+            near_luma_sum += l_near
+            opp_luma_sum += l_opp
+
+            let delta = std.f32.abs(c_near.x - base_sky.x) + std.f32.abs(c_near.y - base_sky.y)
+            if delta > 0.02 {
+                found_cloud = true
+                assert l_near > l_opp
+                assert l_zero < l_near
+            }
+        }
+    }
+    assert found_cloud
+    assert near_luma_sum > opp_luma_sum * 1.15
+}
+
+test "Jimenez multi-bounce AO bounds and screen-space contact AO grounding + halo rejection" {
+    let bright = core.vec3(0.85, 0.62, 0.24)
+    let black = core.vec3_zero()
+    let white = core.vec3(1.0, 1.0, 1.0)
+    let nan_val = 0.0 / 0.0
+
+    // Exact endpoints and NaN guard: ao = 1.0 -> 1.0, ao = 0.0 or NaN -> 0.0 for all albedos.
+    let albedos: [core.Vec3; 3] = [black, bright, white]
+    for i in 0u64..3u64 {
+        let one = preview_multi_bounce_ao(1.0, albedos[i])
+        let zero = preview_multi_bounce_ao(0.0, albedos[i])
+        let nan_ao = preview_multi_bounce_ao(nan_val, albedos[i])
+        assert one.x == 1.0 && one.y == 1.0 && one.z == 1.0
+        assert zero.x == 0.0 && zero.y == 0.0 && zero.z == 0.0
+        assert nan_ao.x == 0.0 && nan_ao.y == 0.0 && nan_ao.z == 0.0
+    }
+
+    // For intermediate AO and bright colored albedo, multi-bounce stays strictly inside [ao, 1.0]
+    // and preserves channel ordering (brighter channel bounces more indirect light).
+    let ao_vals: [f32; 3] = [0.25, 0.50, 0.75]
+    for i in 0u64..3u64 {
+        let ao = ao_vals[i]
+        let mb = preview_multi_bounce_ao(ao, bright)
+        assert mb.x > ao && mb.x < 1.0
+        assert mb.y > ao && mb.y < 1.0
+        assert mb.z >= ao && mb.z < 1.0
+        assert mb.x > mb.y && mb.y > mb.z
+    }
+
+    // Screen-space contact AO: sky untouched, flat depth plane unoccluded, concave pocket darkened,
+    // viewport-border pocket matches interior occlusion (no bright frame), non-finite HDR clamped,
+    // and large foreground depth discontinuity rejected without creating a dark halo.
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let cam = PreviewCamera { eye: core.vec3(0.0, 2.0, 5.0), target: core.vec3(0.0, 2.0, 0.0), fov_y_rad: 0.78 }
+    let ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, w, h),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: preview_test_light(), shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: w, height: h, srgb_lut: preview_build_srgb_lut(),
+    }
+    let n_pix = w.to_u64() * h.to_u64()
+    let near = ctx.basis.near
+
+    // 1) Flat plane at view_z = 6.0 -> zero darkening; sky pixel -> untouched; NaN HDR -> sanitized.
+    let flat_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
+    flat_z[0u64] = 0.0
+    let flat_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
+    flat_hdr[3u64] = nan_val
+    preview_apply_ssao(ctx, flat_z, mut flat_hdr)
+    let mid_off = (16u64 * w.to_u64() + 16u64) * 3u64
+    assert flat_hdr[0u64] == 0.5
+    assert is_finite_f32(flat_hdr[3u64]) && flat_hdr[3u64] == 0.0
+    assert std.f32.abs(flat_hdr[mid_off] - 0.5) < 1.0e-5
+
+    // 2) Concave corner pocket (center recessed 0.35 m behind surrounding ring at 6.0 m) -> darkened,
+    // and matching pocket on viewport left border (px = 0, py = 16) avoids bright-frame drop-off.
+    let pocket_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
+    pocket_z[16u64 * w.to_u64() + 16u64] = near / 6.35
+    let pocket_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
+    preview_apply_ssao(ctx, pocket_z, mut pocket_hdr)
+    assert pocket_hdr[mid_off] < 0.45 && pocket_hdr[mid_off] > 0.12
+
+    let border_z: Vec<f32> = Vec.filled(n_pix, near / 6.0)
+    border_z[16u64 * w.to_u64() + 0u64] = near / 6.35
+    let border_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
+    preview_apply_ssao(ctx, border_z, mut border_hdr)
+    let border_off = (16u64 * w.to_u64() + 0u64) * 3u64
+    assert border_hdr[border_off] < 0.45 && border_hdr[border_off] > 0.12
+    assert std.f32.abs(border_hdr[border_off] - pocket_hdr[mid_off]) < 0.06
+
+    // 3) Foreground occluder 5.0 m in front of distant 12.0 m background -> halo rejected.
+    let halo_z: Vec<f32> = Vec.filled(n_pix, near / 12.0)
+    for py in 0u32..h {
+        for px in 0u32..14u32 {
+            halo_z[py.to_u64() * w.to_u64() + px.to_u64()] = near / 5.0
+        }
+    }
+    let halo_hdr: Vec<f32> = Vec.filled(n_pix * 3u64, 0.5)
+    preview_apply_ssao(ctx, halo_z, mut halo_hdr)
+    let bg_near_edge = (16u64 * w.to_u64() + 15u64) * 3u64
+    assert std.f32.abs(halo_hdr[bg_near_edge] - 0.5) < 1.0e-5
+}
+
+test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and cool underside tint on foliage" {
+    let cam = PreviewCamera { eye: core.vec3(0.0, 3.0, 6.0), target: core.vec3(0.0, 0.0, 0.0), fov_y_rad: 0.78 }
+    let light = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(0.0, 0.0, 0.0),
+        sky_color: core.vec3(0.6, 0.6, 0.6),
+        ground_color: core.vec3(0.6, 0.6, 0.6),
+    }
+    let ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 1.0, 0.0), light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    // Steep slope (> 21 deg) splats cooler slate granite (higher B/R ratio) vs warm flat pine-needle duff.
+    let duff_tint = core.vec3(0.18, 0.13, 0.06)
+    let flat_col = preview_shade_surface(
+        core.vec3(3.2, 1.0, -4.1), core.vec3(0.0, 1.0, 0.0),
+        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    let steep_col = preview_shade_surface(
+        core.vec3(3.2, 1.0, -4.1), core.vec3_normalize(core.vec3(0.85, 0.52, 0.0)),
+        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    assert steep_col.z / std.f32.max(steep_col.x, 1.0e-5) > flat_col.z / std.f32.max(flat_col.x, 1.0e-5) + 0.35
+
+    // Moss biome activation + puddle isolation: find a flat damp low-elevation moss point where
+    // duff height < 0.18 (would trigger full duff puddle wetness if not isolated to w_duff).
+    let found_moss = false
+    let moss_x: f32 = 0.0
+    let moss_z: f32 = 0.0
+    for iz in 0u32..80u32 {
+        for ix in 0u32..80u32 {
+            let x = ix.to_f32() * 0.35
+            let z = iz.to_f32() * 0.35
+            if preview_duff_height(x, z) < 0.18 {
+                let c_brown = preview_shade_surface(
+                    core.vec3(x, -1.0, z), core.vec3(0.0, 1.0, 0.0),
+                    duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+                )
+                let c_bright = preview_shade_surface(
+                    core.vec3(x, -1.0, z), core.vec3(0.0, 1.0, 0.0),
+                    core.vec3(0.90, 0.90, 0.90), 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+                )
+                // Pure moss patch ignores duff vertex tint (w_duff == 0) and is rich olive-emerald.
+                if std.f32.abs(c_brown.x - c_bright.x) < 1.0e-4 && c_brown.y > c_brown.x * 1.6 {
+                    moss_x = x
+                    moss_z = z
+                    found_moss = true
+                    break
+                }
+            }
+        }
+        if found_moss { break }
+    }
+    assert found_moss
+    let moss_flat = preview_shade_surface(
+        core.vec3(moss_x, -1.0, moss_z), core.vec3(0.0, 1.0, 0.0),
+        duff_tint, 1.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    assert moss_flat.y > moss_flat.x * 1.6 && moss_flat.y > moss_flat.z * 2.5
+    // Even though preview_duff_height < 0.18 at (moss_x, moss_z), moss must NOT get 0.44x duff puddle darkening.
+    assert moss_flat.y > 0.013
+
+    // Shaded foliage underside receives cool sky-shadowed tint gated by eff_ao (openness).
+    let leaf_under = preview_eval_forest_bounce_gi(core.vec3(0.0, -1.0, 0.0), 0.9, 0.2, 0.0, true, ctx)
+    let leaf_top = preview_eval_forest_bounce_gi(core.vec3(0.0, 1.0, 0.0), 0.9, 1.0, 1.0, true, ctx)
+    assert leaf_under.z / std.f32.max(leaf_under.x, 1.0e-5) > leaf_top.z / std.f32.max(leaf_top.x, 1.0e-5) + 0.25
+
+    // Woody twig sub-material (MAT_FOLIAGE, mat_sub == 1) attenuates backlit SSS vs leaf needles (mat_sub == 0).
+    let back_light = PreviewLight {
+        sun_dir: core.vec3(0.0, 0.0, -1.0),
+        sun_color: core.vec3(3.0, 2.7, 2.2),
+        sky_color: core.vec3(0.25, 0.35, 0.55),
+        ground_color: core.vec3(0.10, 0.14, 0.08),
+    }
+    let back_ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: core.vec3(0.0, 0.0, -1.0), light: back_light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let needle_sss = preview_shade_surface(
+        core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 1.0),
+        core.vec3(0.04, 0.16, 0.03), 1.0, core.MAT_FOLIAGE, 0u32, true, false, back_ctx,
+    )
+    let twig_sss = preview_shade_surface(
+        core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 1.0),
+        core.vec3(0.04, 0.16, 0.03), 1.0, core.MAT_FOLIAGE, 1u32, true, false, back_ctx,
+    )
+    assert needle_sss.y > twig_sss.y * 2.5
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

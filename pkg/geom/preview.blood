@@ -728,8 +728,98 @@ priv fn preview_apply_atmosphere(base_color: core.Vec3, rd: core.Vec3, dist: f32
     )
 }
 
-/// Evaluates seamless physical Rayleigh + Mie + Ozone sky + horizon haze plus an earthy
-/// forest-moss studio ground disc with real PCF cast shadows and contact AO beneath single assets.
+/// Rationalized 80 km curved sky-dome intersection distance matching `shaders/abi.slang`,
+/// avoiding catastrophic cancellation near zenith while honoring `cam_pos.y`.
+@inline(always)
+priv fn preview_dome_distance(ry: f32, altitude_above_cam: f32) -> f32 {
+    let dome_r: f32 = 80000.0
+    let b = dome_r * std.f32.max(ry, 0.0)
+    let h = std.f32.max(altitude_above_cam, 1.0)
+    let c = h * (2.0 * dome_r + h)
+    c / std.f32.max(std.f32.sqrt(b * b + c) + b, 1.0e-4)
+}
+
+/// Analytical 2-layer curved-dome PNW cloud deck (80 km dome radius):
+/// - Lower deck at 1650 m: broken slate-blue altostratus banks with sunward optical-depth
+///   self-shadowing, warm golden undersides, and Henyey-Greenstein (g = 0.76) silver-lining
+///   forward scattering around `sun_dir`.
+/// - Upper deck at 6800 m: elongated wind-sheared sunlit cirrus streaks.
+/// Returns `sky` unchanged for rays at or below `ray_dir.y <= 0.010` (or non-finite rays)
+/// and fades smoothly into the horizon haze over `smoothstep(0.010, 0.11, ray_dir.y)`.
+priv fn preview_eval_cloud_deck(
+    sky: core.Vec3,
+    ray_dir: core.Vec3,
+    sun_dir: core.Vec3,
+    sun_intensity: f32,
+    cam_pos: core.Vec3,
+) -> core.Vec3 {
+    if !(ray_dir.y > 0.010) || !std.f32.is_finite(ray_dir.x) || !std.f32.is_finite(ray_dir.y) || !std.f32.is_finite(ray_dir.z) {
+        return sky
+    }
+    let horizon_fade = geom_smoothstep(0.010, 0.11, ray_dir.y)
+    let sun_i = if sun_intensity > 0.0 { sun_intensity } else { 0.0 }
+    let twilight = geom_smoothstep(-0.08, 0.14, sun_dir.y)
+    let light_scale = ((sun_i / (sun_i + 1.2)) * 1.15 + std.f32.min(sun_i, 12.0) * 0.075) * twilight
+
+    let cos_theta = std.f32.clamp(core.vec3_dot(ray_dir, sun_dir), -1.0, 1.0)
+    let hg = preview_henyey_greenstein(cos_theta, PREVIEW_MIE_G)
+    let fwd_lobe = std.f32.min(hg * 1.65, 3.6)
+    let warm_gold_w = (1.0 - geom_smoothstep(0.16, 0.65, sun_dir.y)) * (0.45 + 0.55 * preview_sat(cos_theta))
+
+    // Upper deck: 6800 m elongated sunlit cirrus streaks.
+    let t_cirrus = preview_dome_distance(ray_dir.y, 6800.0 - cam_pos.y)
+    let cx = cam_pos.x + ray_dir.x * t_cirrus
+    let cz = cam_pos.z + ray_dir.z * t_cirrus
+    let cu = (cx * 0.86 + cz * 0.51) * 0.000058
+    let cv = (-cx * 0.51 + cz * 0.86) * 0.00023
+    let cw = preview_value_noise_2d(cu * 1.35 + 4.2, cv * 0.75 - 2.1, 1811u32) * 0.72
+    let cir_fbm = 0.62 * preview_value_noise_2d(cu + cw, cv, 1847u32) +
+        0.38 * preview_value_noise_2d(cu * 2.35 - cw * 0.8, cv * 2.25 + 6.7, 1889u32)
+    let cov_cirrus = geom_smoothstep(0.50, 0.86, cir_fbm) * 0.42 * horizon_fade
+    let cir_silver = 0.42 + fwd_lobe * 0.52
+    let cirrus_col = core.vec3(
+        (0.52 + 0.86 * cir_silver + 0.34 * warm_gold_w) * light_scale + 0.008,
+        (0.56 + 0.74 * cir_silver + 0.20 * warm_gold_w) * light_scale + 0.012,
+        (0.66 + 0.54 * cir_silver + 0.08 * warm_gold_w) * light_scale + 0.020,
+    )
+    let out = preview_vec3_lerp(sky, cirrus_col, cov_cirrus)
+
+    // Lower deck: 1650 m broken slate-blue PNW altostratus banks with sunward self-shadowing.
+    let t_alto = preview_dome_distance(ray_dir.y, 1650.0 - cam_pos.y)
+    let ax = (cam_pos.x + ray_dir.x * t_alto) * 0.00023
+    let az = (cam_pos.z + ray_dir.z * t_alto) * 0.00023
+    let alto_fbm = 0.54 * preview_value_noise_2d(ax, az, 1701u32) +
+        0.30 * preview_value_noise_2d(ax * 2.17 + 11.4, az * 2.17 - 7.3, 1733u32) +
+        0.16 * preview_value_noise_2d(ax * 4.53 - 5.2, az * 4.53 + 19.1, 1777u32)
+    let cov_alto = geom_smoothstep(0.46, 0.80, alto_fbm) * 0.82 * horizon_fade
+
+    if cov_alto > 1.0e-4 {
+        let sx = ax + sun_dir.x * 0.34
+        let sz = az + sun_dir.z * 0.34
+        let sun_sample = 0.65 * preview_value_noise_2d(sx, sz, 1701u32) +
+            0.35 * preview_value_noise_2d(sx * 2.17 + 11.4, sz * 2.17 - 7.3, 1733u32)
+        let opt_depth = preview_sat((sun_sample - 0.42) * 2.3)
+        let sun_trans = std.f32.exp(-opt_depth * 1.45)
+        let edge_rim = (1.0 - cov_alto * 0.55) * (0.35 + 0.65 * sun_trans)
+        let silver = fwd_lobe * edge_rim
+
+        let slate_r = 0.14 + 0.10 * (1.0 - opt_depth)
+        let slate_g = 0.19 + 0.12 * (1.0 - opt_depth)
+        let slate_b = 0.28 + 0.15 * (1.0 - opt_depth)
+        let under_glow = warm_gold_w * (0.40 + 0.60 * sun_trans)
+        let alto_col = core.vec3(
+            (slate_r + 0.82 * sun_trans + 0.58 * under_glow + 0.72 * silver) * light_scale + 0.008,
+            (slate_g + 0.70 * sun_trans + 0.36 * under_glow + 0.60 * silver) * light_scale + 0.012,
+            (slate_b + 0.54 * sun_trans + 0.16 * under_glow + 0.42 * silver) * light_scale + 0.020,
+        )
+        out = preview_vec3_lerp(out, alto_col, cov_alto)
+    }
+
+    core.vec3(std.f32.max(out.x, 0.0), std.f32.max(out.y, 0.0), std.f32.max(out.z, 0.0))
+}
+
+/// Evaluates seamless physical Rayleigh + Mie + Ozone sky + 2-layer PNW cloud deck +
+/// horizon haze plus an earthy forest-moss studio ground disc with PCF shadows beneath single assets.
 priv fn preview_eval_background(
     rd: core.Vec3,
     ctx: PreviewRenderContext,
@@ -740,16 +830,21 @@ priv fn preview_eval_background(
         ctx.light.ground_color.y * 0.50 + 0.030,
         ctx.light.ground_color.z * 0.44 + 0.020,
     )
+    let sun_intensity = 0.2126 * std.f32.max(ctx.light.sun_color.x, 0.0) +
+        0.7152 * std.f32.max(ctx.light.sun_color.y, 0.0) +
+        0.0722 * std.f32.max(ctx.light.sun_color.z, 0.0)
     let bg = if ctx.fog_density > 1.0e-6 {
         if rd.y >= 0.0 {
             let phys_sky = preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
-            preview_apply_atmosphere(phys_sky, rd, -1.0, ctx)
+            let sky_clouds = preview_eval_cloud_deck(phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.basis.eye)
+            preview_apply_atmosphere(sky_clouds, rd, -1.0, ctx)
         } else {
             let horizon = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
             preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
         }
     } else if rd.y >= 0.0 {
-        preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
+        let phys_sky = preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
+        preview_eval_cloud_deck(phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.basis.eye)
     } else {
         let h_len_sq = rd.x * rd.x + rd.z * rd.z
         let h_rd = if h_len_sq > 1.0e-10 {
@@ -906,6 +1001,13 @@ priv fn preview_duff_height(x: f32, z: f32) -> f32 {
     fine_litter * 0.55 + needle_grain * 0.45
 }
 
+@inline(always)
+priv fn preview_terrain_moss_height(x: f32, z: f32) -> f32 {
+    let clump = preview_value_noise_2d(x * 1.45 - 3.3, z * 1.45 + 7.9, 881u32)
+    let tuft = preview_value_noise_2d(x * 5.8 + 2.1, z * 5.8 - 4.6, 887u32)
+    clump * 0.62 + tuft * 0.38
+}
+
 /// Astra's M11 height-driven crevice moss and terrain puddle wetness masks:
 /// - `m = (1 - smoothstep(0.18, 0.38, micro_height)) * smoothstep(-0.15, 0.65, geom_n_y)`
 /// - `w = (1 - smoothstep(0.18, 0.38, micro_height)) * smoothstep(0.65, 0.94, geom_n_y)`
@@ -969,7 +1071,10 @@ priv fn preview_eval_forest_bounce_gi(
             ctx.light.sky_color.y * 0.26,
             ctx.light.sky_color.z * 0.34,
         )
-        gi = preview_vec3_lerp(gi, cool, shade_w * 0.62)
+        gi = preview_vec3_lerp(gi, cool, shade_w * 0.52)
+        // M15 cool sky-shadowed underside tint (0.83, 1.015, 1.18) gated by openness (eff_ao).
+        let underside_tint = preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), core.vec3(0.83, 1.015, 1.18), shade_w * eff_ao)
+        gi = preview_vec3_mul(gi, underside_tint)
         let canopy_bounce = core.vec3(0.022, 0.052, 0.016)
         gi = core.vec3_add(gi, core.vec3_scale(canopy_bounce, sun_elev * (0.25 + 0.75 * shadow) * eff_ao))
     }
@@ -1060,25 +1165,136 @@ priv fn preview_shade_surface(
         roughness = std.f32.lerp(std.f32.lerp(0.76, 0.66, rock_mica), 0.90, moss_blend)
         f0 = std.f32.lerp(0.040, 0.030, moss_blend)
     } else if mat_id == core.MAT_TERRAIN {
-        let macro_patch = preview_fbm_2d(world_pos.x * 0.22, world_pos.z * 0.22, 701u32)
-        let fine_litter = preview_value_noise_2d(world_pos.x * 1.8 + 3.7, world_pos.z * 1.8 + 11.2, 809u32)
-        let needle_grain = preview_value_noise_2d(world_pos.x * 5.2 - 7.1, world_pos.z * 5.2 + 2.3, 863u32)
-        let h0 = fine_litter * 0.55 + needle_grain * 0.45
-        let (_, wetness) = preview_crevice_masks(h0, geo_n.y)
-        let patch_tint = preview_vec3_lerp(core.vec3(1.14, 0.94, 0.78), core.vec3(0.78, 1.10, 0.80), macro_patch * geom_smoothstep(0.62, 0.92, geo_n.y))
-        albedo = core.vec3_scale(preview_vec3_mul(albedo, patch_tint), std.f32.lerp(0.82, 1.18, fine_litter * 0.65 + needle_grain * 0.35))
-        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, 0.46, wetness))
-        if bump_fade > 1.0e-3 {
-            let eps: f32 = 0.040
-            let inv_eps: f32 = 1.0 / eps
-            let hx = preview_duff_height(world_pos.x + eps, world_pos.z)
-            let hz = preview_duff_height(world_pos.x, world_pos.z + eps)
-            let grad = core.vec3((hx - h0) * inv_eps, 0.0, (hz - h0) * inv_eps)
-            n = preview_perturb_normal(geo_n, grad, 0.045 * (1.0 - wetness * 0.82) * bump_fade)
+        let wx = world_pos.x
+        let wy = world_pos.y
+        let wz = world_pos.z
+        let patch = preview_value_noise_2d(wx / 4.6 + 1.7, wz / 4.6 - 2.3, 701u32)
+        let humid = preview_value_noise_2d(wx / 18.0 - 5.1, wz / 18.0 + 3.4, 733u32)
+        let region_n = preview_value_noise_2d(wx / 45.0 + 9.2, wz / 45.0 + 6.8, 769u32)
+        let slope = 1.0 - preview_sat(geo_n.y)
+        let elev = wy + 4.0
+
+        // Biome base weights computed up front so inactive biomes never leak or waste 3D noise.
+        let slope_rock = geom_smoothstep(0.066, 0.26, slope)
+        let elev_rock = geom_smoothstep(5.5, 11.0, elev) * 0.18
+        let raw_rock = preview_sat(slope_rock * (0.85 + 0.25 * region_n) + elev_rock * geom_smoothstep(0.04, 0.18, slope))
+        let flatness = 1.0 - geom_smoothstep(0.08, 0.24, slope)
+        let low_elev_damp = 1.0 - geom_smoothstep(3.5, 9.5, elev)
+        let moss_field = patch * 0.62 + humid * 0.28 + low_elev_damp * 0.22
+        let raw_moss = flatness * geom_smoothstep(0.32, 0.78, moss_field) * 0.85
+        let raw_duff = std.f32.max(1.0 - raw_rock - raw_moss, 0.05)
+        let inv_base = 1.0 / std.f32.max(raw_duff + raw_moss + raw_rock, 1.0e-5)
+        let base_duff = raw_duff * inv_base
+        let base_moss = raw_moss * inv_base
+        let base_rock = raw_rock * inv_base
+
+        // Biome 1: pine-needle duff (vertex tint modulated by fine organic duff noise).
+        let fine_litter = preview_value_noise_2d(wx * 1.8 + 3.7, wz * 1.8 + 11.2, 809u32)
+        let needle_grain = preview_value_noise_2d(wx * 5.2 - 7.1, wz * 5.2 + 2.3, 863u32)
+        let h_duff = fine_litter * 0.55 + needle_grain * 0.45
+        let duff_alb_raw = core.vec3_scale(albedo, std.f32.lerp(0.80, 1.20, fine_litter * 0.65 + needle_grain * 0.35))
+
+        // Biome 2: deep old-growth PNW olive-emerald carpet moss ((0.028, 0.074, 0.016) linear).
+        let (moss_clump, h_moss, moss_alb) = if raw_moss > 1.0e-4 {
+            let mc = preview_value_noise_2d(wx * 1.45 - 3.3, wz * 1.45 + 7.9, 881u32)
+            let mt = preview_value_noise_2d(wx * 5.8 + 2.1, wz * 5.8 - 4.6, 887u32)
+            let hm = mc * 0.62 + mt * 0.38
+            let mm = std.f32.lerp(0.74, 1.22, hm)
+            (mc, hm, core.vec3(0.028 * mm, 0.074 * mm, 0.016 * mm))
+        } else {
+            (0.5f32, 0.5f32, core.vec3(0.028, 0.074, 0.016))
         }
-        micro_ao = std.f32.lerp(0.84, 1.0, fine_litter)
-        roughness = std.f32.lerp(0.90, 0.16, wetness)
-        f0 = std.f32.lerp(0.030, 0.040, wetness)
+
+        // Biome 3: fractured slate granite ((0.115, 0.130, 0.142) linear on slopes > ~21 deg).
+        let (rock_macro, h_rock, rock_alb_raw) = if raw_rock > 1.0e-4 {
+            let rm = preview_fbm_3d(wx * 1.8 + 1.9, wy * 1.8, wz * 1.8 - 4.2, 307u32)
+            let rf = value_noise_3d(wx * 9.0 - 3.1, wy * 9.0 + 2.4, wz * 9.0 + 5.7, 409u32)
+            let hr = rm * 0.64 + rf * 0.36
+            let rmod = std.f32.lerp(0.84, 1.28, rm * 0.70 + rf * 0.30)
+            (rm, hr, core.vec3(0.115 * rmod, 0.130 * rmod, 0.142 * rmod))
+        } else {
+            (0.5f32, 0.5f32, core.vec3(0.115, 0.130, 0.142))
+        }
+
+        // Height-blended 3-biome competition weighted by normalized base masks to prevent inactive leakage.
+        let s_duff = if base_duff > 1.0e-4 { base_duff + 0.38 * (h_duff - 0.5) } else { -1.0 }
+        let s_moss = if base_moss > 1.0e-4 { base_moss + 0.38 * (h_moss - 0.5) } else { -1.0 }
+        let s_rock = if base_rock > 1.0e-4 { base_rock + 0.38 * (h_rock - 0.5) } else { -1.0 }
+        let s_max = std.f32.max(s_duff, std.f32.max(s_moss, s_rock))
+        let blend_depth: f32 = 0.14
+        let wd = std.f32.max(s_duff - (s_max - blend_depth), 0.0) * base_duff
+        let wm = std.f32.max(s_moss - (s_max - blend_depth), 0.0) * base_moss
+        let wr = std.f32.max(s_rock - (s_max - blend_depth), 0.0) * base_rock
+        let w_sum = wd + wm + wr
+        let (w_duff, w_moss, w_rock) = if w_sum > 1.0e-6 {
+            let inv_w = 1.0 / w_sum
+            (wd * inv_w, wm * inv_w, wr * inv_w)
+        } else {
+            (base_duff, base_moss, base_rock)
+        }
+
+        // Isolate wet_scree to granite and duff puddle wetness strictly to duff before blending.
+        let scree_band = w_rock * (1.0 - w_rock) * 4.0 * geom_smoothstep(0.32, 0.78, humid)
+        let scree_damp = w_rock * geom_smoothstep(0.58, 0.88, humid) * (1.0 - geom_smoothstep(0.22, 0.58, h_rock)) * 0.30
+        let wet_scree = preview_sat((scree_band + scree_damp) * 0.32)
+        let rock_alb = core.vec3_scale(rock_alb_raw, std.f32.lerp(1.0, 0.72, wet_scree))
+
+        let (_, raw_duff_wet) = preview_crevice_masks(h_duff, geo_n.y)
+        let duff_alb = core.vec3_scale(duff_alb_raw, std.f32.lerp(1.0, 0.44, raw_duff_wet))
+
+        // 18 m / 45 m aerial humus breakup + clamped final reflectance.
+        let humus_scale = std.f32.lerp(0.86, 1.16, humid * 0.58 + region_n * 0.42)
+        let humus_tint = preview_vec3_lerp(core.vec3(1.05, 0.98, 0.91), core.vec3(0.93, 1.03, 0.95), region_n)
+        let splat_alb = core.vec3(
+            duff_alb.x * w_duff + moss_alb.x * w_moss + rock_alb.x * w_rock,
+            duff_alb.y * w_duff + moss_alb.y * w_moss + rock_alb.y * w_rock,
+            duff_alb.z * w_duff + moss_alb.z * w_moss + rock_alb.z * w_rock,
+        )
+        let terr_alb = core.vec3_scale(preview_vec3_mul(splat_alb, humus_tint), humus_scale)
+        albedo = core.vec3(preview_sat(terr_alb.x), preview_sat(terr_alb.y), preview_sat(terr_alb.z))
+
+        if bump_fade > 1.0e-3 {
+            let gx: f32 = 0.0
+            let gy: f32 = 0.0
+            let gz: f32 = 0.0
+            if w_duff > 1.0e-4 {
+                let eps_d: f32 = 0.040
+                let scale_d = (0.045 * (1.0 - raw_duff_wet * 0.82) * w_duff) / eps_d
+                let hdx = preview_duff_height(wx + eps_d, wz)
+                let hdz = preview_duff_height(wx, wz + eps_d)
+                gx += (hdx - h_duff) * scale_d
+                gz += (hdz - h_duff) * scale_d
+            }
+            if w_moss > 1.0e-4 {
+                let eps_m: f32 = 0.030
+                let scale_m = (0.026 * w_moss) / eps_m
+                let hmx = preview_terrain_moss_height(wx + eps_m, wz)
+                let hmz = preview_terrain_moss_height(wx, wz + eps_m)
+                gx += (hmx - h_moss) * scale_m
+                gz += (hmz - h_moss) * scale_m
+            }
+            if w_rock > 1.0e-4 {
+                let eps_r: f32 = 0.025
+                let scale_r = (0.032 * (1.0 - wet_scree * 0.35) * w_rock) / eps_r
+                let r0 = preview_rock_height(world_pos)
+                let hrx = preview_rock_height(core.vec3(wx + eps_r, wy, wz))
+                let hry = preview_rock_height(core.vec3(wx, wy + eps_r, wz))
+                let hrz = preview_rock_height(core.vec3(wx, wy, wz + eps_r))
+                gx += (hrx - r0) * scale_r
+                gy += (hry - r0) * scale_r
+                gz += (hrz - r0) * scale_r
+            }
+            n = preview_perturb_normal(geo_n, core.vec3(gx, gy, gz), bump_fade)
+        }
+        let duff_ao = std.f32.lerp(0.84, 1.0, fine_litter)
+        let moss_ao = std.f32.lerp(0.78, 1.0, moss_clump)
+        let rock_ao = std.f32.lerp(0.82, 1.0, rock_macro)
+        micro_ao = duff_ao * w_duff + moss_ao * w_moss + rock_ao * w_rock
+        let duff_rough = std.f32.lerp(0.90, 0.16, raw_duff_wet)
+        let rock_rough = std.f32.lerp(0.74, 0.42, wet_scree)
+        roughness = duff_rough * w_duff + 0.94 * w_moss + rock_rough * w_rock
+        let duff_f0 = std.f32.lerp(0.030, 0.040, raw_duff_wet)
+        f0 = duff_f0 * w_duff + 0.028 * w_moss + 0.040 * w_rock
     } else if mat_id == core.MAT_MOSS {
         let clump = preview_fbm_3d(world_pos.x * 5.2, world_pos.y * 5.2, world_pos.z * 5.2, 881u32)
         let tuft = value_noise_3d(world_pos.x * 16.0, world_pos.y * 16.0, world_pos.z * 16.0, 887u32)
@@ -1150,12 +1366,15 @@ priv fn preview_shade_surface(
 
     let sss = if is_foliage && ndl_raw < -1.0e-4 {
         // Offset shadow sample along the sun-facing back normal (-n) so leaves don't self-shadow their own SSS.
-        let shadow_sss = preview_sample_shadow_pcf(ctx.shadow, world_pos, core.vec3_scale(n, -1.0), -ndl_raw)
-        let vb = preview_sat(core.vec3_dot(core.vec3_scale(ctx.sun_dir, -1.0), v))
-        let vb2 = vb * vb
-        let vb6 = vb2 * vb2 * vb2
-        let trans = 0.55 * (-ndl_raw) * (0.25 + 0.75 * vb6) * std.f32.lerp(0.45, 1.0, eff_ao) * shadow_sss
-        preview_vec3_mul(core.vec3(albedo.x * 1.28, albedo.y * 1.38, albedo.z * 0.62), core.vec3_scale(ctx.light.sun_color, trans))
+        let back = -ndl_raw
+        let shadow_sss = preview_sample_shadow_pcf(ctx.shadow, world_pos, core.vec3_scale(n, -1.0), back)
+        let f_view = preview_sat(core.vec3_dot(core.vec3_scale(ctx.sun_dir, -1.0), v))
+        let f2 = f_view * f_view
+        let f4 = f2 * f2
+        let f8 = f4 * f4
+        let sub_sss: f32 = if mat_id == core.MAT_FOLIAGE && mat_sub == 1u32 { 0.15 } else { 1.0 }
+        let trans = 0.42 * sub_sss * back * (0.16 + 0.52 * f4 + 0.32 * f8) * std.f32.lerp(0.45, 1.0, eff_ao) * shadow_sss
+        preview_vec3_mul(core.vec3(albedo.x * 1.32, albedo.y * 1.44, albedo.z * 0.52), core.vec3_scale(ctx.light.sun_color, trans))
     } else {
         core.vec3_zero()
     }
@@ -2123,12 +2342,175 @@ priv fn preview_apply_lens_vignette(width: u32, height: u32, mut hdr: Vec<f32>) 
     }
 }
 
+// ============================================================================
+// Screen-Space Depth-Buffer Contact AO + Jimenez Multi-Bounce Colored AO
+// ============================================================================
+
+@inline(always)
+priv fn preview_multi_bounce_ao_channel(ao: f32, c: f32) -> f32 {
+    let a = 2.0404 * c - 0.3324
+    let b = -4.7951 * c + 0.6417
+    let d = 2.7552 * c + 0.6903
+    std.f32.clamp(((ao * a + b) * ao + d) * ao, ao, 1.0)
+}
+
+/// Jimenez et al. (2016) multi-bounce colored AO polynomial: returns exact `0.0` at
+/// `ao <= 0.0` (or NaN), exact `1.0` at `ao >= 1.0`, and boosts colored indirect bounce strictly
+/// within `[ao, 1.0]` so forest-floor crevices stay luminous rather than muddy black.
+@inline(always)
+priv fn preview_multi_bounce_ao(ao: f32, albedo: core.Vec3) -> core.Vec3 {
+    if !(ao > 0.0) {
+        return core.vec3_zero()
+    }
+    if !(ao < 1.0) {
+        return core.vec3(1.0, 1.0, 1.0)
+    }
+    let ax = if albedo.x > 0.0 { std.f32.min(albedo.x, 1.0) } else { 0.0 }
+    let ay = if albedo.y > 0.0 { std.f32.min(albedo.y, 1.0) } else { 0.0 }
+    let az = if albedo.z > 0.0 { std.f32.min(albedo.z, 1.0) } else { 0.0 }
+    core.vec3(
+        preview_multi_bounce_ao_channel(ao, ax),
+        preview_multi_bounce_ao_channel(ao, ay),
+        preview_multi_bounce_ao_channel(ao, az),
+    )
+}
+
+@inline(always)
+priv fn preview_ssao_axis_occ(
+    zbuf: [f32],
+    w_u64: u64,
+    max_x: i32,
+    max_y: i32,
+    px_i: i32,
+    py_i: i32,
+    dx: i32,
+    dy: i32,
+    view_z: f32,
+    near: f32,
+    r_world: f32,
+    bias: f32,
+) -> (f32, u32) {
+    let x1 = px_i + dx
+    let y1 = py_i + dy
+    let x2 = px_i - dx
+    let y2 = py_i - dy
+    if x1 < 0 || x1 > max_x || y1 < 0 || y1 > max_y || x2 < 0 || x2 > max_x || y2 < 0 || y2 > max_y {
+        return (0.0, 0u32)
+    }
+    let z1 = zbuf[y1.to_u64() * w_u64 + x1.to_u64()]
+    let z2 = zbuf[y2.to_u64() * w_u64 + x2.to_u64()]
+    if !(z1 > 1.0e-7) || !(z2 > 1.0e-7) {
+        return (0.0, 1u32)
+    }
+    let h1 = view_z - near / z1
+    let h2 = view_z - near / z2
+    let max_dz = std.f32.max(r_world * 1.85, 0.04)
+    let peak = std.f32.max(std.f32.abs(h1), std.f32.abs(h2))
+    if !(peak < max_dz) {
+        return (0.0, 1u32)
+    }
+    let concav = (h1 + h2) * 0.5
+    if !(concav > bias) {
+        return (0.0, 1u32)
+    }
+    let dh = concav - bias
+    let sin_h = dh / std.f32.sqrt(dh * dh + r_world * r_world)
+    let halo_w = 1.0 - geom_smoothstep(max_dz * 0.55, max_dz, peak)
+    (sin_h * halo_w, 1u32)
+}
+
+/// Post-raster 8-direction (4 symmetric opposing axes) screen-space contact AO pass with
+/// flat-slope cancellation, strict depth-discontinuity halo rejection, border-safe valid-axis
+/// normalization, luminance-weighted direct-light preservation, and Jimenez multi-bounce colored AO.
+priv fn preview_apply_ssao(
+    ctx: PreviewRenderContext,
+    zbuf: [f32],
+    mut hdr: Vec<f32>,
+) {
+    let pixel_count = ctx.width.to_u64() * ctx.height.to_u64()
+    if ctx.width < 4u32 || ctx.height < 4u32 || zbuf.len() < pixel_count || hdr.len() < pixel_count * 3u64 {
+        return
+    }
+    for i in 0..(pixel_count * 3u64) {
+        hdr[i] = preview_hdr_sanitize(hdr[i])
+    }
+    let near = ctx.basis.near
+    let max_dist: f32 = 32.0
+    let z_min = near / max_dist
+    let proj_num = (ctx.height.to_f32() * 0.5) / std.f32.max(ctx.basis.tan_half_y, 1.0e-4)
+    let max_x = ctx.width.to_i32() - 1
+    let max_y = ctx.height.to_i32() - 1
+    let w_u64 = ctx.width.to_u64()
+
+    for py in 0u32..ctx.height {
+        let py_i = py.to_i32()
+        let row = py.to_u64() * w_u64
+        for px in 0u32..ctx.width {
+            let pidx = row + px.to_u64()
+            let z_c = zbuf[pidx]
+            if !(z_c > z_min) { continue }
+
+            let px_i = px.to_i32()
+            let view_z = near / z_c
+            let proj_scale = proj_num / view_z
+            let inv_proj = 1.0 / std.f32.max(proj_scale, 1.0e-4)
+            let rad_px = std.f32.clamp(0.65 * proj_scale, 2.0, 14.0)
+            let bias = std.f32.max(0.014, view_z * 0.0022)
+
+            let s_out = std.f32.round(rad_px).to_i32()
+            let d_out = std.f32.max(1.0, std.f32.round(rad_px * 0.70710678)).to_i32()
+            let rw_out = s_out.to_f32() * inv_proj
+            let rw_out_d = d_out.to_f32() * 1.41421356 * inv_proj
+
+            let (o0, v0) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, s_out, 0, view_z, near, rw_out, bias)
+            let (o1, v1) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, 0, s_out, view_z, near, rw_out, bias)
+            let (o2, v2) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, d_out, d_out, view_z, near, rw_out_d, bias)
+            let (o3, v3) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, d_out, -d_out, view_z, near, rw_out_d, bias)
+            let occ_sum = o0 + o1 + o2 + o3
+            let valid_axes = v0 + v1 + v2 + v3
+            if s_out >= 4 {
+                let s_in = std.f32.max(1.0, std.f32.round(rad_px * 0.42)).to_i32()
+                let d_in = std.f32.max(1.0, std.f32.round(rad_px * 0.30)).to_i32()
+                let rw_in = s_in.to_f32() * inv_proj
+                let rw_in_d = d_in.to_f32() * 1.41421356 * inv_proj
+                let (i0, iv0) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, s_in, 0, view_z, near, rw_in, bias)
+                let (i1, iv1) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, 0, s_in, view_z, near, rw_in, bias)
+                let (i2, iv2) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, d_in, d_in, view_z, near, rw_in_d, bias)
+                let (i3, iv3) = preview_ssao_axis_occ(zbuf, w_u64, max_x, max_y, px_i, py_i, d_in, -d_in, view_z, near, rw_in_d, bias)
+                occ_sum += i0 + i1 + i2 + i3
+                valid_axes += iv0 + iv1 + iv2 + iv3
+            }
+            if valid_axes == 0u32 { continue }
+            let avg_occ = occ_sum / valid_axes.to_f32()
+            if !(avg_occ > 1.0e-5) { continue }
+
+            let dist_fade = 1.0 - geom_smoothstep(18.0, max_dist, view_z)
+            let base_ao = std.f32.clamp(1.0 - preview_sat(avg_occ * 1.65) * 0.55 * dist_fade, 0.45, 1.0)
+            let ho = pidx * 3u64
+            let r = hdr[ho]
+            let g = hdr[ho + 1u64]
+            let b = hdr[ho + 2u64]
+            // Gentle luminance-weighted preservation so direct sunlight & specular highlights keep punch
+            // while shadowed crevices and plant bases receive deep contact occlusion.
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let sunlit_preserve = geom_smoothstep(0.35, 2.2, luma) * 0.70
+            let ao = std.f32.lerp(base_ao, 1.0, sunlit_preserve)
+            let col_est = core.vec3(r / (r + 0.35), g / (g + 0.35), b / (b + 0.35))
+            let mb = preview_multi_bounce_ao(ao, col_est)
+            hdr[ho] = r * mb.x
+            hdr[ho + 1u64] = g * mb.y
+            hdr[ho + 2u64] = b * mb.z
+        }
+    }
+}
+
 priv fn preview_finish_scene_hdr(
     ctx: PreviewRenderContext,
     ground_y: f32,
     zbuf: [f32],
     mut hdr: Vec<f32>,
 ) -> Vec<u8> {
+    preview_apply_ssao(ctx, zbuf, mut hdr)
     preview_apply_volumetric_godrays(ctx, ground_y, zbuf, mut hdr)
     preview_apply_karis_bloom(ctx.width, ctx.height, mut hdr)
     preview_apply_lens_vignette(ctx.width, ctx.height, mut hdr)

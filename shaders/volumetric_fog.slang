@@ -41,9 +41,14 @@ void froxelScatterMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    float baseDensity = max(uM9.fogParams.z, 0.0);
+    if (baseDensity <= 0.0) {
+        gScatterOut[tid] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
     float fogNear = max(uM9.fogParams.x, 1e-3);
     float fogFar = max(uM9.fogParams.y, fogNear + 1.0);
-    float baseDensity = max(uM9.fogParams.z, 0.0);
     float fogAlbedo = saturate(uM9.fogParams.w);
     float depthRatio = fogFar / fogNear;
 
@@ -62,7 +67,24 @@ void froxelScatterMain(uint3 tid : SV_DispatchThreadID) {
     float3 centerWorldPos = reconstructFroxelWorldPos(ndc, centerZ);
 
     float groundY = uShade.fogColorAndGroundY.w;
-    float sigma = baseDensity * exp(-0.045 * max(worldPos.y - groundY, 0.0));
+    float heightAboveGround = max(worldPos.y - groundY, 0.0);
+    float heightFactor = exp(-0.045 * heightAboveGround);
+    float lowBand = exp(-0.14 * heightAboveGround);
+
+    float mistMod = 1.0;
+    if (lowBand >= 0.02) {
+        float2 windXZ = uShade.windDirAndStrength.xz;
+        float windLenSq = dot(windXZ, windXZ);
+        float2 windUnit = (windLenSq > 1e-6) ? (windXZ * rsqrt(max(windLenSq, 1e-6))) : float2(0.8, 0.6);
+        float windSpeed = 0.015 + 0.025 * max(uShade.windDirAndStrength.w, 0.0);
+        float2 windDrift = windUnit * (uShade.cameraPosAndTime.w * windSpeed);
+
+        float mist = valueNoise2D(worldPos.xz * 0.028 + windDrift);
+        float mistDetail = valueNoise2D(rotate37(worldPos.xz * 0.062) - windDrift * 1.4 + float2(11.3, 5.7));
+        float mistWisp = smoothstep(0.28, 0.82, mist * 0.68 + mistDetail * 0.32);
+        mistMod = lerp(1.0, lerp(0.55, 1.85, mistWisp), lowBand);
+    }
+    float sigma = baseDensity * heightFactor * mistMod;
 
     float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
     float3 L = (sunLenSq > 1e-10)

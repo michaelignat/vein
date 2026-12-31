@@ -472,6 +472,106 @@ public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensi
     return max(sky, float3(0.0, 0.0, 0.0));
 }
 
+// 37-degree 2D rotation for anti-tiling and organic multi-octave noise.
+public float2 rotate37(float2 p) {
+    const float cos37 = 0.79863551;
+    const float sin37 = 0.60181502;
+    return float2(cos37 * p.x - sin37 * p.y, sin37 * p.x + cos37 * p.y);
+}
+
+uint pcgHashU32(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float latticeHash2D(int2 p) {
+    uint h = pcgHashU32(uint(p.x) ^ pcgHashU32(uint(p.y)));
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+// Fast integer-lattice 2D value noise returning [0, 1] with cubic Hermite interpolation (no sin() hash).
+public float valueNoise2D(float2 p) {
+    float2 fl = floor(p);
+    int2 i = int2(fl);
+    float2 f = p - fl;
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = latticeHash2D(i);
+    float b = latticeHash2D(i + int2(1, 0));
+    float c = latticeHash2D(i + int2(0, 1));
+    float d = latticeHash2D(i + int2(1, 1));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+// Rationalized 80 km curved sky-dome intersection distance avoiding zenith cancellation.
+float domeDistance(float ry, float altitudeAboveCam) {
+    const float domeRadius = 80000.0;
+    float b = domeRadius * max(ry, 0.0);
+    float h = max(altitudeAboveCam, 1.0);
+    float c = h * (2.0 * domeRadius + h);
+    return c / max(sqrt(b * b + c) + b, 1e-4);
+}
+
+// Analytical 2-layer PNW cloud deck (1650 m altostratus banks + 6800 m cirrus streaks, 4 noise evals).
+public float3 evaluateCloudDeck(
+    float3 sky,
+    float3 R,
+    float3 L,
+    float intensity,
+    float4 cameraPosAndTime
+) {
+    float3 safeSky = max(sky, float3(0.0, 0.0, 0.0));
+    if (R.y <= 0.010) {
+        return safeSky;
+    }
+
+    float timeSec = cameraPosAndTime.w;
+    float lowDist = domeDistance(R.y, max(1650.0 - cameraPosAndTime.y, 1.0));
+    float2 lowPos = cameraPosAndTime.xz + R.xz * lowDist;
+    float2 lowUv = lowPos * 0.00042 + float2(timeSec * 0.0028, timeSec * 0.0011);
+    float lowN0 = valueNoise2D(lowUv);
+    float lowN1 = valueNoise2D(rotate37(lowUv) * 2.17 + float2(13.7, 7.3) + float2(timeSec * 0.0042, -timeSec * 0.0018));
+    float lowCloud = smoothstep(0.46, 0.78, lowN0 * 0.65 + lowN1 * 0.35);
+
+    float highDist = domeDistance(R.y, max(6800.0 - cameraPosAndTime.y, 1.0));
+    float2 highPos = cameraPosAndTime.xz + R.xz * highDist;
+    float2 highUv = rotate37(highPos * 0.00018) * float2(0.55, 2.15) + float2(timeSec * 0.0016, timeSec * 0.0006);
+    float highN0 = valueNoise2D(highUv);
+    float highN1 = valueNoise2D(rotate37(highUv) * 2.05 + float2(29.1, 41.3));
+    float cirrus = smoothstep(0.54, 0.86, highN0 * 0.62 + highN1 * 0.38) * 0.42;
+
+    const float g = 0.76;
+    const float g2 = g * g;
+    float cosTheta = clamp(dot(R, L), -1.0, 1.0);
+    float k = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    float hg = min((1.0 - g2) / (12.56637061 * k * sqrt(k)), 2.5);
+
+    float sunVis = smoothstep(-0.08, 0.08, L.y);
+    float safeIntensity = max(intensity, 0.0);
+    float sunIrrad = safeIntensity * sunVis;
+    float golden = 1.0 - smoothstep(0.05, 0.42, L.y);
+    float3 warmDay = float3(1.00, 0.96, 0.90);
+    float3 warmGolden = float3(1.18, 0.76, 0.44);
+    float3 sunTint = lerp(warmDay, warmGolden, golden);
+
+    float edge = 4.0 * lowCloud * (1.0 - lowCloud);
+    float3 slateShadow = float3(0.11, 0.15, 0.21) * safeIntensity * (0.20 + 0.80 * sunVis);
+    float underside = saturate(1.0 - lowCloud * 0.65) * (0.35 + 0.65 * saturate(cosTheta * 0.5 + 0.5));
+    float3 lowColor = slateShadow * (0.55 + 0.45 * (1.0 - lowCloud))
+        + sunTint * sunIrrad * (0.28 * underside + 0.42 * edge * hg);
+
+    float3 cirrusColor = float3(0.16, 0.20, 0.26) * safeIntensity * (0.20 + 0.80 * sunVis)
+        + sunTint * sunIrrad * (0.22 + 0.18 * hg);
+
+    float horizon = smoothstep(0.010, 0.11, R.y);
+    float cirrusAlpha = saturate(cirrus * horizon * 0.75);
+    float lowAlpha = saturate(lowCloud * horizon * 0.86);
+
+    float3 outSky = lerp(safeSky, max(cirrusColor, float3(0.0, 0.0, 0.0)), cirrusAlpha);
+    outSky = lerp(outSky, max(lowColor, float3(0.0, 0.0, 0.0)), lowAlpha);
+    return max(outSky, float3(0.0, 0.0, 0.0));
+}
+
 // Single-tap 3-cascade Reverse-Z CSM lookup shared by voxel GI injection and froxel volumetrics.
 public float sampleCsmSingleTap(
     float3 worldPos,
