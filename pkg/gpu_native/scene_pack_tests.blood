@@ -590,6 +590,54 @@ test "gpu_forest_camera produces finite Reverse-Z matrices and contains look-at 
     }
 }
 
+test "gpu_forest_camera_with_mood configures all 4 lighting moods accurately and parses mood names" {
+    assert gpu_forest_mood_id(.Golden) == NATIVE_MOOD_GOLDEN
+    assert gpu_forest_mood_id(.Overcast) == NATIVE_MOOD_OVERCAST
+    assert gpu_forest_mood_id(.Noon) == NATIVE_MOOD_NOON
+    assert gpu_forest_mood_id(.Dusk) == NATIVE_MOOD_DUSK
+
+    assert gpu_forest_mood_name(.Golden) == "golden"
+    assert gpu_forest_mood_name(.Overcast) == "overcast"
+    assert gpu_forest_mood_name(.Noon) == "noon"
+    assert gpu_forest_mood_name(.Dusk) == "dusk"
+
+    assert match parse_gpu_forest_mood("golden") { .Some(m) => m == .Golden, .None => false }
+    assert match parse_gpu_forest_mood("overcast") { .Some(m) => m == .Overcast, .None => false }
+    assert match parse_gpu_forest_mood("noon") { .Some(m) => m == .Noon, .None => false }
+    assert match parse_gpu_forest_mood("dusk") { .Some(m) => m == .Dusk, .None => false }
+    assert match parse_gpu_forest_mood("midnight") { .None => true, .Some(_) => false }
+    assert match parse_gpu_forest_mood("") { .None => true, .Some(_) => false }
+
+    let default_cam = gpu_forest_camera(.Clearing, 1280u32, 720u32, 0.5, true)
+    let golden_cam = gpu_forest_camera_with_mood(.Clearing, .Golden, 1280u32, 720u32, 0.5, true)
+    assert default_cam == golden_cam
+
+    let moods: [GpuForestMood; 4] = [.Golden, .Overcast, .Noon, .Dusk]
+    let exp_ids: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let exp_sun_i: [f32; 4] = [3.20, 0.00, 4.20, 2.15]
+    let exp_fog_r: [f32; 4] = [0.22, 0.36, 0.30, 0.105]
+    let exp_fog_g: [f32; 4] = [0.30, 0.46, 0.42, 0.145]
+    let exp_fog_b: [f32; 4] = [0.42, 0.49, 0.58, 0.285]
+    let exp_wind: [f32; 4] = [0.65, 0.32, 0.50, 0.24]
+    let exp_amb: [f32; 4] = [0.28, 0.43, 0.24, 0.22]
+
+    for i in 0u64..4u64 {
+        let cam = gpu_forest_camera_with_mood(.Clearing, moods[i], 1280u32, 720u32, 1.0, true)
+        assert cam.mood == exp_ids[i]
+        let sx = cam.sun_dir_and_intensity[0]
+        let sy = cam.sun_dir_and_intensity[1]
+        let sz = cam.sun_dir_and_intensity[2]
+        let s_len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+        assert std.f32.abs(s_len - 1.0) < 1.0e-4
+        assert std.f32.abs(cam.sun_dir_and_intensity[3] - exp_sun_i[i]) < 1.0e-5
+        assert std.f32.abs(cam.sky_color_and_ambient[3] - exp_amb[i]) < 1.0e-5
+        assert std.f32.abs(cam.fog_color[0] - exp_fog_r[i]) < 1.0e-5
+        assert std.f32.abs(cam.fog_color[1] - exp_fog_g[i]) < 1.0e-5
+        assert std.f32.abs(cam.fog_color[2] - exp_fog_b[i]) < 1.0e-5
+        assert std.f32.abs(cam.wind_strength - exp_wind[i]) < 1.0e-5
+    }
+}
+
 test "compute_forest_max_visible_clusters lifts legacy 262144 cap and clamps at GPU_FOREST_MAX_VISIBLE_CLUSTERS" {
     let cap = GPU_FOREST_MAX_VISIBLE_CLUSTERS
     let cap_u32 = cap.to_u32()

@@ -19,6 +19,12 @@ public static const uint MAT_CHARACTER = 6u;
 public static const uint MAT_WATER = 7u;
 public static const uint MAT_HORIZON = 8u;
 
+// Atmospheric lighting & photographic grading moods.
+public static const uint MOOD_GOLDEN = 0u;
+public static const uint MOOD_OVERCAST = 1u;
+public static const uint MOOD_NOON = 2u;
+public static const uint MOOD_DUSK = 3u;
+
 // 48 bytes
 public struct InstanceGpu {
     public float posX;
@@ -340,6 +346,66 @@ public float3 encodeDisplayColor(float3 hdr) {
     return linearToSrgb(agxTonemap(hdr * 1.15));
 }
 
+// Sun elevation spectral tint shared across direct shading, clouds, GI, and froxels.
+public float3 evaluateSunTint(float sunY) {
+    float golden = 1.0 - smoothstep(0.18, 0.62, sunY);
+    float dusk = 1.0 - smoothstep(0.04, 0.22, sunY);
+    float3 tint = lerp(float3(1.00, 0.975, 0.935), float3(1.12, 0.835, 0.570), golden);
+    return lerp(tint, float3(1.28, 0.605, 0.285), dusk);
+}
+
+// Post-AgX, pre-sRGB photographic look grade in display-linear RGB:
+// monotonic contrast S-curve, luminance-normalized split-toning, chroma-protected
+// saturation, and luminance-preserving gamut compression.
+public float3 applyPhotographicGrade(float3 mappedRgb, uint mood) {
+    float3 rgb = saturate(mappedRgb);
+    const float3 W = float3(0.2126, 0.7152, 0.0722);
+    float Y = saturate(dot(rgb, W));
+    if (Y <= 1e-6) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 shadowTint = float3(0.954, 0.997, 1.066);
+    float3 lightTint  = float3(1.048, 1.008, 0.932);
+    float k = 0.105;
+    float moodSat = 1.045;
+    if (mood == MOOD_OVERCAST) {
+        shadowTint = float3(0.952, 1.012, 1.052);
+        lightTint  = float3(0.986, 1.010, 1.016);
+        k = 0.085;
+        moodSat = 1.085;
+    } else if (mood == MOOD_NOON) {
+        shadowTint = float3(0.978, 1.000, 1.028);
+        lightTint  = float3(1.012, 1.002, 0.982);
+        k = 0.075;
+        moodSat = 1.025;
+    } else if (mood == MOOD_DUSK) {
+        shadowTint = float3(0.918, 0.960, 1.115);
+        lightTint  = float3(1.078, 1.002, 0.884);
+        k = 0.110;
+        moodSat = 1.055;
+    }
+
+    float Yc = saturate(Y + k * Y * (1.0 - Y) * (2.0 * Y - 1.0));
+    float shadowW = 1.0 - smoothstep(0.025, 0.32, Y);
+    float lightW = smoothstep(0.32, 0.82, Y);
+    float3 splitMul = lerp(float3(1.0, 1.0, 1.0), shadowTint, shadowW)
+                    * lerp(float3(1.0, 1.0, 1.0), lightTint, lightW);
+
+    float3 c = rgb * splitMul;
+    c *= Yc / max(dot(c, W), 1e-6);
+
+    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float effSat = 1.0 + (moodSat - 1.0) * (1.0 - smoothstep(0.18, 0.55, chroma));
+    float3 d = (c - float3(Yc, Yc, Yc)) * effSat;
+
+    float3 upper = select(d > 1e-6, (1.0 - Yc) / max(d, float3(1e-6, 1e-6, 1e-6)), float3(1.0, 1.0, 1.0));
+    float3 lower = select(d < -1e-6, Yc / max(-d, float3(1e-6, 1e-6, 1e-6)), float3(1.0, 1.0, 1.0));
+    float3 perChan = min(upper, lower);
+    float limit = min(perChan.r, min(perChan.g, perChan.b));
+    return saturate(float3(Yc, Yc, Yc) + d * saturate(limit));
+}
+
 public float4 decodeQuatSnorm16(uint rotXY, uint rotZW) {
     float2 xy = unpackSnorm16x2(rotXY);
     float2 zw = unpackSnorm16x2(rotZW);
@@ -485,6 +551,31 @@ public float3 evaluatePhysicalSkyNoSunDisk(float3 rayDir, float3 sunDir, float s
     return evaluatePhysicalSkyCore(rayDir, sunDir, sunIntensity, false);
 }
 
+// Weather-aware sky: CIE diffuse overcast luminance dome for MOOD_OVERCAST,
+// Rayleigh+Mie+Ozone physical sky for clear/golden/dusk moods.
+public float3 evaluateWeatherSky(
+    float3 rayDir,
+    float3 sunDir,
+    float sunIntensity,
+    float3 skyRGB,
+    uint mood,
+    bool includeSunDisk
+) {
+    if (mood == MOOD_OVERCAST) {
+        float rayLenSq = dot(rayDir, rayDir);
+        float3 v = (rayLenSq > 1e-10) ? (rayDir * rsqrt(rayLenSq)) : float3(0.0, 1.0, 0.0);
+        float mu = saturate(v.y);
+        float dome = (1.0 + 2.0 * mu) / 3.0;
+        float3 sky = max(skyRGB, float3(0.0, 0.0, 0.0)) * (0.65 + 0.75 * dome);
+        if (v.y < 0.0) {
+            float below = saturate(-v.y * 4.0);
+            sky = lerp(sky, sky * float3(0.45, 0.48, 0.42), below);
+        }
+        return max(sky, float3(0.0, 0.0, 0.0));
+    }
+    return evaluatePhysicalSkyCore(rayDir, sunDir, sunIntensity, includeSunDisk);
+}
+
 // Height-integrated analytical optical depth factor phi(x) = (1 - exp(-x)) / x
 // with Taylor expansion near zero and clamped exponent to avoid FP32 overflow.
 float opticalDepthPhi(float x) {
@@ -612,6 +703,88 @@ public float3 evaluateCloudDeck(
     float horizon = smoothstep(0.010, 0.11, R.y);
     float cirrusAlpha = saturate(cirrus * horizon * 0.75);
     float lowAlpha = saturate(lowCloud * horizon * 0.86);
+
+    float3 outSky = lerp(safeSky, max(cirrusColor, float3(0.0, 0.0, 0.0)), cirrusAlpha);
+    outSky = lerp(outSky, max(lowColor, float3(0.0, 0.0, 0.0)), lowAlpha);
+    return max(outSky, float3(0.0, 0.0, 0.0));
+}
+
+// Weather-aware 2-layer PNW cloud deck adapting coverage, opacity, and sun tint per mood.
+public float3 evaluateWeatherCloudDeck(
+    float3 sky,
+    float3 R,
+    float3 L,
+    float intensity,
+    float3 skyRGB,
+    float4 cameraPosAndTime,
+    uint mood
+) {
+    float3 safeSky = max(sky, float3(0.0, 0.0, 0.0));
+    if (R.y <= 0.010) {
+        return safeSky;
+    }
+
+    float timeSec = cameraPosAndTime.w;
+    float lowDist = domeDistance(R.y, max(1650.0 - cameraPosAndTime.y, 1.0));
+    float2 lowPos = cameraPosAndTime.xz + R.xz * lowDist;
+    float2 lowUv = lowPos * 0.00042 + float2(timeSec * 0.0028, timeSec * 0.0011);
+    float lowN0 = valueNoise2D(lowUv);
+    float lowN1 = valueNoise2D(rotate37(lowUv) * 2.17 + float2(13.7, 7.3) + float2(timeSec * 0.0042, -timeSec * 0.0018));
+    float lowBlend = lowN0 * 0.65 + lowN1 * 0.35;
+    float horizon = smoothstep(0.010, 0.11, R.y);
+
+    if (mood == MOOD_OVERCAST) {
+        float lowCloud = smoothstep(0.08, 0.42, lowBlend);
+        float thicknessMod = lerp(1.08, 0.86, smoothstep(0.12, 0.88, lowBlend));
+        float3 baseCloud = lerp(safeSky, max(skyRGB, float3(0.0, 0.0, 0.0)) * (0.68 + 0.56 * saturate(R.y)), 0.35);
+        float3 stratoColor = baseCloud * thicknessMod;
+        float lowAlpha = saturate(lowCloud * horizon * 0.98);
+        return max(lerp(safeSky, max(stratoColor, float3(0.0, 0.0, 0.0)), lowAlpha), float3(0.0, 0.0, 0.0));
+    }
+
+    float lowLo = 0.46;
+    float lowHi = 0.78;
+    float lowMaxOpacity = 0.86;
+    if (mood == MOOD_NOON) {
+        lowLo = 0.61;
+        lowHi = 0.88;
+        lowMaxOpacity = 0.72;
+    } else if (mood == MOOD_DUSK) {
+        lowLo = 0.42;
+        lowHi = 0.75;
+        lowMaxOpacity = 0.83;
+    }
+    float lowCloud = smoothstep(lowLo, lowHi, lowBlend);
+
+    float highDist = domeDistance(R.y, max(6800.0 - cameraPosAndTime.y, 1.0));
+    float2 highPos = cameraPosAndTime.xz + R.xz * highDist;
+    float2 highUv = rotate37(highPos * 0.00018) * float2(0.55, 2.15) + float2(timeSec * 0.0016, timeSec * 0.0006);
+    float highN0 = valueNoise2D(highUv);
+    float highN1 = valueNoise2D(rotate37(highUv) * 2.05 + float2(29.1, 41.3));
+    float cirrus = smoothstep(0.54, 0.86, highN0 * 0.62 + highN1 * 0.38) * 0.42;
+
+    const float g = 0.76;
+    const float g2 = g * g;
+    float cosTheta = clamp(dot(R, L), -1.0, 1.0);
+    float k = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    float hg = min((1.0 - g2) / (12.56637061 * k * sqrt(k)), 2.5);
+
+    float sunVis = smoothstep(-0.08, 0.08, L.y);
+    float safeIntensity = max(intensity, 0.0);
+    float sunIrrad = safeIntensity * sunVis;
+    float3 sunTint = evaluateSunTint(L.y);
+
+    float edge = 4.0 * lowCloud * (1.0 - lowCloud);
+    float3 slateShadow = float3(0.11, 0.15, 0.21) * safeIntensity * (0.20 + 0.80 * sunVis);
+    float underside = saturate(1.0 - lowCloud * 0.65) * (0.35 + 0.65 * saturate(cosTheta * 0.5 + 0.5));
+    float3 lowColor = slateShadow * (0.55 + 0.45 * (1.0 - lowCloud))
+        + sunTint * sunIrrad * (0.28 * underside + 0.42 * edge * hg);
+
+    float3 cirrusColor = float3(0.16, 0.20, 0.26) * safeIntensity * (0.20 + 0.80 * sunVis)
+        + sunTint * sunIrrad * (0.22 + 0.18 * hg);
+
+    float cirrusAlpha = saturate(cirrus * horizon * 0.75);
+    float lowAlpha = saturate(lowCloud * horizon * lowMaxOpacity);
 
     float3 outSky = lerp(safeSky, max(cirrusColor, float3(0.0, 0.0, 0.0)), cirrusAlpha);
     outSky = lerp(outSky, max(lowColor, float3(0.0, 0.0, 0.0)), lowAlpha);

@@ -679,6 +679,7 @@ test "preview_eval_physical_sky produces finite positive golden-hour optics with
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: true,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let no_disc = PreviewGroundBackdrop { has_asset: false, min_y: 0.0, cx: 0.0, cz: 0.0, foot_r: 1.0 }
@@ -806,6 +807,7 @@ test "preview_eval_forest_bounce_gi and volumetric light shafts respond to shado
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(2.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: true,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let ctx_occ = PreviewRenderContext {
@@ -815,6 +817,7 @@ test "preview_eval_forest_bounce_gi and volumetric light shafts respond to shado
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(2.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: true,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -873,6 +876,7 @@ test "M11 crevice moss/wetness masks and physical lens vignette stay within cali
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -907,6 +911,7 @@ test "M11 crevice moss/wetness masks and physical lens vignette stay within cali
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let flat_duff = preview_shade_surface_with_wetness(
@@ -1079,6 +1084,7 @@ test "Jimenez multi-bounce AO bounds and screen-space contact AO grounding + hal
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: preview_test_light(), shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: w, height: h, srgb_lut: preview_build_srgb_lut(),
     }
     let n_pix = w.to_u64() * h.to_u64()
@@ -1145,6 +1151,7 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -1215,6 +1222,7 @@ test "M15 terrain 3-biome splatting exposes slate granite on steep slopes and co
         sun_dir: core.vec3(0.0, 0.0, -1.0), light: back_light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let needle_sss = preview_shade_surface_with_wetness(
@@ -1245,6 +1253,7 @@ test "M16 MAT_WATER shading exhibits Fresnel reflection increase, shoreline foam
         sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.24, 0.32, 0.44), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let ctx_graze = PreviewRenderContext {
@@ -1252,6 +1261,7 @@ test "M16 MAT_WATER shading exhibits Fresnel reflection increase, shoreline foam
         sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.24, 0.32, 0.44), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -1365,6 +1375,7 @@ test "M16 MAT_TERRAIN wet shoreline darkens creek banks relative to dry terrain"
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -1394,6 +1405,7 @@ test "M16 MAT_TERRAIN wet shoreline darkens creek banks relative to dry terrain"
         sun_dir: core.vec3(0.0, 1.0, 0.0), light: iso_light, shadow: preview_shadow_map_disabled(),
         fog_color: core.vec3(0.2, 0.3, 0.4), fog_density: 0.0, fog_rho: 0.0,
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let wet_graze = preview_shade_surface_with_wetness(
@@ -1475,27 +1487,71 @@ test "M18 MAT_HORIZON is excluded from shadow map fitting/casting and renders fi
     let luma_under_h = preview_test_pixel_luma(img_with_h_canopy, 64u32, 32u32, 24u32)
     assert std.i32.abs(luma_ground.to_i32() - luma_under_h.to_i32()) <= 2
 
-    // 3) Shading parity: horizon_blend == 0.0 matches MAT_TERRAIN (wet = 0) seamlessly, and
-    //    forested/granite/snow slopes at full horizon_blend == 1.0 produce finite positive radiance.
+    // 3) Shading parity: horizon_blend == 0.0 matches MAT_TERRAIN (wet = 0) bit-for-bit across all 4 moods,
+    //    and forested/granite/snow slopes at full horizon_blend == 1.0 produce finite positive radiance.
+    let seam_pos = core.vec3(12.0, 2.0, -40.0)
+    let seam_n = core.vec3_normalize(core.vec3(0.08, 0.99, 0.10))
+    let seam_tint = core.vec3(0.06, 0.08, 0.04)
+    let seam_moods: [u32; 4] = [PREVIEW_MOOD_GOLDEN, PREVIEW_MOOD_OVERCAST, PREVIEW_MOOD_NOON, PREVIEW_MOOD_DUSK]
+    let seam_lights: [PreviewLight; 4] = [
+        light,
+        PreviewLight {
+            sun_dir: core.vec3_normalize(core.vec3(0.45, 0.80, -0.39)),
+            sun_color: core.vec3(0.0, 0.0, 0.0),
+            sky_color: core.vec3(0.62, 0.74, 0.80),
+            ground_color: core.vec3(0.12, 0.18, 0.11),
+        },
+        PreviewLight {
+            sun_dir: core.vec3_normalize(core.vec3(0.27, 0.94, -0.21)),
+            sun_color: core.vec3(10.5, 9.8, 8.8),
+            sky_color: core.vec3(0.42, 0.65, 1.02),
+            ground_color: core.vec3(0.14, 0.21, 0.10),
+        },
+        PreviewLight {
+            sun_dir: core.vec3_normalize(core.vec3(0.68, 0.075, -0.73)),
+            sun_color: core.vec3(9.5, 4.1, 1.75),
+            sky_color: core.vec3(0.18, 0.26, 0.48),
+            ground_color: core.vec3(0.08, 0.11, 0.13),
+        },
+    ]
+    let seam_fogs: [core.Vec3; 4] = [
+        fog,
+        core.vec3(0.42, 0.52, 0.56),
+        core.vec3(0.30, 0.42, 0.58),
+        core.vec3(0.14, 0.20, 0.36),
+    ]
+    for m_i in 0u64..4u64 {
+        let m_id = seam_moods[m_i]
+        let m_fd = preview_mood_fog_density(m_id)
+        let seam_ctx = PreviewRenderContext {
+            basis: preview_make_camera_basis(cam, w, h),
+            sun_dir: seam_lights[m_i].sun_dir, light: seam_lights[m_i],
+            shadow: preview_shadow_map_disabled(),
+            fog_color: seam_fogs[m_i], fog_density: m_fd,
+            fog_rho: preview_compute_fog_rho(cam.eye.y, 0.0, m_fd),
+            ground_y: 0.0, volumetric_fog: true,
+            mood: m_id,
+            width: w, height: h, srgb_lut: preview_build_srgb_lut(),
+        }
+        let terr_at_seam = preview_shade_surface_with_wetness(
+            seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_TERRAIN, 0u32, false, false, seam_ctx,
+        )
+        let hor_at_seam = preview_shade_surface_with_wetness(
+            seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_HORIZON, 0u32, false, false, seam_ctx,
+        )
+        assert terr_at_seam.x == hor_at_seam.x
+        assert terr_at_seam.y == hor_at_seam.y
+        assert terr_at_seam.z == hor_at_seam.z
+    }
+
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
         fog_color: fog, fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(cam.eye.y, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: true,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: w, height: h, srgb_lut: preview_build_srgb_lut(),
     }
-    let seam_pos = core.vec3(12.0, 2.0, -40.0)
-    let seam_n = core.vec3_normalize(core.vec3(0.08, 0.99, 0.10))
-    let seam_tint = core.vec3(0.06, 0.08, 0.04)
-    let terr_at_seam = preview_shade_surface_with_wetness(
-        seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
-    )
-    let hor_at_seam = preview_shade_surface_with_wetness(
-        seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_HORIZON, 0u32, false, false, ctx,
-    )
-    assert std.f32.abs(terr_at_seam.x - hor_at_seam.x) < 1.0e-5
-    assert std.f32.abs(terr_at_seam.y - hor_at_seam.y) < 1.0e-5
-    assert std.f32.abs(terr_at_seam.z - hor_at_seam.z) < 1.0e-5
 
     let forest_mtn = preview_shade_surface_with_wetness(
         core.vec3(14.0, 68.0, -480.0), core.vec3_normalize(core.vec3(0.18, 0.92, 0.34)),
@@ -1544,6 +1600,7 @@ test "M18 alpine aerial perspective transitions C1 across PREVIEW_VOL_MAX_DIST_M
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: true,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
 
@@ -1602,6 +1659,7 @@ test "M18 alpine aerial perspective transitions C1 across PREVIEW_VOL_MAX_DIST_M
         fog_density: PREVIEW_SCENE_FOG_DENSITY,
         fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
         ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
     }
     let nv_72 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M, ctx_nonvol)
@@ -1709,6 +1767,246 @@ test "M18 mixed-material shadow exclusion preserves opaque casters and pure hori
     assert order[0u64] == 1u64
     assert order[1u64] == 2u64
     assert order[2u64] == 0u64
+}
+
+test "M19 preview_apply_photographic_grade preserves black/white, bounds, and avoids neon chroma blowup across all 4 moods" {
+    let moods: [u32; 4] = [PREVIEW_MOOD_GOLDEN, PREVIEW_MOOD_OVERCAST, PREVIEW_MOOD_NOON, PREVIEW_MOOD_DUSK]
+    let nan_val = 0.0 / 0.0
+    let probes: [core.Vec3; 7] = [
+        core.vec3(0.0, 0.0, 0.0),
+        core.vec3(1.0, 1.0, 1.0),
+        core.vec3(0.10, 0.12, 0.14),
+        core.vec3(0.50, 0.50, 0.50),
+        core.vec3(0.85, 0.80, 0.72),
+        core.vec3(0.04, 0.82, 0.03),
+        core.vec3(nan_val, -0.5, 2.5),
+    ]
+
+    for m_i in 0u64..4u64 {
+        let mood = moods[m_i]
+        let blk = preview_apply_photographic_grade(core.vec3(0.0, 0.0, 0.0), mood)
+        assert blk.x == 0.0 && blk.y == 0.0 && blk.z == 0.0
+
+        let wht = preview_apply_photographic_grade(core.vec3(1.0, 1.0, 1.0), mood)
+        assert std.f32.abs(wht.x - 1.0) < 1.0e-5
+        assert std.f32.abs(wht.y - 1.0) < 1.0e-5
+        assert std.f32.abs(wht.z - 1.0) < 1.0e-5
+
+        for p_i in 0u64..7u64 {
+            let g = preview_apply_photographic_grade(probes[p_i], mood)
+            assert is_finite_f32(g.x) && is_finite_f32(g.y) && is_finite_f32(g.z)
+            assert g.x >= 0.0 && g.x <= 1.0
+            assert g.y >= 0.0 && g.y <= 1.0
+            assert g.z >= 0.0 && g.z <= 1.0
+        }
+
+        // High-chroma pine green (chroma = 0.79 > 0.55) is protected from neon chroma blowup.
+        let vivid_in = core.vec3(0.04, 0.82, 0.03)
+        let vivid_out = preview_apply_photographic_grade(vivid_in, mood)
+        let chroma_in = vivid_in.y - vivid_in.z
+        let chroma_out = std.f32.max(vivid_out.x, std.f32.max(vivid_out.y, vivid_out.z)) -
+            std.f32.min(vivid_out.x, std.f32.min(vivid_out.y, vivid_out.z))
+        assert vivid_out.y > vivid_out.x * 4.0
+        assert chroma_out <= chroma_in + 0.06
+    }
+
+    // Distinct moods produce distinct split-tone grades on shadows & highlights.
+    let shadow_in = core.vec3(0.14, 0.14, 0.14)
+    let sh_dusk = preview_apply_photographic_grade(shadow_in, PREVIEW_MOOD_DUSK)
+    let sh_noon = preview_apply_photographic_grade(shadow_in, PREVIEW_MOOD_NOON)
+    assert sh_dusk.z > sh_dusk.x
+    assert sh_dusk.z - sh_dusk.x > sh_noon.z - sh_noon.x
+}
+
+test "M19 render_scene_preview_aa_mood renders bright diffuse overcast (zero sun), golden, noon, and moody dusk scenes" {
+    let w: u32 = 64u32
+    let h: u32 = 40u32
+    let terrain = gen_terrain_patch(-20.0, -25.0, 40.0, 10u32, 101u32)
+    let tree = preview_test_colored_pine(42u32)
+    let meshes: Vec<RawMesh> = [terrain, tree]
+
+    let ty_cam = terrain_height(0.0, 6.0, 101u32)
+    let ty_t0 = terrain_height(-4.5, -7.0, 101u32)
+    let ty_t1 = terrain_height(4.8, -9.0, 101u32)
+    let instances: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(-4.5, ty_t0, -7.0), yaw_rad: 0.6, scale: core.vec3(1.0, 1.05, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(4.8, ty_t1, -9.0), yaw_rad: 2.0, scale: core.vec3(0.95, 1.1, 0.95) },
+    ]
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, ty_cam + 3.2, 6.0),
+        target: core.vec3(0.0, ty_t0 + 2.4, -8.0),
+        fov_y_rad: 0.78,
+    }
+    let ground_y = terrain_height(0.0, -10.0, 101u32) - 4.0
+
+    let golden_light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.60, 0.41, -0.68)),
+        sun_color: core.vec3(9.8, 6.6, 3.6),
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let overcast_light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.45, 0.80, -0.39)),
+        sun_color: core.vec3(0.0, 0.0, 0.0),
+        sky_color: core.vec3(0.62, 0.74, 0.80),
+        ground_color: core.vec3(0.12, 0.18, 0.11),
+    }
+    let noon_light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.27, 0.94, -0.21)),
+        sun_color: core.vec3(10.5, 9.8, 8.8),
+        sky_color: core.vec3(0.42, 0.65, 1.02),
+        ground_color: core.vec3(0.14, 0.21, 0.10),
+    }
+    let dusk_light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.68, 0.075, -0.73)),
+        sun_color: core.vec3(9.5, 4.1, 1.75),
+        sky_color: core.vec3(0.18, 0.26, 0.48),
+        ground_color: core.vec3(0.08, 0.11, 0.13),
+    }
+
+    let img_golden = render_scene_preview_aa_mood(
+        meshes, instances, cam, golden_light, core.vec3(0.17, 0.25, 0.36), ground_y, w, h, 1u32, PREVIEW_MOOD_GOLDEN,
+    )
+    let img_overcast = render_scene_preview_aa_mood(
+        meshes, instances, cam, overcast_light, core.vec3(0.42, 0.52, 0.56), ground_y, w, h, 1u32, PREVIEW_MOOD_OVERCAST,
+    )
+    let img_noon = render_scene_preview_aa_mood(
+        meshes, instances, cam, noon_light, core.vec3(0.30, 0.42, 0.58), ground_y, w, h, 1u32, PREVIEW_MOOD_NOON,
+    )
+    let img_dusk = render_scene_preview_aa_mood(
+        meshes, instances, cam, dusk_light, core.vec3(0.14, 0.20, 0.36), ground_y, w, h, 1u32, PREVIEW_MOOD_DUSK,
+    )
+
+    let expected_len = w.to_u64() * h.to_u64() * 4u64
+    assert img_golden.len() == expected_len
+    assert img_overcast.len() == expected_len
+    assert img_noon.len() == expected_len
+    assert img_dusk.len() == expected_len
+    assert preview_test_all_alpha_opaque(img_golden)
+    assert preview_test_all_alpha_opaque(img_overcast)
+    assert preview_test_all_alpha_opaque(img_noon)
+    assert preview_test_all_alpha_opaque(img_dusk)
+
+    let avg_golden = preview_test_mean_luma(img_golden)
+    let avg_overcast = preview_test_mean_luma(img_overcast)
+    let avg_noon = preview_test_mean_luma(img_noon)
+    let avg_dusk = preview_test_mean_luma(img_dusk)
+
+    // Overcast (with sun_color == (0,0,0)) must be brightly lit by CIE sky & clouds, NEVER black.
+    assert avg_overcast > 60.0
+    assert avg_golden > 55.0
+    assert avg_noon > 60.0
+    // Dusk with exp2(-0.10) exposure compensation stays moody and darker than Golden/Noon yet readable.
+    assert avg_dusk > 30.0 && avg_dusk < avg_golden
+    assert avg_dusk < avg_noon
+    assert preview_test_count_diff_pixels(img_golden, img_overcast) > 1200u64
+    assert preview_test_count_diff_pixels(img_golden, img_noon) > 1200u64
+    assert preview_test_count_diff_pixels(img_golden, img_dusk) > 1200u64
+    assert preview_test_count_diff_pixels(img_noon, img_overcast) > 1200u64
+    assert preview_test_count_diff_pixels(img_dusk, img_overcast) > 1200u64
+
+    // Dusk altitude-gated alpenglow: high mountain peak (> 350 m) gets significantly stronger direct sun than valley (< 40 m).
+    let dusk_ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, w, h),
+        sun_dir: dusk_light.sun_dir, light: dusk_light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.14, 0.20, 0.36), fog_density: 0.0, fog_rho: 0.0,
+        ground_y: 0.0, volumetric_fog: false, mood: PREVIEW_MOOD_DUSK,
+        width: w, height: h, srgb_lut: preview_build_srgb_lut(),
+    }
+    let mtn_n = core.vec3_normalize(core.vec3(0.60, 0.55, -0.58))
+    let low_slope = preview_shade_surface_with_wetness(
+        core.vec3(0.0, 25.0, -400.0), mtn_n, core.vec3(0.35, 0.35, 0.35), 1.0, 1.0,
+        core.MAT_HORIZON, 15u32, false, false, dusk_ctx,
+    )
+    let high_peak = preview_shade_surface_with_wetness(
+        core.vec3(0.0, 380.0, -400.0), mtn_n, core.vec3(0.35, 0.35, 0.35), 1.0, 1.0,
+        core.MAT_HORIZON, 15u32, false, false, dusk_ctx,
+    )
+    assert high_peak.x > low_slope.x * 3.0
+}
+
+test "M19 Overcast zero-sun foliage and fern shading is invariant to rotating sun_dir" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 2.2, 6.0),
+        target: core.vec3(0.0, 1.8, -4.0),
+        fov_y_rad: 0.78,
+    }
+
+    let sun_dirs: [core.Vec3; 4] = [
+        core.vec3_normalize(core.vec3(0.82, 0.14, 0.55)),
+        core.vec3_normalize(core.vec3(-0.55, 0.80, -0.24)),
+        core.vec3_normalize(core.vec3(0.0, 1.0, 0.0)),
+        core.vec3_normalize(core.vec3(-0.30, -0.15, -0.94)),
+    ]
+    let normals: [core.Vec3; 3] = [
+        core.vec3_normalize(core.vec3(0.20, 0.94, 0.28)),
+        core.vec3_normalize(core.vec3(0.85, 0.10, 0.52)),
+        core.vec3_normalize(core.vec3(-0.25, -0.88, 0.40)),
+    ]
+    let mats: [u32; 3] = [core.MAT_FOLIAGE, core.MAT_FOLIAGE, core.MAT_FERN]
+    let subs: [u32; 3] = [0u32, 1u32, 0u32]
+
+    let focus = core.Aabb { min: core.vec3(-8.0, -1.0, -12.0), max: core.vec3(8.0, 8.0, 4.0) }
+    let occluder = preview_test_ground_plane(3.5, 4.5)
+    let occ_inst = PreviewInstance { mesh_index: 0u32, pos: core.vec3(1.2, 0.0, -2.5), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }
+    let sample_pos = core.vec3(0.4, 1.6, -2.5)
+    let sample_albedo = core.vec3(0.045, 0.14, 0.032)
+
+    for m_i in 0u64..3u64 {
+        for n_i in 0u64..3u64 {
+            let ref_col = core.vec3_zero()
+            for s_i in 0u64..4u64 {
+                let sd = sun_dirs[s_i]
+                let ov_light = PreviewLight {
+                    sun_dir: sd,
+                    sun_color: core.vec3(0.0, 0.0, 0.0),
+                    sky_color: core.vec3(0.62, 0.74, 0.80),
+                    ground_color: core.vec3(0.12, 0.18, 0.11),
+                }
+                let sm = preview_shadow_map_new(focus, sd, 128u32, 1.05)
+                preview_shadow_rasterize_mesh_instance(occluder, occ_inst, false, mut sm)
+                let ctx = PreviewRenderContext {
+                    basis: preview_make_camera_basis(cam, w, h),
+                    sun_dir: sd, light: ov_light, shadow: sm,
+                    fog_color: core.vec3(0.42, 0.52, 0.56),
+                    fog_density: preview_mood_fog_density(PREVIEW_MOOD_OVERCAST),
+                    fog_rho: preview_compute_fog_rho(cam.eye.y, 0.0, preview_mood_fog_density(PREVIEW_MOOD_OVERCAST)),
+                    ground_y: 0.0, volumetric_fog: false,
+                    mood: PREVIEW_MOOD_OVERCAST,
+                    width: w, height: h, srgb_lut: preview_build_srgb_lut(),
+                }
+                let col = preview_shade_surface_with_wetness(
+                    sample_pos, normals[n_i], sample_albedo, 0.78, 0.0,
+                    mats[m_i], subs[m_i], true, false, ctx,
+                )
+                assert is_finite_f32(col.x) && is_finite_f32(col.y) && is_finite_f32(col.z)
+                assert col.y > 0.0
+                if s_i == 0u64 {
+                    ref_col = col
+                } else {
+                    assert col.x == ref_col.x
+                    assert col.y == ref_col.y
+                    assert col.z == ref_col.z
+                }
+            }
+        }
+    }
+}
+
+priv fn preview_test_mean_luma(rgba: [u8]) -> f32 {
+    let pixels = rgba.len() / 4u64
+    if pixels == 0u64 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..pixels {
+        let off = i * 4u64
+        sum += 0.2126 * rgba[off].to_f64() + 0.7152 * rgba[off + 1u64].to_f64() + 0.0722 * rgba[off + 2u64].to_f64()
+    }
+    (sum / pixels.to_f64()).to_f32()
 }
 
 priv fn preview_test_mixed_horizon_and_caster_mesh() -> RawMesh {

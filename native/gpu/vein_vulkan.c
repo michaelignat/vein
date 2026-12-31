@@ -3370,12 +3370,10 @@ int32_t vein_gpu_render_headless(
 
     VeinTaaUniforms taa_u;
     vein_fill_taa_uniforms(&taa_u, &dev->taa_state, camera, active_vp, cur_jitter, scene, width, height, debug_view);
-    if (!enable_taa) {
-        taa_u.reset = VEIN_TAA_RESET_BIT;
-    }
-    if (enable_bloom != 0u) {
-        taa_u.reset |= VEIN_TAA_BLOOM_BIT;
-    }
+    taa_u.reset = vein_pack_taa_flags(
+        (!enable_taa || (taa_u.reset & VEIN_TAA_RESET_BIT) != 0u) ? 1u : 0u,
+        enable_bloom,
+        camera->mood);
 
     const uint32_t m9_reset = hist_reset;
     const uint32_t m9_frame = m9_reset ? 0u : dev->taa_state.frame_index;
@@ -4266,7 +4264,8 @@ int32_t vein_gpu_render_headless(
             if (vkMapMemory(dev->device, dev->readback_rgba.memory, 0, hdr_bytes, 0, &mapped) != VK_SUCCESS) {
                 return -1;
             }
-            vein_convert_hdr16f_to_agx_rgba8((const uint16_t *)mapped, pixel_count, out_rgba8);
+            vein_convert_hdr16f_to_agx_rgba8_mood(
+                (const uint16_t *)mapped, out_rgba8, width, height, vein_sanitize_mood(camera->mood));
             vkUnmapMemory(dev->device, dev->readback_rgba.memory);
         }
     }

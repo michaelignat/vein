@@ -56,11 +56,13 @@ void voxelGiInjectMain(uint3 tid : SV_DispatchThreadID) {
     float4 albedoAlpha = unpackTintAO(attr.x);
     float3 geomN = decodeNormalSnorm8x3(attr.y);
 
+    uint mood = uM9.control.x >> 30u;
+
     float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
     float3 L = (sunLenSq > 1e-10)
         ? (uShade.sunDirAndIntensity.xyz * rsqrt(sunLenSq))
         : float3(0.0, 1.0, 0.0);
-    float3 sunLight = float3(1.0, 0.95, 0.86) * uShade.sunDirAndIntensity.w;
+    float3 sunLight = evaluateSunTint(L.y) * max(uShade.sunDirAndIntensity.w, 0.0);
 
     float3 camFwdRaw = uShade.viewProj[3].xyz;
     float camFwdLenSq = dot(camFwdRaw, camFwdRaw);
@@ -71,7 +73,13 @@ void voxelGiInjectMain(uint3 tid : SV_DispatchThreadID) {
     float csm = sampleCsmSingleTap(worldPos, geomN, viewDepth, uShade, gShadowMap, gShadowCmp);
     float nL = saturate(dot(geomN, L));
     float alpha = saturate(albedoAlpha.a);
-    float3 radiance = alpha * albedoAlpha.rgb * sunLight * nL * csm * 0.31830989;
+    float3 directIrrad = sunLight * nL * csm;
+    if (mood == MOOD_OVERCAST) {
+        float hemi = 0.28 + 0.72 * saturate(geomN.y * 0.5 + 0.5);
+        float3 diffuseSky = uShade.skyColorAndAmbient.rgb * hemi * 0.55;
+        directIrrad += diffuseSky;
+    }
+    float3 radiance = alpha * albedoAlpha.rgb * directIrrad * 0.31830989;
 
     gClipmapOut[tid] = float4(radiance, alpha);
 }

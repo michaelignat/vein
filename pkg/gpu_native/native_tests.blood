@@ -18,6 +18,13 @@ test "repr(C) FFI struct sizes and alignments match native/gpu/vein_gpu_abi.h" {
     assert std.mem.align_of<NativeFrameTimings>() == 8u64
     assert std.mem.size_of<NativeCamera>() == 336u64
     assert std.mem.align_of<NativeCamera>() == 4u64
+    assert NATIVE_MOOD_GOLDEN == 0u32
+    assert NATIVE_MOOD_OVERCAST == 1u32
+    assert NATIVE_MOOD_NOON == 2u32
+    assert NATIVE_MOOD_DUSK == 3u32
+    let empty_cam = native_camera_empty()
+    assert empty_cam.mood == NATIVE_MOOD_GOLDEN
+    assert empty_cam.pad1 == 0u32
     assert std.mem.size_of<NativeViewerConfig>() == 368u64
     assert std.mem.align_of<NativeViewerConfig>() == 4u64
     assert std.mem.size_of<NativeShaderBlob>() == 16u64

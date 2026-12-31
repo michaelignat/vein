@@ -118,6 +118,7 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
     int2 maxPx = int2(int(uTaa.width) - 1, int(uTaa.height) - 1);
     bool doReset = (uTaa.reset & 1u) != 0u;
     bool enableBloom = (uTaa.reset & 2u) != 0u;
+    uint mood = (uTaa.reset >> 2u) & 3u;
     bool useHistory = !doReset &&
         !(any(histUV <= 0.0) || any(histUV >= 1.0)) &&
         !(any(depthUV <= 0.0) || any(depthUV >= 1.0));
@@ -189,6 +190,15 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
     float nextHistAlpha = (tid.x == 0u && tid.y == 0u) ? adaptedEV : 1.0;
     gNextHistoryHdr[tid.xy] = float4(resolved, nextHistAlpha);
 
+    float moodEvBias = 0.0;
+    if (mood == MOOD_OVERCAST) {
+        moodEvBias = -0.15;
+    } else if (mood == MOOD_NOON) {
+        moodEvBias = -0.10;
+    } else if (mood == MOOD_DUSK) {
+        moodEvBias = -0.75;
+    }
+
     float3 finalHdr = resolved;
     float vig = 1.0;
     if (enableBloom) {
@@ -202,6 +212,11 @@ void taaResolveMain(uint3 tid : SV_DispatchThreadID) {
         float vDenom = 1.0 + 0.085 * dot(q, q);
         vig = 1.0 / (vDenom * vDenom);
     }
-    float3 exposedHdr = finalHdr * (exp2(adaptedEV) * vig);
-    gOutDisplay[tid.xy] = float4(encodeDisplayColor(exposedHdr), 1.0);
+    float3 exposedHdr = finalHdr * (exp2(adaptedEV + moodEvBias) * vig);
+    float3 mapped = agxTonemap(exposedHdr * 1.15);
+    float3 graded = applyPhotographicGrade(mapped, mood);
+    float3 encoded = linearToSrgb(graded);
+    float ditherN = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715))));
+    float3 dithered = saturate(encoded + (ditherN - 0.5) / 255.0);
+    gOutDisplay[tid.xy] = float4(dithered, 1.0);
 }

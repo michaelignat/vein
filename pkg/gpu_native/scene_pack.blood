@@ -39,6 +39,46 @@ pub fn gpu_forest_preset_name(preset: GpuForestPreset) -> str {
     }
 }
 
+@derive(Copy, Eq)
+pub enum GpuForestMood {
+    Golden
+    Overcast
+    Noon
+    Dusk
+}
+
+pub fn gpu_forest_mood_id(mood: GpuForestMood) -> u32 {
+    match mood {
+        .Golden => NATIVE_MOOD_GOLDEN
+        .Overcast => NATIVE_MOOD_OVERCAST
+        .Noon => NATIVE_MOOD_NOON
+        .Dusk => NATIVE_MOOD_DUSK
+    }
+}
+
+pub fn gpu_forest_mood_name(mood: GpuForestMood) -> str {
+    match mood {
+        .Golden => "golden"
+        .Overcast => "overcast"
+        .Noon => "noon"
+        .Dusk => "dusk"
+    }
+}
+
+pub fn parse_gpu_forest_mood(name: str) -> Option<GpuForestMood> {
+    if name == "golden" {
+        .Some(.Golden)
+    } else if name == "overcast" {
+        .Some(.Overcast)
+    } else if name == "noon" {
+        .Some(.Noon)
+    } else if name == "dusk" {
+        .Some(.Dusk)
+    } else {
+        .None
+    }
+}
+
 pub struct PackedGpuForest {
     pub instances: Vec<NativeInstanceGpu>
     pub clusters: Vec<NativeClusterHeader>
@@ -1439,9 +1479,11 @@ priv fn mat4_to_col_major(m: core.Mat4) -> [f32; 16] {
 }
 
 /// Builds a column-major right-handed infinite Reverse-Z `NativeCamera` with normalized
-/// inward frustum planes, golden-hour PNW lighting, wind, and valley height fog.
-pub fn gpu_forest_camera(
+/// inward frustum planes and mood-calibrated PNW lighting, wind, and valley height fog
+/// matching `vein_apply_forest_mood` in `native/gpu/vein_gpu_common.h`.
+pub fn gpu_forest_camera_with_mood(
     preset: GpuForestPreset,
+    mood: GpuForestMood,
     width: u32,
     height: u32,
     time_sec: f32,
@@ -1466,7 +1508,48 @@ pub fn gpu_forest_camera(
 
     // pixelsPerUnit / maxErrorPx with crisp 1.5 px CLOD screen-space error budget.
     let lod_scale = (0.5 * safe_h.to_f32() * proj.c1.y) / 1.5
-    let sun = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
+    let (sun_raw, sun_intensity, sky, ambient, fog, wind_strength): (
+        core.Vec3,
+        f32,
+        core.Vec3,
+        f32,
+        core.Vec3,
+        f32,
+    ) = match mood {
+        .Golden => (
+            core.vec3(0.60, 0.41, -0.68),
+            3.20,
+            core.vec3(0.35, 0.56, 0.88),
+            0.28,
+            core.vec3(0.22, 0.30, 0.42),
+            0.65,
+        )
+        .Overcast => (
+            core.vec3(0.45, 0.80, -0.39),
+            0.00,
+            core.vec3(0.54, 0.65, 0.70),
+            0.43,
+            core.vec3(0.36, 0.46, 0.49),
+            0.32,
+        )
+        .Noon => (
+            core.vec3(0.27, 0.94, -0.21),
+            4.20,
+            core.vec3(0.40, 0.62, 0.96),
+            0.24,
+            core.vec3(0.30, 0.42, 0.58),
+            0.50,
+        )
+        .Dusk => (
+            core.vec3(0.68, 0.075, -0.73),
+            2.15,
+            core.vec3(0.105, 0.165, 0.345),
+            0.22,
+            core.vec3(0.105, 0.145, 0.285),
+            0.24,
+        )
+    }
+    let sun = core.vec3_normalize(sun_raw)
 
     NativeCamera {
         view: mat4_to_col_major(view),
@@ -1481,17 +1564,29 @@ pub fn gpu_forest_camera(
         ],
         camera_pos_and_lod_scale: [eye.x, eye.y, eye.z, lod_scale],
         proj_params: [proj.c0.x, proj.c1.y, near_plane, 0.0],
-        sun_dir_and_intensity: [sun.x, sun.y, sun.z, 3.2],
-        sky_color_and_ambient: [0.35, 0.56, 0.88, 0.28],
+        sun_dir_and_intensity: [sun.x, sun.y, sun.z, sun_intensity],
+        sky_color_and_ambient: [sky.x, sky.y, sky.z, ambient],
         enable_hiz: if enable_hiz { 1u32 } else { 0u32 },
         time_sec: time_sec,
-        pad0: 0u32,
+        mood: gpu_forest_mood_id(mood),
         pad1: 0u32,
         wind_dir: [0.89442719, 0.0, 0.44721360],
-        wind_strength: 0.65,
-        fog_color: [0.22, 0.30, 0.42],
+        wind_strength: wind_strength,
+        fog_color: [fog.x, fog.y, fog.z],
         ground_y: ground_y,
     }
+}
+
+/// Builds a column-major right-handed infinite Reverse-Z `NativeCamera` with normalized
+/// inward frustum planes, golden-hour PNW lighting, wind, and valley height fog.
+pub fn gpu_forest_camera(
+    preset: GpuForestPreset,
+    width: u32,
+    height: u32,
+    time_sec: f32,
+    enable_hiz: bool,
+) -> NativeCamera {
+    gpu_forest_camera_with_mood(preset, .Golden, width, height, time_sec, enable_hiz)
 }
 
 /// Computes the visible-cluster buffer capacity for a packed forest upload, preserving the

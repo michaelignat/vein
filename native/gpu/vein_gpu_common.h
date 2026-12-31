@@ -51,6 +51,77 @@ typedef struct VeinCsmCascades {
     float texel_world[VEIN_CSM_CASCADE_COUNT];        // world-space shadow texel size per cascade
 } VeinCsmCascades;
 
+static inline uint32_t vein_sanitize_mood(uint32_t mood) {
+    return (mood <= VEIN_MOOD_DUSK) ? mood : VEIN_MOOD_GOLDEN;
+}
+
+static inline const char *vein_mood_name(uint32_t mood) {
+    switch (vein_sanitize_mood(mood)) {
+        case VEIN_MOOD_OVERCAST: return "Overcast";
+        case VEIN_MOOD_NOON:     return "Noon";
+        case VEIN_MOOD_DUSK:     return "Dusk";
+        case VEIN_MOOD_GOLDEN:
+        default:                 return "Golden";
+    }
+}
+
+static inline void vein_apply_forest_mood(VeinCamera *cam, uint32_t mood) {
+    if (!cam) {
+        return;
+    }
+    const uint32_t m = vein_sanitize_mood(mood);
+    cam->mood = m;
+
+    float sx = 0.60f, sy = 0.41f, sz = -0.68f, sun_intensity = 3.20f;
+    float sky_r = 0.35f, sky_g = 0.56f, sky_b = 0.88f, ambient = 0.28f;
+    float fog_r = 0.22f, fog_g = 0.30f, fog_b = 0.42f;
+    float wind_strength = 0.65f;
+
+    switch (m) {
+        case VEIN_MOOD_OVERCAST:
+            sx = 0.45f; sy = 0.80f; sz = -0.39f; sun_intensity = 0.00f;
+            sky_r = 0.54f; sky_g = 0.65f; sky_b = 0.70f; ambient = 0.43f;
+            fog_r = 0.36f; fog_g = 0.46f; fog_b = 0.49f;
+            wind_strength = 0.32f;
+            break;
+        case VEIN_MOOD_NOON:
+            sx = 0.27f; sy = 0.94f; sz = -0.21f; sun_intensity = 4.20f;
+            sky_r = 0.40f; sky_g = 0.62f; sky_b = 0.96f; ambient = 0.24f;
+            fog_r = 0.30f; fog_g = 0.42f; fog_b = 0.58f;
+            wind_strength = 0.50f;
+            break;
+        case VEIN_MOOD_DUSK:
+            sx = 0.68f; sy = 0.075f; sz = -0.73f; sun_intensity = 2.15f;
+            sky_r = 0.105f; sky_g = 0.165f; sky_b = 0.345f; ambient = 0.22f;
+            fog_r = 0.105f; fog_g = 0.145f; fog_b = 0.285f;
+            wind_strength = 0.24f;
+            break;
+        case VEIN_MOOD_GOLDEN:
+        default:
+            break;
+    }
+
+    const float inv_len = 1.0f / sqrtf(sx * sx + sy * sy + sz * sz);
+    cam->sun_dir_and_intensity[0] = sx * inv_len;
+    cam->sun_dir_and_intensity[1] = sy * inv_len;
+    cam->sun_dir_and_intensity[2] = sz * inv_len;
+    cam->sun_dir_and_intensity[3] = sun_intensity;
+    cam->sky_color_and_ambient[0] = sky_r;
+    cam->sky_color_and_ambient[1] = sky_g;
+    cam->sky_color_and_ambient[2] = sky_b;
+    cam->sky_color_and_ambient[3] = ambient;
+    cam->fog_color[0] = fog_r;
+    cam->fog_color[1] = fog_g;
+    cam->fog_color[2] = fog_b;
+    cam->wind_strength = wind_strength;
+}
+
+static inline uint32_t vein_pack_taa_flags(uint32_t reset_bit, uint32_t bloom_bit, uint32_t mood) {
+    return (reset_bit ? VEIN_TAA_RESET_BIT : 0u) |
+           (bloom_bit ? VEIN_TAA_BLOOM_BIT : 0u) |
+           ((vein_sanitize_mood(mood) & 3u) << 2u);
+}
+
 static inline uint32_t vein_div_ceil_u32(uint32_t a, uint32_t b) {
     if (b == 0u) {
         return 0u;
@@ -383,7 +454,7 @@ static inline void vein_fill_shade_uniforms(
         out->sun_dir_and_intensity[0] = 0.45f;
         out->sun_dir_and_intensity[1] = 0.80f;
         out->sun_dir_and_intensity[2] = 0.39f;
-        out->sun_dir_and_intensity[3] = 2.2f;
+        out->sun_dir_and_intensity[3] = (vein_sanitize_mood(camera->mood) == VEIN_MOOD_OVERCAST) ? 0.0f : 2.2f;
     }
     float sky_sum = camera->sky_color_and_ambient[0] + camera->sky_color_and_ambient[1] + camera->sky_color_and_ambient[2];
     if (sky_sum > 1e-6f) {
@@ -806,6 +877,7 @@ typedef struct VeinTaaHistoryState {
     uint32_t history_idx;
     uint32_t valid;
     uint32_t frame_index;
+    uint32_t prev_mood;
     const void *last_scene;
     float prev_vp[16];
     float prev_jitter[2];
@@ -828,6 +900,10 @@ static inline uint32_t vein_taa_should_reset(
     uint32_t debug_view
 ) {
     if (!st || !st->valid || st->last_scene != scene_key || debug_view != 0u) {
+        return 1u;
+    }
+    const uint32_t cur_mood = camera ? vein_sanitize_mood(camera->mood) : VEIN_MOOD_GOLDEN;
+    if (cur_mood != st->prev_mood) {
         return 1u;
     }
     float cur_sun[3], cur_pos[3];
@@ -898,6 +974,7 @@ static inline void vein_taa_history_commit(
         st->history_idx ^= 1u;
         st->valid = 1u;
         st->frame_index = was_reset ? 1u : (st->frame_index + 1u);
+        st->prev_mood = camera ? vein_sanitize_mood(camera->mood) : VEIN_MOOD_GOLDEN;
         st->last_scene = scene_key;
         memcpy(st->prev_vp, active_vp, sizeof(st->prev_vp));
         st->prev_jitter[0] = cur_jitter[0];
@@ -972,6 +1049,25 @@ static inline float vein_clamp01(float x) {
     return (x < 0.0f) ? 0.0f : ((x > 1.0f) ? 1.0f : x);
 }
 
+static inline float vein_smoothstep(float edge0, float edge1, float x) {
+    const float t = vein_clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float vein_fractf(float x) {
+    return x - floorf(x);
+}
+
+static inline float vein_mood_ev_bias(uint32_t mood) {
+    switch (vein_sanitize_mood(mood)) {
+        case VEIN_MOOD_OVERCAST: return -0.15f;
+        case VEIN_MOOD_NOON:     return -0.10f;
+        case VEIN_MOOD_DUSK:     return -0.75f;
+        case VEIN_MOOD_GOLDEN:
+        default:                 return 0.0f;
+    }
+}
+
 static inline float vein_linear_to_srgb_channel(float c) {
     c = vein_clamp01(c);
     if (c <= 0.0031308f) {
@@ -980,8 +1076,129 @@ static inline float vein_linear_to_srgb_channel(float c) {
     return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
 }
 
+static inline void vein_agx_tonemap_rgb(
+    float hr,
+    float hg,
+    float hb,
+    float *out_r,
+    float *out_g,
+    float *out_b
+) {
+    hr = fmaxf(hr, 0.0f);
+    hg = fmaxf(hg, 0.0f);
+    hb = fmaxf(hb, 0.0f);
+
+    const float in_r = 0.842479f * hr + 0.078434f * hg + 0.079224f * hb;
+    const float in_g = 0.042328f * hr + 0.878469f * hg + 0.079166f * hb;
+    const float in_b = 0.042375f * hr + 0.078434f * hg + 0.879143f * hb;
+
+    const float xr = vein_clamp01((log2f(fmaxf(in_r, 1e-10f)) + 12.47393f) / 16.5f);
+    const float xg = vein_clamp01((log2f(fmaxf(in_g, 1e-10f)) + 12.47393f) / 16.5f);
+    const float xb = vein_clamp01((log2f(fmaxf(in_b, 1e-10f)) + 12.47393f) / 16.5f);
+
+    const float xr2 = xr * xr, xr4 = xr2 * xr2;
+    const float xg2 = xg * xg, xg4 = xg2 * xg2;
+    const float xb2 = xb * xb, xb4 = xb2 * xb2;
+
+    const float yr = 15.5f * xr4 * xr2 - 40.14f * xr4 * xr + 31.96f * xr4 - 6.868f * xr2 * xr + 0.4298f * xr2 + 0.1191f * xr - 0.00232f;
+    const float yg = 15.5f * xg4 * xg2 - 40.14f * xg4 * xg + 31.96f * xg4 - 6.868f * xg2 * xg + 0.4298f * xg2 + 0.1191f * xg - 0.00232f;
+    const float yb = 15.5f * xb4 * xb2 - 40.14f * xb4 * xb + 31.96f * xb4 - 6.868f * xb2 * xb + 0.4298f * xb2 + 0.1191f * xb - 0.00232f;
+
+    *out_r = powf(fmaxf( 1.1968790f * yr - 0.0980213f * yg - 0.0990301f * yb, 0.0f), 2.2f);
+    *out_g = powf(fmaxf(-0.0528966f * yr + 1.1519027f * yg - 0.0989610f * yb, 0.0f), 2.2f);
+    *out_b = powf(fmaxf(-0.0529707f * yr - 0.0980440f * yg + 1.1510736f * yb, 0.0f), 2.2f);
+}
+
+// Exact C23 mirror of abi.slang applyPhotographicGrade (Rec.709 S-curve, per-mood split-tone,
+// luminance normalization, chroma-protected saturation, and luminance-preserving gamut compression).
+static inline void vein_apply_photographic_grade_rgb(
+    float *r,
+    float *g,
+    float *b,
+    uint32_t mood
+) {
+    if (!r || !g || !b) {
+        return;
+    }
+    const float rgb_r = vein_clamp01(*r);
+    const float rgb_g = vein_clamp01(*g);
+    const float rgb_b = vein_clamp01(*b);
+    const float wr = 0.2126f, wg = 0.7152f, wb = 0.0722f;
+    const float Y = vein_clamp01(rgb_r * wr + rgb_g * wg + rgb_b * wb);
+    if (!(Y > 1e-6f)) {
+        *r = 0.0f;
+        *g = 0.0f;
+        *b = 0.0f;
+        return;
+    }
+
+    const uint32_t m = vein_sanitize_mood(mood);
+    float sh_r = 0.954f, sh_g = 0.997f, sh_b = 1.066f;
+    float hi_r = 1.048f, hi_g = 1.008f, hi_b = 0.932f;
+    float k = 0.105f;
+    float mood_sat = 1.045f;
+    if (m == VEIN_MOOD_OVERCAST) {
+        sh_r = 0.952f; sh_g = 1.012f; sh_b = 1.052f;
+        hi_r = 0.986f; hi_g = 1.010f; hi_b = 1.016f;
+        k = 0.085f;
+        mood_sat = 1.085f;
+    } else if (m == VEIN_MOOD_NOON) {
+        sh_r = 0.978f; sh_g = 1.000f; sh_b = 1.028f;
+        hi_r = 1.012f; hi_g = 1.002f; hi_b = 0.982f;
+        k = 0.075f;
+        mood_sat = 1.025f;
+    } else if (m == VEIN_MOOD_DUSK) {
+        sh_r = 0.918f; sh_g = 0.960f; sh_b = 1.115f;
+        hi_r = 1.078f; hi_g = 1.002f; hi_b = 0.884f;
+        k = 0.110f;
+        mood_sat = 1.055f;
+    }
+
+    const float Yc = vein_clamp01(Y + k * Y * (1.0f - Y) * (2.0f * Y - 1.0f));
+    const float shadow_w = 1.0f - vein_smoothstep(0.025f, 0.32f, Y);
+    const float light_w = vein_smoothstep(0.32f, 0.82f, Y);
+
+    const float split_r = (1.0f + (sh_r - 1.0f) * shadow_w) * (1.0f + (hi_r - 1.0f) * light_w);
+    const float split_g = (1.0f + (sh_g - 1.0f) * shadow_w) * (1.0f + (hi_g - 1.0f) * light_w);
+    const float split_b = (1.0f + (sh_b - 1.0f) * shadow_w) * (1.0f + (hi_b - 1.0f) * light_w);
+
+    float cr = rgb_r * split_r;
+    float cg = rgb_g * split_g;
+    float cb = rgb_b * split_b;
+    const float lum_scale = Yc / fmaxf(cr * wr + cg * wg + cb * wb, 1e-6f);
+    cr *= lum_scale;
+    cg *= lum_scale;
+    cb *= lum_scale;
+
+    const float c_max = fmaxf(cr, fmaxf(cg, cb));
+    const float c_min = fminf(cr, fminf(cg, cb));
+    const float chroma = c_max - c_min;
+    const float eff_sat = 1.0f + (mood_sat - 1.0f) * (1.0f - vein_smoothstep(0.18f, 0.55f, chroma));
+
+    const float dr = (cr - Yc) * eff_sat;
+    const float dg = (cg - Yc) * eff_sat;
+    const float db = (cb - Yc) * eff_sat;
+
+    const float up_r = (dr > 1e-6f) ? ((1.0f - Yc) / fmaxf(dr, 1e-6f)) : 1.0f;
+    const float up_g = (dg > 1e-6f) ? ((1.0f - Yc) / fmaxf(dg, 1e-6f)) : 1.0f;
+    const float up_b = (db > 1e-6f) ? ((1.0f - Yc) / fmaxf(db, 1e-6f)) : 1.0f;
+
+    const float lo_r = (dr < -1e-6f) ? (Yc / fmaxf(-dr, 1e-6f)) : 1.0f;
+    const float lo_g = (dg < -1e-6f) ? (Yc / fmaxf(-dg, 1e-6f)) : 1.0f;
+    const float lo_b = (db < -1e-6f) ? (Yc / fmaxf(-db, 1e-6f)) : 1.0f;
+
+    const float lim_r = fminf(up_r, lo_r);
+    const float lim_g = fminf(up_g, lo_g);
+    const float lim_b = fminf(up_b, lo_b);
+    const float limit = vein_clamp01(fminf(lim_r, fminf(lim_g, lim_b)));
+
+    *r = vein_clamp01(Yc + dr * limit);
+    *g = vein_clamp01(Yc + dg * limit);
+    *b = vein_clamp01(Yc + db * limit);
+}
+
 // Exact C23 mirror of abi.slang agxTonemap(hdr * 1.15) -> linearToSrgb.
-// Used when callers omit optional taa_resolve so legacy 5-shader bundles read back exact AgX sRGB8.
+// Kept intact for legacy callers and harness tests.
 static inline void vein_convert_hdr16f_to_agx_rgba8(
     const uint16_t *hdr_rgba16f,
     uint32_t pixel_count,
@@ -1000,30 +1217,8 @@ static inline void vein_convert_hdr16f_to_agx_rgba8(
             sg = vein_clamp01(g_raw);
             sb = vein_clamp01(b_raw);
         } else {
-            const float hr = fmaxf(r_raw * 1.15f, 0.0f);
-            const float hg = fmaxf(g_raw * 1.15f, 0.0f);
-            const float hb = fmaxf(b_raw * 1.15f, 0.0f);
-
-            const float in_r = 0.842479f * hr + 0.078434f * hg + 0.079224f * hb;
-            const float in_g = 0.042328f * hr + 0.878469f * hg + 0.079166f * hb;
-            const float in_b = 0.042375f * hr + 0.078434f * hg + 0.879143f * hb;
-
-            const float xr = vein_clamp01((log2f(fmaxf(in_r, 1e-10f)) + 12.47393f) / 16.5f);
-            const float xg = vein_clamp01((log2f(fmaxf(in_g, 1e-10f)) + 12.47393f) / 16.5f);
-            const float xb = vein_clamp01((log2f(fmaxf(in_b, 1e-10f)) + 12.47393f) / 16.5f);
-
-            const float xr2 = xr * xr, xr4 = xr2 * xr2;
-            const float xg2 = xg * xg, xg4 = xg2 * xg2;
-            const float xb2 = xb * xb, xb4 = xb2 * xb2;
-
-            const float yr = 15.5f * xr4 * xr2 - 40.14f * xr4 * xr + 31.96f * xr4 - 6.868f * xr2 * xr + 0.4298f * xr2 + 0.1191f * xr - 0.00232f;
-            const float yg = 15.5f * xg4 * xg2 - 40.14f * xg4 * xg + 31.96f * xg4 - 6.868f * xg2 * xg + 0.4298f * xg2 + 0.1191f * xg - 0.00232f;
-            const float yb = 15.5f * xb4 * xb2 - 40.14f * xb4 * xb + 31.96f * xb4 - 6.868f * xb2 * xb + 0.4298f * xb2 + 0.1191f * xb - 0.00232f;
-
-            const float or_lin = powf(fmaxf( 1.1968790f * yr - 0.0980213f * yg - 0.0990301f * yb, 0.0f), 2.2f);
-            const float og_lin = powf(fmaxf(-0.0528966f * yr + 1.1519027f * yg - 0.0989610f * yb, 0.0f), 2.2f);
-            const float ob_lin = powf(fmaxf(-0.0529707f * yr - 0.0980440f * yg + 1.1510736f * yb, 0.0f), 2.2f);
-
+            float or_lin = 0.0f, og_lin = 0.0f, ob_lin = 0.0f;
+            vein_agx_tonemap_rgb(r_raw * 1.15f, g_raw * 1.15f, b_raw * 1.15f, &or_lin, &og_lin, &ob_lin);
             sr = vein_linear_to_srgb_channel(or_lin);
             sg = vein_linear_to_srgb_channel(og_lin);
             sb = vein_linear_to_srgb_channel(ob_lin);
@@ -1033,6 +1228,60 @@ static inline void vein_convert_hdr16f_to_agx_rgba8(
         out_rgba8[i * 4u + 1u] = (uint8_t)(sg * 255.0f + 0.5f);
         out_rgba8[i * 4u + 2u] = (uint8_t)(sb * 255.0f + 0.5f);
         out_rgba8[i * 4u + 3u] = 255u;
+    }
+}
+
+// Mood-aware C23 mirror of taa_resolve.slang display conversion for no-TAA fallback bundles:
+// mood EV bias -> AgX(hdr * 1.15) -> applyPhotographicGrade -> IEC sRGB + monochromatic IGN dither.
+static inline void vein_convert_hdr16f_to_agx_rgba8_mood(
+    const uint16_t *src_rgba16f,
+    uint8_t *dst_rgba8,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mood
+) {
+    if (!src_rgba16f || !dst_rgba8 || width == 0u || height == 0u) {
+        return;
+    }
+    const uint32_t m = vein_sanitize_mood(mood);
+    const float exposure_mul = exp2f(vein_mood_ev_bias(m)) * 1.15f;
+
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = 0u; x < width; ++x) {
+            const size_t i = (size_t)y * (size_t)width + (size_t)x;
+            const float r_raw = vein_f16_to_f32(src_rgba16f[i * 4u + 0u]);
+            const float g_raw = vein_f16_to_f32(src_rgba16f[i * 4u + 1u]);
+            const float b_raw = vein_f16_to_f32(src_rgba16f[i * 4u + 2u]);
+            const float a_raw = vein_f16_to_f32(src_rgba16f[i * 4u + 3u]);
+
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            if (a_raw < 0.5f) {
+                sr = vein_clamp01(r_raw);
+                sg = vein_clamp01(g_raw);
+                sb = vein_clamp01(b_raw);
+            } else {
+                float mr = 0.0f, mg = 0.0f, mb = 0.0f;
+                vein_agx_tonemap_rgb(
+                    fmaxf(r_raw, 0.0f) * exposure_mul,
+                    fmaxf(g_raw, 0.0f) * exposure_mul,
+                    fmaxf(b_raw, 0.0f) * exposure_mul,
+                    &mr, &mg, &mb);
+                vein_apply_photographic_grade_rgb(&mr, &mg, &mb, m);
+
+                const float dot_xy = (float)x * 0.06711056f + (float)y * 0.00583715f;
+                const float dither_n = vein_fractf(52.9829189f * vein_fractf(dot_xy));
+                const float dither_off = (dither_n - 0.5f) / 255.0f;
+
+                sr = vein_clamp01(vein_linear_to_srgb_channel(mr) + dither_off);
+                sg = vein_clamp01(vein_linear_to_srgb_channel(mg) + dither_off);
+                sb = vein_clamp01(vein_linear_to_srgb_channel(mb) + dither_off);
+            }
+
+            dst_rgba8[i * 4u + 0u] = (uint8_t)(sr * 255.0f + 0.5f);
+            dst_rgba8[i * 4u + 1u] = (uint8_t)(sg * 255.0f + 0.5f);
+            dst_rgba8[i * 4u + 2u] = (uint8_t)(sb * 255.0f + 0.5f);
+            dst_rgba8[i * 4u + 3u] = 255u;
+        }
     }
 }
 
@@ -1058,12 +1307,34 @@ static inline void vein_fill_m9_uniforms(
         out->origin_size[c][2] = floorf((cam_z - half_xz) / vs) * vs;
         out->origin_size[c][3] = vs;
     }
+    const uint32_t mood = camera ? vein_sanitize_mood(camera->mood) : VEIN_MOOD_GOLDEN;
+    float fog_density = 0.008f;
+    float fog_albedo = 0.85f;
+    switch (mood) {
+        case VEIN_MOOD_OVERCAST:
+            fog_density = 0.015f;
+            fog_albedo = 0.92f;
+            break;
+        case VEIN_MOOD_NOON:
+            fog_density = 0.0045f;
+            fog_albedo = 0.82f;
+            break;
+        case VEIN_MOOD_DUSK:
+            fog_density = 0.011f;
+            fog_albedo = 0.88f;
+            break;
+        case VEIN_MOOD_GOLDEN:
+        default:
+            fog_density = 0.008f;
+            fog_albedo = 0.85f;
+            break;
+    }
     const float near_z = (camera && camera->proj_params[2] > 0.05f) ? camera->proj_params[2] : 0.5f;
     out->fog_params[0] = fmaxf(near_z, 0.5f);
     out->fog_params[1] = 160.0f;
-    out->fog_params[2] = 0.008f;
-    out->fog_params[3] = 0.85f;
-    out->control[0] = frame;
+    out->fog_params[2] = fog_density;
+    out->fog_params[3] = fog_albedo;
+    out->control[0] = (frame & 0x3FFFFFFFu) | ((mood & 3u) << 30u);
     out->control[1] = enable_gi ? 1u : 0u;
     out->control[2] = enable_fog ? 1u : 0u;
     out->control[3] = reset ? 1u : 0u;

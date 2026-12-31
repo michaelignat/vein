@@ -14,6 +14,11 @@ pub const NATIVE_DEBUG_DEPTH: u32 = 3u32
 pub const NATIVE_DEBUG_NORMALS: u32 = 4u32
 pub const NATIVE_DEBUG_VERTEX_AO: u32 = 5u32
 
+pub const NATIVE_MOOD_GOLDEN: u32 = 0u32
+pub const NATIVE_MOOD_OVERCAST: u32 = 1u32
+pub const NATIVE_MOOD_NOON: u32 = 2u32
+pub const NATIVE_MOOD_DUSK: u32 = 3u32
+
 pub const NATIVE_VIEWER_MAX_DIM: u32 = 8192u32
 pub const NATIVE_VIEWER_MAX_PIXELS: u64 = 16_777_216u64
 
@@ -146,7 +151,7 @@ pub struct NativeCamera {
     pub sky_color_and_ambient: [f32; 4]
     pub enable_hiz: u32
     pub time_sec: f32
-    pub pad0: u32
+    pub mood: u32
     pub pad1: u32
     pub wind_dir: [f32; 3]
     pub wind_strength: f32
@@ -421,7 +426,7 @@ pub fn native_camera_empty() -> NativeCamera {
         sky_color_and_ambient: [0.0; 4],
         enable_hiz: 0u32,
         time_sec: 0.0,
-        pad0: 0u32,
+        mood: NATIVE_MOOD_GOLDEN,
         pad1: 0u32,
         wind_dir: [0.0; 3],
         wind_strength: 0.0,

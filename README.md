@@ -22,8 +22,8 @@ blood bench
 ./native/gpu/check-native.sh
 blood build --opt 3 cli.main -o ./vein
 ./vein gpu-info
-./vein view --preset clearing --width 1280 --height 720
-./vein render-gpu /tmp/vein-gpu-forest.png --preset clearing --width 1920 --height 1080
+./vein view --preset clearing --mood golden --width 1280 --height 720
+./vein render-gpu /tmp/vein-gpu-forest.png --preset clearing --mood overcast --width 1920 --height 1080
 ./vein bench-gpu --preset dense --width 2560 --height 1440 --frames 20
 ./vein sim-forest
 ./vein bake-forest
@@ -34,7 +34,7 @@ blood build --opt 3 cli.main -o ./vein
 ./vein import-glb /tmp/vein-fir.glb /tmp/vein-fir.png
 ./vein preview-assets /tmp/vein-assets.png
 ./vein preview-flora /tmp/vein-flora.png
-./vein preview-forest /tmp/vein-forest.png
+./vein preview-forest /tmp/vein-forest.png --mood golden
 ./vein preview-pbr /tmp/vein-pbr.png --size 128
 ./vein write-test-png /tmp/vein.png
 ```
@@ -49,5 +49,5 @@ blood build --opt 3 cli.main -o ./vein
 - `pkg/agent` — zero-alloc flat skeletal rig + biped crowd skinning, zero-alloc world queries (`WorldCollider`, analytical BVH raycast, substepped sliding capsule collision, 2-bone sloped-terrain biped foot-IK, deterministic wind field), 16B `HorizonProxyGpu` + 3-tier distance classifier, deterministic weather & forest scene builder
 - `shaders` — 16 single-source Slang entrypoints (Hi-Z min-reduce, 409k-candidate wave-compacted GPU groundcover scatter, wave-compacted cluster culling, GPU-synthesized 6-layer PBR texture arrays, 3-cascade Reverse-Z CSM meshlets, wind-animated visibility meshlets, 4³ voxel raymarch, 2-cascade 64³ Voxel Radiance Clipmap GI + 3-cone IGN VCT, physical Rayleigh/Mie/Ozone sky + 160×90×64 froxel volumetric god rays, linear `RGBA16F` visibility shading with 4-tap Vogel CSM + 3-step contact shadows + slope-gated wetness/crevice moss + wind-aware `RG16F` motion vectors, 4-mip Karis Dual-Kawase bloom with zero-pass 256-sample auto-exposure, and 5-tap Catmull-Rom YCoCg TAA + lens vignette + AgX resolve) compiling to both Metal 3 MSL and Vulkan 1.3 SPIR-V with automated ABI + slot reflection checks
 - `native/gpu` — C23 ABI header (`_Static_assert` verified, 96B 10-pass timings, 368B `VeinViewerConfig`, custom PBR upload) + shared CSM/fly-cam/uniform/upload-validation helpers + Vulkan 1.3 headless and Metal 3 headless + live AppKit/`CAMetalLayer` fly-cam viewport backends
-- `cli` — `vein` runner for live macOS fly-cam viewport (`view`), headless GPU renders (`render-gpu`), 1440p GPU benchmarks (`bench-gpu`), JSON metrics, and software PNG previews
+- `cli` — `vein` runner for live macOS fly-cam viewport (`view` with `WASD/QE`+drag, `1–6` debug views, `T` cycle mood, `P` pause/resume wind & water, `V` toggle VSync), headless GPU renders (`render-gpu --mood golden|overcast|noon|dusk`), 1440p GPU benchmarks (`bench-gpu`), JSON metrics, and software PNG previews
 - `DECISIONS.md` — short list of settled architecture choices

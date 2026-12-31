@@ -72,6 +72,7 @@ struct PreviewRenderContext {
     fog_rho: f32
     ground_y: f32
     volumetric_fog: bool
+    mood: u32
     width: u32
     height: u32
     srgb_lut: Vec<f32>
@@ -115,15 +116,57 @@ struct PreviewSortOrder {
     idx: u32
 }
 
+pub const PREVIEW_MOOD_GOLDEN: u32 = 0u32
+pub const PREVIEW_MOOD_OVERCAST: u32 = 1u32
+pub const PREVIEW_MOOD_NOON: u32 = 2u32
+pub const PREVIEW_MOOD_DUSK: u32 = 3u32
+
 const PREVIEW_EXPOSURE: f32 = 1.15
 const PREVIEW_MIE_G: f32 = 0.76
 const PREVIEW_FOG_FALLOFF: f32 = 0.045
 const PREVIEW_SCENE_FOG_DENSITY: f32 = 0.008
 const PREVIEW_VOL_START_M: f32 = 1.5
 const PREVIEW_VOL_MAX_DIST_M: f32 = 72.0
-const PREVIEW_VOL_STEPS: u32 = 16u32
+const PREVIEW_VOL_STEPS: u32 = 32u32
 const PREVIEW_VOL_SIGMA_T: f32 = 0.0075
 const PREVIEW_BLOOM_MIX: f32 = 0.04
+
+@inline(always)
+priv fn preview_mood_fog_density(mood: u32) -> f32 {
+    if mood == PREVIEW_MOOD_OVERCAST {
+        0.015
+    } else if mood == PREVIEW_MOOD_NOON {
+        0.0045
+    } else if mood == PREVIEW_MOOD_DUSK {
+        0.011
+    } else {
+        PREVIEW_SCENE_FOG_DENSITY
+    }
+}
+
+@inline(always)
+priv fn preview_mood_vol_sigma_t(mood: u32) -> f32 {
+    if mood == PREVIEW_MOOD_OVERCAST {
+        0.014
+    } else if mood == PREVIEW_MOOD_NOON {
+        0.0042
+    } else if mood == PREVIEW_MOOD_DUSK {
+        0.0105
+    } else {
+        PREVIEW_VOL_SIGMA_T
+    }
+}
+
+@inline(always)
+priv fn preview_mood_exposure(mood: u32) -> f32 {
+    if mood == PREVIEW_MOOD_OVERCAST {
+        PREVIEW_EXPOSURE * std.f32.exp2(-0.15)
+    } else if mood == PREVIEW_MOOD_NOON || mood == PREVIEW_MOOD_DUSK {
+        PREVIEW_EXPOSURE * std.f32.exp2(-0.10)
+    } else {
+        PREVIEW_EXPOSURE
+    }
+}
 
 @inline(always)
 priv fn preview_sat(x: f32) -> f32 {
@@ -212,11 +255,86 @@ priv fn preview_build_srgb_lut() -> Vec<f32> {
     lut
 }
 
-/// Fast IEC 61966-2-1 linear -> sRGB8 transfer approximation (< 0.25 LSB error, sqrt-only).
+/// Photographic post-AgX color grading matching `shaders/abi.slang` (`applyPhotographicGrade`):
+/// Rec.709 luminance contrast S-curve, multiplicative shadow/highlight split-toning,
+/// chroma-protected saturation, and luminance-preserving gamut compression.
+/// Strictly preserves black `(0,0,0)` and white `(1,1,1)` in `[0, 1]` across all 4 moods.
+pub fn preview_apply_photographic_grade(mapped_rgb: core.Vec3, mood: u32) -> core.Vec3 {
+    let r0 = if std.f32.is_finite(mapped_rgb.x) { preview_sat(mapped_rgb.x) } else { 0.0 }
+    let g0 = if std.f32.is_finite(mapped_rgb.y) { preview_sat(mapped_rgb.y) } else { 0.0 }
+    let b0 = if std.f32.is_finite(mapped_rgb.z) { preview_sat(mapped_rgb.z) } else { 0.0 }
+
+    let y = preview_sat(0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0)
+    if y <= 1.0e-6 {
+        return core.vec3_zero()
+    }
+
+    let (sh_tint, hi_tint, k, mood_sat): (core.Vec3, core.Vec3, f32, f32) =
+        if mood == PREVIEW_MOOD_OVERCAST {
+            (core.vec3(0.952, 1.012, 1.052), core.vec3(0.986, 1.010, 1.016), 0.085, 1.085)
+        } else if mood == PREVIEW_MOOD_NOON {
+            (core.vec3(0.978, 1.000, 1.028), core.vec3(1.012, 1.002, 0.982), 0.075, 1.025)
+        } else if mood == PREVIEW_MOOD_DUSK {
+            (core.vec3(0.918, 0.960, 1.115), core.vec3(1.078, 1.002, 0.884), 0.110, 1.055)
+        } else {
+            (core.vec3(0.954, 0.997, 1.066), core.vec3(1.048, 1.008, 0.932), 0.105, 1.045)
+        }
+
+    // Subtle filmic contrast S-curve preserving endpoints 0 and 1.
+    let y_c = preview_sat(y + k * y * (1.0 - y) * (2.0 * y - 1.0))
+    let luma_scale = y_c / y
+    let r1 = r0 * luma_scale
+    let g1 = g0 * luma_scale
+    let b1 = b0 * luma_scale
+
+    // Multiplicative shadow/highlight split-toning normalized to preserve Yc.
+    let sh_w = 1.0 - geom_smoothstep(0.025, 0.32, y)
+    let hi_w = geom_smoothstep(0.32, 0.82, y)
+    let tr = std.f32.lerp(1.0, sh_tint.x, sh_w) * std.f32.lerp(1.0, hi_tint.x, hi_w)
+    let tg = std.f32.lerp(1.0, sh_tint.y, sh_w) * std.f32.lerp(1.0, hi_tint.y, hi_w)
+    let tb = std.f32.lerp(1.0, sh_tint.z, sh_w) * std.f32.lerp(1.0, hi_tint.z, hi_w)
+    let r2_raw = r1 * tr
+    let g2_raw = g1 * tg
+    let b2_raw = b1 * tb
+    let y_tinted = 0.2126 * r2_raw + 0.7152 * g2_raw + 0.0722 * b2_raw
+    let norm_t = if y_tinted > 1.0e-6 { y_c / y_tinted } else { 1.0 }
+    let r2 = r2_raw * norm_t
+    let g2 = g2_raw * norm_t
+    let b2 = b2_raw * norm_t
+
+    // Chroma-protected saturation so muted tones gain vibrance without neon chroma blowup.
+    let max2 = std.f32.max(r2, std.f32.max(g2, b2))
+    let min2 = std.f32.min(r2, std.f32.min(g2, b2))
+    let chroma = max2 - min2
+    let eff_sat = 1.0 + (mood_sat - 1.0) * (1.0 - geom_smoothstep(0.18, 0.55, chroma))
+    let r3 = y_c + (r2 - y_c) * eff_sat
+    let g3 = y_c + (g2 - y_c) * eff_sat
+    let b3 = y_c + (b2 - y_c) * eff_sat
+
+    // Luminance-preserving gamut compression back into [0, 1] (maps neutral white Yc=1 back to exact (1,1,1)).
+    let min3 = std.f32.min(r3, std.f32.min(g3, b3))
+    if min3 < 0.0 {
+        let t_lo = preview_sat(y_c / std.f32.max(y_c - min3, 1.0e-5))
+        r3 = std.f32.lerp(y_c, r3, t_lo)
+        g3 = std.f32.lerp(y_c, g3, t_lo)
+        b3 = std.f32.lerp(y_c, b3, t_lo)
+    }
+    let max3 = std.f32.max(r3, std.f32.max(g3, b3))
+    if max3 > 1.0 {
+        let t_hi = preview_sat((1.0 - y_c) / std.f32.max(max3 - y_c, 1.0e-5))
+        r3 = std.f32.lerp(y_c, r3, t_hi)
+        g3 = std.f32.lerp(y_c, g3, t_hi)
+        b3 = std.f32.lerp(y_c, b3, t_hi)
+    }
+
+    core.vec3(preview_sat(r3), preview_sat(g3), preview_sat(b3))
+}
+
+/// Fast IEC 61966-2-1 linear -> sRGB8 transfer with optional sub-LSB dither (< 0.25 LSB error, sqrt-only).
 @inline(always)
-priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
+priv fn preview_linear_to_srgb_u8_dithered(x: f32, dither: f32) -> u8 {
     let c = preview_sat(x)
-    let srgb = if c <= 0.0031308 {
+    let srgb_raw = if c <= 0.0031308 {
         12.92 * c
     } else {
         let s1 = std.f32.sqrt(c)
@@ -224,8 +342,15 @@ priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
         let s3 = std.f32.sqrt(s2)
         preview_sat(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3)
     }
+    let srgb = preview_sat(srgb_raw + dither)
     let q = std.f32.round(srgb * 255.0).to_i32()
     if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+/// Fast IEC 61966-2-1 linear -> sRGB8 transfer approximation (< 0.25 LSB error, sqrt-only).
+@inline(always)
+priv fn preview_linear_to_srgb_u8(x: f32) -> u8 {
+    preview_linear_to_srgb_u8_dithered(x, 0.0)
 }
 
 /// Decodes perceptual sRGB8 RGB via exact IEC sRGB->linear transfer while keeping the
@@ -287,20 +412,35 @@ priv fn preview_fbm_3d(x: f32, y: f32, z: f32, seed: u32) -> f32 {
 }
 
 @inline(always)
-priv fn preview_write_rgba(lin: core.Vec3, mut out: Vec<u8>, off: u64) {
-    let mapped = preview_agx_tonemap(core.vec3_scale(lin, PREVIEW_EXPOSURE))
-    out[off] = preview_linear_to_srgb_u8(mapped.x)
-    out[off + 1u64] = preview_linear_to_srgb_u8(mapped.y)
-    out[off + 2u64] = preview_linear_to_srgb_u8(mapped.z)
+priv fn preview_write_rgba_mood(lin: core.Vec3, mood: u32, px: u32, py: u32, mut out: Vec<u8>, off: u64) {
+    let exp_scale = preview_mood_exposure(mood)
+    let mapped = preview_agx_tonemap(core.vec3_scale(lin, exp_scale))
+    let graded = preview_apply_photographic_grade(mapped, mood)
+    let dither = (preview_ign(px, py) - 0.5) * (1.0 / 255.0)
+    out[off] = preview_linear_to_srgb_u8_dithered(graded.x, dither)
+    out[off + 1u64] = preview_linear_to_srgb_u8_dithered(graded.y, dither)
+    out[off + 2u64] = preview_linear_to_srgb_u8_dithered(graded.z, dither)
     out[off + 3u64] = 255u8
 }
 
-priv fn preview_tonemap_hdr_to_rgba(hdr: [f32], pixel_count: u64, scale: f32) -> Vec<u8> {
+priv fn preview_tonemap_hdr_to_rgba_mood(
+    hdr: [f32],
+    width: u32,
+    height: u32,
+    scale: f32,
+    mood: u32,
+) -> Vec<u8> {
+    let w_u64 = width.to_u64()
+    let pixel_count = w_u64 * height.to_u64()
     let out: Vec<u8> = Vec.filled(pixel_count * 4u64, 255u8)
-    for p in 0..pixel_count {
-        let ho = p * 3u64
-        let lin = core.vec3(hdr[ho] * scale, hdr[ho + 1u64] * scale, hdr[ho + 2u64] * scale)
-        preview_write_rgba(lin, mut out, p * 4u64)
+    for py in 0u32..height {
+        let row = py.to_u64() * w_u64
+        for px in 0u32..width {
+            let p = row + px.to_u64()
+            let ho = p * 3u64
+            let lin = core.vec3(hdr[ho] * scale, hdr[ho + 1u64] * scale, hdr[ho + 2u64] * scale)
+            preview_write_rgba_mood(lin, mood, px, py, mut out, p * 4u64)
+        }
     }
     out
 }
@@ -719,6 +859,33 @@ priv fn preview_eval_physical_sky(rd: core.Vec3, sun_dir: core.Vec3, sun_color: 
     preview_eval_physical_sky_impl(rd, sun_dir, sun_color, true)
 }
 
+/// CIE overcast diffuse sky dome `sky_color * (0.65 + 0.75 * (1 + 2 * mu) / 3)`
+/// used for `PREVIEW_MOOD_OVERCAST` so an overcast sky with `sun_color == (0,0,0)` stays luminous.
+priv fn preview_eval_overcast_sky(rd: core.Vec3, sky_color: core.Vec3) -> core.Vec3 {
+    let mu = std.f32.max(rd.y, 0.0)
+    let cie = 0.65 + 0.75 * ((1.0 + 2.0 * mu) * (1.0 / 3.0))
+    let sky = core.vec3_scale(sky_color, cie)
+    if rd.y < 0.0 {
+        let below = preview_sat(-rd.y * 4.0)
+        return core.vec3(
+            std.f32.lerp(sky.x, sky.x * 0.45, below),
+            std.f32.lerp(sky.y, sky.y * 0.48, below),
+            std.f32.lerp(sky.z, sky.z * 0.42, below),
+        )
+    }
+    sky
+}
+
+/// Mood-aware sky evaluation dispatching between CIE overcast dome (`PREVIEW_MOOD_OVERCAST`)
+/// and physical Rayleigh + Mie + Ozone scattering (`Golden`, `Noon`, `Dusk`).
+priv fn preview_eval_sky_mood(rd: core.Vec3, ctx: PreviewRenderContext, include_disk: bool) -> core.Vec3 {
+    if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        preview_eval_overcast_sky(rd, ctx.light.sky_color)
+    } else {
+        preview_eval_physical_sky_impl(rd, ctx.sun_dir, ctx.light.sun_color, include_disk)
+    }
+}
+
 /// Analytic physical sky without the unshadowed solar disk for Fresnel water reflections
 /// (so direct sun sparkle is solely driven by shadow-gated GGX specular).
 priv fn preview_eval_physical_sky_no_disk(rd: core.Vec3, sun_dir: core.Vec3, sun_color: core.Vec3) -> core.Vec3 {
@@ -801,9 +968,22 @@ priv fn preview_apply_alpine_tail(
         raw_tail - 10.0
     }
     let h0 = std.f32.max((ctx.basis.eye.y + rd.y * PREVIEW_VOL_MAX_DIST_M) - ctx.ground_y, 0.0)
-    let tail_trans = preview_eval_alpine_aerial_transmittance(h0, rd.y, tail_dist)
-    let airlight = preview_eval_physical_sky_no_disk(rd, ctx.sun_dir, ctx.light.sun_color)
-    let air_gain = preview_eval_alpine_airlight_gain(dist)
+    let tail_scale: f32 = if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        1.55
+    } else if ctx.mood == PREVIEW_MOOD_NOON {
+        0.72
+    } else if ctx.mood == PREVIEW_MOOD_DUSK {
+        1.20
+    } else {
+        1.0
+    }
+    let tail_trans = preview_eval_alpine_aerial_transmittance(h0, rd.y, tail_dist * tail_scale)
+    let airlight = preview_eval_sky_mood(rd, ctx, false)
+    let air_gain = if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        std.f32.lerp(0.45, 1.0, geom_smoothstep(260.0, 1800.0, dist))
+    } else {
+        preview_eval_alpine_airlight_gain(dist)
+    }
     core.vec3(
         base_color.x * tail_trans.x + airlight.x * air_gain * (1.0 - tail_trans.x),
         base_color.y * tail_trans.y + airlight.y * air_gain * (1.0 - tail_trans.y),
@@ -863,24 +1043,45 @@ priv fn preview_dome_distance(ry: f32, altitude_above_cam: f32) -> f32 {
     c / std.f32.max(std.f32.sqrt(b * b + c) + b, 1.0e-4)
 }
 
-/// Analytical 2-layer curved-dome PNW cloud deck (80 km dome radius):
-/// - Lower deck at 1650 m: broken slate-blue altostratus banks with sunward optical-depth
-///   self-shadowing, warm golden undersides, and Henyey-Greenstein (g = 0.76) silver-lining
-///   forward scattering around `sun_dir`.
-/// - Upper deck at 6800 m: elongated wind-sheared sunlit cirrus streaks.
-/// Returns `sky` unchanged for rays at or below `ray_dir.y <= 0.010` (or non-finite rays)
-/// and fades smoothly into the horizon haze over `smoothstep(0.010, 0.11, ray_dir.y)`.
-priv fn preview_eval_cloud_deck(
+/// Mood-aware analytical 2-layer curved-dome PNW cloud deck (80 km dome radius):
+/// - `Overcast`: luminous CIE-lit PNW stratocumulus blanket (never black when `sun_intensity == 0`).
+/// - `Noon`: crisp sparser alpine clouds (`0.61..0.88`).
+/// - `Dusk`: deep indigo-slate cloud banks with warm rose-amber undersides.
+/// - `Golden`: broken slate-blue altostratus with golden undersides and silver-lining Mie scatter.
+priv fn preview_eval_cloud_deck_mood(
     sky: core.Vec3,
     ray_dir: core.Vec3,
     sun_dir: core.Vec3,
     sun_intensity: f32,
+    sky_color: core.Vec3,
     cam_pos: core.Vec3,
+    mood: u32,
 ) -> core.Vec3 {
     if !(ray_dir.y > 0.010) || !std.f32.is_finite(ray_dir.x) || !std.f32.is_finite(ray_dir.y) || !std.f32.is_finite(ray_dir.z) {
         return sky
     }
     let horizon_fade = geom_smoothstep(0.010, 0.11, ray_dir.y)
+
+    if mood == PREVIEW_MOOD_OVERCAST {
+        // Full Pacific Northwest stratocumulus overcast deck lit by diffuse CIE sky luminance.
+        let t_ov = preview_dome_distance(ray_dir.y, 1350.0 - cam_pos.y)
+        let ox = (cam_pos.x + ray_dir.x * t_ov) * 0.00024
+        let oz = (cam_pos.z + ray_dir.z * t_ov) * 0.00024
+        let ov_fbm = 0.52 * preview_value_noise_2d(ox, oz, 1701u32) +
+            0.31 * preview_value_noise_2d(ox * 2.17 + 11.4, oz * 2.17 - 7.3, 1733u32) +
+            0.17 * preview_value_noise_2d(ox * 4.53 - 5.2, oz * 4.53 + 19.1, 1777u32)
+        let cov_ov = geom_smoothstep(0.24, 0.74, ov_fbm) * 0.88 * horizon_fade
+        let zenith_lift = 0.82 + 0.34 * preview_sat(ray_dir.y)
+        let belly_shade = std.f32.lerp(1.12, 0.70, geom_smoothstep(0.30, 0.82, ov_fbm))
+        let ov_col = core.vec3(
+            sky_color.x * belly_shade * zenith_lift * 0.96,
+            sky_color.y * belly_shade * zenith_lift * 0.99,
+            sky_color.z * belly_shade * zenith_lift * 1.03,
+        )
+        let out_ov = preview_vec3_lerp(sky, ov_col, cov_ov)
+        return core.vec3(std.f32.max(out_ov.x, 0.0), std.f32.max(out_ov.y, 0.0), std.f32.max(out_ov.z, 0.0))
+    }
+
     let sun_i = if sun_intensity > 0.0 { sun_intensity } else { 0.0 }
     let twilight = geom_smoothstep(-0.08, 0.14, sun_dir.y)
     let light_scale = ((sun_i / (sun_i + 1.2)) * 1.15 + std.f32.min(sun_i, 12.0) * 0.075) * twilight
@@ -899,13 +1100,26 @@ priv fn preview_eval_cloud_deck(
     let cw = preview_value_noise_2d(cu * 1.35 + 4.2, cv * 0.75 - 2.1, 1811u32) * 0.72
     let cir_fbm = 0.62 * preview_value_noise_2d(cu + cw, cv, 1847u32) +
         0.38 * preview_value_noise_2d(cu * 2.35 - cw * 0.8, cv * 2.25 + 6.7, 1889u32)
-    let cov_cirrus = geom_smoothstep(0.50, 0.86, cir_fbm) * 0.42 * horizon_fade
+    let (cir_lo, cir_hi, cir_amp): (f32, f32, f32) = if mood == PREVIEW_MOOD_NOON {
+        (0.64, 0.90, 0.28)
+    } else {
+        (0.50, 0.86, 0.42)
+    }
+    let cov_cirrus = geom_smoothstep(cir_lo, cir_hi, cir_fbm) * cir_amp * horizon_fade
     let cir_silver = 0.42 + fwd_lobe * 0.52
-    let cirrus_col = core.vec3(
-        (0.52 + 0.86 * cir_silver + 0.34 * warm_gold_w) * light_scale + 0.008,
-        (0.56 + 0.74 * cir_silver + 0.20 * warm_gold_w) * light_scale + 0.012,
-        (0.66 + 0.54 * cir_silver + 0.08 * warm_gold_w) * light_scale + 0.020,
-    )
+    let cirrus_col = if mood == PREVIEW_MOOD_DUSK {
+        core.vec3(
+            (0.46 + 0.72 * cir_silver + 0.58 * warm_gold_w) * light_scale + 0.010,
+            (0.32 + 0.46 * cir_silver + 0.24 * warm_gold_w) * light_scale + 0.014,
+            (0.44 + 0.36 * cir_silver + 0.12 * warm_gold_w) * light_scale + 0.032,
+        )
+    } else {
+        core.vec3(
+            (0.52 + 0.86 * cir_silver + 0.34 * warm_gold_w) * light_scale + 0.008,
+            (0.56 + 0.74 * cir_silver + 0.20 * warm_gold_w) * light_scale + 0.012,
+            (0.66 + 0.54 * cir_silver + 0.08 * warm_gold_w) * light_scale + 0.020,
+        )
+    }
     let out = preview_vec3_lerp(sky, cirrus_col, cov_cirrus)
 
     // Lower deck: 1650 m broken slate-blue PNW altostratus banks with sunward self-shadowing.
@@ -915,7 +1129,12 @@ priv fn preview_eval_cloud_deck(
     let alto_fbm = 0.54 * preview_value_noise_2d(ax, az, 1701u32) +
         0.30 * preview_value_noise_2d(ax * 2.17 + 11.4, az * 2.17 - 7.3, 1733u32) +
         0.16 * preview_value_noise_2d(ax * 4.53 - 5.2, az * 4.53 + 19.1, 1777u32)
-    let cov_alto = geom_smoothstep(0.46, 0.80, alto_fbm) * 0.82 * horizon_fade
+    let (alto_lo, alto_hi, alto_amp): (f32, f32, f32) = if mood == PREVIEW_MOOD_NOON {
+        (0.61, 0.88, 0.62)
+    } else {
+        (0.46, 0.80, 0.82)
+    }
+    let cov_alto = geom_smoothstep(alto_lo, alto_hi, alto_fbm) * alto_amp * horizon_fade
 
     if cov_alto > 1.0e-4 {
         let sx = ax + sun_dir.x * 0.34
@@ -931,19 +1150,39 @@ priv fn preview_eval_cloud_deck(
         let slate_g = 0.19 + 0.12 * (1.0 - opt_depth)
         let slate_b = 0.28 + 0.15 * (1.0 - opt_depth)
         let under_glow = warm_gold_w * (0.40 + 0.60 * sun_trans)
-        let alto_col = core.vec3(
-            (slate_r + 0.82 * sun_trans + 0.58 * under_glow + 0.72 * silver) * light_scale + 0.008,
-            (slate_g + 0.70 * sun_trans + 0.36 * under_glow + 0.60 * silver) * light_scale + 0.012,
-            (slate_b + 0.54 * sun_trans + 0.16 * under_glow + 0.42 * silver) * light_scale + 0.020,
-        )
+        let alto_col = if mood == PREVIEW_MOOD_DUSK {
+            core.vec3(
+                (slate_r * 0.65 + 0.68 * sun_trans + 0.78 * under_glow + 0.65 * silver) * light_scale + 0.010,
+                (slate_g * 0.62 + 0.42 * sun_trans + 0.34 * under_glow + 0.40 * silver) * light_scale + 0.014,
+                (slate_b * 0.90 + 0.34 * sun_trans + 0.16 * under_glow + 0.28 * silver) * light_scale + 0.032,
+            )
+        } else {
+            core.vec3(
+                (slate_r + 0.82 * sun_trans + 0.58 * under_glow + 0.72 * silver) * light_scale + 0.008,
+                (slate_g + 0.70 * sun_trans + 0.36 * under_glow + 0.60 * silver) * light_scale + 0.012,
+                (slate_b + 0.54 * sun_trans + 0.16 * under_glow + 0.42 * silver) * light_scale + 0.020,
+            )
+        }
         out = preview_vec3_lerp(out, alto_col, cov_alto)
     }
 
     core.vec3(std.f32.max(out.x, 0.0), std.f32.max(out.y, 0.0), std.f32.max(out.z, 0.0))
 }
 
-/// Evaluates seamless physical Rayleigh + Mie + Ozone sky + 2-layer PNW cloud deck +
-/// horizon haze plus an earthy forest-moss studio ground disc with PCF shadows beneath single assets.
+priv fn preview_eval_cloud_deck(
+    sky: core.Vec3,
+    ray_dir: core.Vec3,
+    sun_dir: core.Vec3,
+    sun_intensity: f32,
+    cam_pos: core.Vec3,
+) -> core.Vec3 {
+    preview_eval_cloud_deck_mood(
+        sky, ray_dir, sun_dir, sun_intensity, core.vec3(0.38, 0.58, 0.95), cam_pos, PREVIEW_MOOD_GOLDEN,
+    )
+}
+
+/// Evaluates seamless physical Rayleigh + Mie + Ozone sky (or CIE overcast dome) + 2-layer PNW
+/// cloud deck + horizon haze plus an earthy forest-moss studio ground disc with PCF shadows.
 priv fn preview_eval_background(
     rd: core.Vec3,
     ctx: PreviewRenderContext,
@@ -959,16 +1198,20 @@ priv fn preview_eval_background(
         0.0722 * std.f32.max(ctx.light.sun_color.z, 0.0)
     let bg = if ctx.fog_density > 1.0e-6 && !ctx.volumetric_fog {
         if rd.y >= 0.0 {
-            let phys_sky = preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
-            let sky_clouds = preview_eval_cloud_deck(phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.basis.eye)
+            let phys_sky = preview_eval_sky_mood(rd, ctx, true)
+            let sky_clouds = preview_eval_cloud_deck_mood(
+                phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.light.sky_color, ctx.basis.eye, ctx.mood,
+            )
             preview_apply_atmosphere(sky_clouds, rd, -1.0, ctx)
         } else {
             let horizon = preview_eval_fog_inscatter(rd, ctx.sun_dir, ctx.light.sun_color, ctx.fog_color)
             preview_vec3_lerp(horizon, nadir, preview_sat(-rd.y * 3.8))
         }
     } else if rd.y >= 0.0 {
-        let phys_sky = preview_eval_physical_sky(rd, ctx.sun_dir, ctx.light.sun_color)
-        preview_eval_cloud_deck(phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.basis.eye)
+        let phys_sky = preview_eval_sky_mood(rd, ctx, true)
+        preview_eval_cloud_deck_mood(
+            phys_sky, rd, ctx.sun_dir, sun_intensity, ctx.light.sky_color, ctx.basis.eye, ctx.mood,
+        )
     } else {
         let h_len_sq = rd.x * rd.x + rd.z * rd.z
         let h_rd = if h_len_sq > 1.0e-10 {
@@ -977,7 +1220,7 @@ priv fn preview_eval_background(
         } else {
             core.vec3(1.0, 0.0, 0.0)
         }
-        let horizon_sky = preview_eval_physical_sky(h_rd, ctx.sun_dir, ctx.light.sun_color)
+        let horizon_sky = preview_eval_sky_mood(h_rd, ctx, true)
         preview_vec3_lerp(horizon_sky, nadir, preview_sat(-rd.y * 3.8))
     }
 
@@ -1155,11 +1398,24 @@ priv fn preview_eval_forest_bounce_gi(
     is_foliage: bool,
     ctx: PreviewRenderContext,
 ) -> core.Vec3 {
+    let sun_luma = 0.2126 * std.f32.max(ctx.light.sun_color.x, 0.0) +
+        0.7152 * std.f32.max(ctx.light.sun_color.y, 0.0) +
+        0.0722 * std.f32.max(ctx.light.sun_color.z, 0.0)
+    let diffuse_only = ctx.mood == PREVIEW_MOOD_OVERCAST || sun_luma <= 1.0e-6
+
     let sky_up = preview_sat(n.y * 0.5 + 0.5)
     let ground_down = 1.0 - sky_up
-    let sky_vis = std.f32.lerp(0.55, 1.0, shadow) * std.f32.lerp(0.45, 1.0, eff_ao)
+    let eff_shadow = if is_foliage && diffuse_only {
+        1.0
+    } else if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        std.f32.lerp(0.62, 1.0, shadow)
+    } else {
+        shadow
+    }
+    let sky_vis = std.f32.lerp(0.55, 1.0, eff_shadow) * std.f32.lerp(0.45, 1.0, eff_ao)
+    let sky_boost: f32 = if ctx.mood == PREVIEW_MOOD_OVERCAST { 1.85 } else { 1.0 }
 
-    let sky_irr = core.vec3_scale(ctx.light.sky_color, 0.54 * sky_up * (0.55 + 0.45 * sky_vis))
+    let sky_irr = core.vec3_scale(ctx.light.sky_color, 0.54 * sky_boost * sky_up * (0.55 + 0.45 * sky_vis))
 
     let sun_elev = preview_sat(ctx.sun_dir.y)
     let bounce_albedo = core.vec3(
@@ -1167,20 +1423,25 @@ priv fn preview_eval_forest_bounce_gi(
         ctx.light.ground_color.y * 1.25 + 0.068,
         ctx.light.ground_color.z * 0.72 + 0.022,
     )
-    let sun_bounce = preview_vec3_mul(
-        bounce_albedo,
-        core.vec3_scale(ctx.light.sun_color, sun_elev * std.f32.INV_PI * 0.24),
-    )
+    let sun_bounce = if diffuse_only {
+        core.vec3_zero()
+    } else {
+        preview_vec3_mul(
+            bounce_albedo,
+            core.vec3_scale(ctx.light.sun_color, sun_elev * std.f32.INV_PI * 0.24),
+        )
+    }
+    let ground_boost: f32 = if ctx.mood == PREVIEW_MOOD_OVERCAST { 1.55 } else { 1.0 }
     let bounce_vis = std.f32.lerp(0.40, 1.0, eff_ao) * (0.55 + 0.45 * sky_vis)
     let ground_irr = core.vec3_scale(
-        core.vec3_add(core.vec3_scale(ctx.light.ground_color, 0.48), sun_bounce),
+        core.vec3_add(core.vec3_scale(ctx.light.ground_color, 0.48 * ground_boost), sun_bounce),
         ground_down * bounce_vis,
     )
 
     let gi = core.vec3_add(sky_irr, ground_irr)
 
     // Deep emerald under-canopy shadow pockets when shadow < 0.5 and ao < 0.7.
-    let sh_pocket = 1.0 - geom_smoothstep(0.0, 0.5, shadow)
+    let sh_pocket = 1.0 - geom_smoothstep(0.0, 0.5, eff_shadow)
     let ao_pocket = 1.0 - geom_smoothstep(0.15, 0.7, eff_ao)
     let pocket = sh_pocket * ao_pocket
     if pocket > 1.0e-4 {
@@ -1189,7 +1450,11 @@ priv fn preview_eval_forest_bounce_gi(
     }
 
     if is_foliage {
-        let shade_w = (1.0 - direct_scale) * preview_sat(-n.y * 0.55 + 0.55)
+        let shade_w = if diffuse_only {
+            preview_sat(-n.y)
+        } else {
+            (1.0 - direct_scale) * preview_sat(-n.y * 0.55 + 0.55)
+        }
         let cool = core.vec3(
             ctx.light.sky_color.x * 0.14,
             ctx.light.sky_color.y * 0.26,
@@ -1199,8 +1464,10 @@ priv fn preview_eval_forest_bounce_gi(
         // M15 cool sky-shadowed underside tint (0.83, 1.015, 1.18) gated by openness (eff_ao).
         let underside_tint = preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), core.vec3(0.83, 1.015, 1.18), shade_w * eff_ao)
         gi = preview_vec3_mul(gi, underside_tint)
-        let canopy_bounce = core.vec3(0.022, 0.052, 0.016)
-        gi = core.vec3_add(gi, core.vec3_scale(canopy_bounce, sun_elev * (0.25 + 0.75 * shadow) * eff_ao))
+        if !diffuse_only {
+            let canopy_bounce = core.vec3(0.022, 0.052, 0.016)
+            gi = core.vec3_add(gi, core.vec3_scale(canopy_bounce, sun_elev * (0.25 + 0.75 * shadow) * eff_ao))
+        }
     }
 
     gi
@@ -1273,7 +1540,8 @@ priv fn preview_shade_water(
     let atten1 = 1.0 - geom_smoothstep(0.32 * 0.22, 0.32 * 0.65, world_pixel_footprint)
     let atten2 = 1.0 - geom_smoothstep(0.15 * 0.22, 0.15 * 0.65, world_pixel_footprint)
     let shore_damp = std.f32.lerp(0.45, 1.0, geom_smoothstep(0.0, 0.06, water_depth))
-    let wave_fade = (1.0 - geom_smoothstep(24.0, 52.0, dist)) * shore_damp
+    let mood_ripple: f32 = if ctx.mood == PREVIEW_MOOD_OVERCAST { 0.65 } else { 1.0 }
+    let wave_fade = (1.0 - geom_smoothstep(24.0, 52.0, dist)) * shore_damp * mood_ripple
     let n = if wave_fade > 1.0e-3 && atten0 > 1.0e-3 {
         let eps = std.f32.max(0.015, world_pixel_footprint * 0.25)
         let inv_eps = 1.0 / eps
@@ -1298,24 +1566,36 @@ priv fn preview_shade_water(
     let f0_water: f32 = 0.020373
     let fresnel = preview_f_schlick(ndv, f0_water)
 
-    // Physical sky (no solar disk) + cloud deck occluded at low angles by conifer-valley canopy.
+    // Physical sky (or CIE overcast dome) + cloud deck occluded at low angles by conifer-valley canopy.
     let two_ndv = 2.0 * ndv
     let r_raw = core.vec3(two_ndv * n.x - v.x, two_ndv * n.y - v.y, two_ndv * n.z - v.z)
     let r_dir = safe_normalize_up(core.vec3(r_raw.x, std.f32.max(r_raw.y, 0.02), r_raw.z))
     let sun_intensity = 0.2126 * std.f32.max(ctx.light.sun_color.x, 0.0) +
         0.7152 * std.f32.max(ctx.light.sun_color.y, 0.0) +
         0.0722 * std.f32.max(ctx.light.sun_color.z, 0.0)
-    let sky_no_disk = preview_eval_physical_sky_no_disk(r_dir, ctx.sun_dir, ctx.light.sun_color)
-    let sky_refl = preview_eval_cloud_deck(sky_no_disk, r_dir, ctx.sun_dir, sun_intensity, world_pos)
+    let sky_no_disk = preview_eval_sky_mood(r_dir, ctx, false)
+    let sky_refl = preview_eval_cloud_deck_mood(
+        sky_no_disk, r_dir, ctx.sun_dir, sun_intensity, ctx.light.sky_color, world_pos, ctx.mood,
+    )
     // Valley walls + tall conifers occlude low grazing sky angles, opening into dappled sky gaps overhead.
     let canopy_n = preview_fbm_2d(world_pos.x * 0.30 + r_dir.x * 4.2, world_pos.z * 0.30 + r_dir.z * 4.2, 1409u32)
     let canopy_open_base = geom_smoothstep(0.08, 0.48, r_dir.y)
     let canopy_dapple = geom_smoothstep(0.22, 0.78, canopy_n)
     let canopy_open = canopy_open_base * std.f32.lerp(0.22, 0.88, canopy_dapple)
-    let canopy_scale = std.f32.max(sun_intensity, 0.2) * std.f32.lerp(0.75, 1.10, canopy_n) * std.f32.lerp(0.40, 0.90, water_shadow)
-    let canopy_col = core.vec3(0.014 * canopy_scale, 0.030 * canopy_scale, 0.013 * canopy_scale)
-    // Softly cool the overhead reflected sky so water reads crisp alpine blue-emerald instead of milky grey.
-    let sky_tinted = core.vec3(sky_refl.x * 0.62, sky_refl.y * 0.76, sky_refl.z * 0.96)
+    let (canopy_col, sky_tinted): (core.Vec3, core.Vec3) = if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        let sky_luma = 0.2126 * ctx.light.sky_color.x + 0.7152 * ctx.light.sky_color.y + 0.0722 * ctx.light.sky_color.z
+        let ov_canopy = std.f32.max(sky_luma * 2.4, 0.6) * std.f32.lerp(0.78, 1.08, canopy_n)
+        (
+            core.vec3(0.018 * ov_canopy, 0.036 * ov_canopy, 0.018 * ov_canopy),
+            core.vec3(sky_refl.x * 0.86, sky_refl.y * 0.90, sky_refl.z * 0.94),
+        )
+    } else {
+        let canopy_scale = std.f32.max(sun_intensity, 0.2) * std.f32.lerp(0.75, 1.10, canopy_n) * std.f32.lerp(0.40, 0.90, water_shadow)
+        (
+            core.vec3(0.014 * canopy_scale, 0.030 * canopy_scale, 0.013 * canopy_scale),
+            core.vec3(sky_refl.x * 0.62, sky_refl.y * 0.76, sky_refl.z * 0.96),
+        )
+    }
     let refl_col = preview_vec3_lerp(canopy_col, sky_tinted, canopy_open)
 
     // Snell-refracted mossy granite river-cobble streambed with two-way Beer-Lambert extinction.
@@ -2074,6 +2354,25 @@ priv fn preview_shade_surface_with_wetness(
         f0 = 0.035
     }
 
+    // Rain-wetness floor in Overcast mood across damp forest surfaces and inner horizon perimeter
+    // (mirrors GPU shade_visibility.slang rainMask = 1.0 - horizonBlend for exact seam continuity).
+    if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        let rain_mask: f32 = if mat_id == core.MAT_TERRAIN || mat_id == core.MAT_BARK ||
+            mat_id == core.MAT_MOSS || mat_id == core.MAT_ROCK || mat_id == core.MAT_FERN {
+            1.0
+        } else if is_horizon {
+            1.0 - horizon_blend
+        } else {
+            0.0
+        }
+        if rain_mask > 1.0e-4 {
+            let rain_wet = if is_horizon { 0.34 * rain_mask } else { std.f32.max(shore_wet, 0.34) }
+            albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, 0.93, rain_mask))
+            roughness = std.f32.lerp(roughness, std.f32.min(roughness, 0.28), rain_wet)
+            f0 = std.f32.lerp(f0, std.f32.max(f0, 0.042), rain_mask)
+        }
+    }
+
     let cheap_horizon = is_horizon && horizon_blend > 0.98
     let horizon_fade = if is_horizon { geom_smoothstep(0.82, 0.98, horizon_blend) } else { 0.0 }
     if is_horizon {
@@ -2120,7 +2419,15 @@ priv fn preview_shade_surface_with_wetness(
 
     let alpha = roughness * roughness
     let f_spec = preview_f_schlick(vdh, f0)
-    let direct_scale = ndl * shadow
+    // Altitude-gated alpenglow direct sunlight on distant MAT_HORIZON in Dusk mood.
+    let dusk_alpenglow: f32 = if ctx.mood == PREVIEW_MOOD_DUSK && is_horizon {
+        let alt_m = std.f32.max(world_pos.y - ctx.ground_y, 0.0)
+        let gate = std.f32.lerp(0.12, 1.0, geom_smoothstep(80.0, 350.0, alt_m))
+        std.f32.lerp(1.0, gate, horizon_blend)
+    } else {
+        1.0
+    }
+    let direct_scale = ndl * shadow * dusk_alpenglow
     let direct_diff = preview_vec3_mul(albedo, core.vec3_scale(ctx.light.sun_color, (1.0 - f_spec) * std.f32.INV_PI * direct_scale))
     let spec_brdf = preview_d_ggx(ndh, alpha) * preview_vis_smith_joint_approx(ndv, ndl, alpha) * f_spec
     let direct_spec = core.vec3_scale(ctx.light.sun_color, spec_brdf * direct_scale)
@@ -2150,7 +2457,8 @@ priv fn preview_shade_surface_with_wetness(
 
     let smooth_r = 1.0 - roughness
     let f_env = preview_f_schlick_roughness(ndv, f0, roughness)
-    let env_spec = core.vec3_scale(ctx.light.sky_color, f_env * smooth_r * smooth_r * 0.08 * eff_ao * sky_up)
+    let env_spec_gain: f32 = if ctx.mood == PREVIEW_MOOD_OVERCAST { 0.13 } else { 0.08 }
+    let env_spec = core.vec3_scale(ctx.light.sky_color, f_env * smooth_r * smooth_r * env_spec_gain * eff_ao * sky_up)
 
     let sheen = if mat_id == core.MAT_MOSS {
         let om = 1.0 - ndv
@@ -2658,6 +2966,7 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
         basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
         fog_color: preview_default_fog_color(light.sky_color),
         fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -2667,7 +2976,7 @@ pub fn render_raw_mesh_preview(mesh: RawMesh, cam: PreviewCamera, light: Preview
     let no_water_mask: Vec<u8> = []
     preview_rasterize_mesh_instance(mesh, ident, ctx, mut hdr, mut zbuf, mut no_water_mask)
     preview_fill_background_hdr(ctx, preview_ground_from_aabb(bounds_box, has_asset), zbuf, mut hdr)
-    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
+    preview_tonemap_hdr_to_rgba_mood(hdr, width, height, 1.0, ctx.mood)
 }
 
 priv fn preview_prepare_scene_setup(
@@ -2842,7 +3151,7 @@ priv fn preview_collect_visible_instances(
 }
 
 // ============================================================================
-// 16-Step IGN-Jittered Volumetric Light Shafts (God Rays) + Depth-Aware Upsample
+// 32-Step IGN-Jittered Volumetric Light Shafts (God Rays) + Depth-Aware Upsample
 // ============================================================================
 
 @inline(always)
@@ -2897,11 +3206,21 @@ priv fn preview_march_volumetric_ray(
 
     let cos_theta = std.f32.clamp(core.vec3_dot(rd, ctx.sun_dir), -1.0, 1.0)
     let hg = preview_henyey_greenstein(cos_theta, PREVIEW_MIE_G)
-    let sun_scat = core.vec3_scale(ctx.light.sun_color, hg * std.f32.INV_PI * 2.4)
-    let amb_scat = core.vec3_scale(
-        core.vec3_add(ctx.fog_color, core.vec3_scale(ctx.light.sky_color, 0.35)),
-        0.28,
-    )
+    let base_sigma_t = preview_mood_vol_sigma_t(ctx.mood)
+    let (sun_scat, amb_scat): (core.Vec3, core.Vec3) = if ctx.mood == PREVIEW_MOOD_OVERCAST {
+        (
+            core.vec3_zero(),
+            core.vec3_scale(preview_vec3_lerp(ctx.fog_color, ctx.light.sky_color, 0.45), 0.72),
+        )
+    } else {
+        (
+            core.vec3_scale(ctx.light.sun_color, hg * std.f32.INV_PI * 2.4),
+            core.vec3_scale(
+                core.vec3_add(ctx.fog_color, core.vec3_scale(ctx.light.sky_color, 0.35)),
+                0.28,
+            ),
+        )
+    }
 
     let dt = (t_end - PREVIEW_VOL_START_M) / PREVIEW_VOL_STEPS.to_f32()
     let eye = ctx.basis.eye
@@ -2916,9 +3235,13 @@ priv fn preview_march_volumetric_ray(
         let wp = core.vec3(eye.x + rd.x * t, eye.y + rd.y * t, eye.z + rd.z * t)
         let alt = std.f32.max(wp.y - ground_y, 0.0)
         let height_density = std.f32.exp(-PREVIEW_FOG_FALLOFF * alt)
-        let sigma_t = PREVIEW_VOL_SIGMA_T * height_density
+        let sigma_t = base_sigma_t * height_density
         let step_trans = std.f32.exp(-sigma_t * dt)
-        let vis = preview_sample_shadow_point(ctx.shadow, wp)
+        let vis = if ctx.mood == PREVIEW_MOOD_OVERCAST {
+            0.0
+        } else {
+            preview_sample_shadow_point(ctx.shadow, wp)
+        }
 
         let weight = trans * (1.0 - step_trans)
         ir += (sun_scat.x * vis + amb_scat.x) * weight
@@ -2930,7 +3253,7 @@ priv fn preview_march_volumetric_ray(
     (core.vec3(ir, ig, ib), trans)
 }
 
-/// Runs a half-resolution (quarter pixel count) 16-step IGN-jittered volumetric raymarch
+/// Runs a half-resolution (quarter pixel count) 32-step IGN-jittered volumetric raymarch
 /// centered on `(2*vx + 0.5, 2*vy + 0.5)`, applies a 3x3 depth-weighted spatial blur to
 /// eliminate IGN stair-stepping, then composites `hdr = hdr * T + inscatter` using a
 /// symmetric-depth bilateral upsample with a direct-march fallback on sharp silhouettes.
@@ -3481,14 +3804,10 @@ priv fn preview_finish_scene_hdr(
     preview_apply_volumetric_godrays(ctx, ground_y, zbuf, mut hdr)
     preview_apply_karis_bloom(ctx.width, ctx.height, mut hdr)
     preview_apply_lens_vignette(ctx.width, ctx.height, mut hdr)
-    preview_tonemap_hdr_to_rgba(hdr, ctx.width.to_u64() * ctx.height.to_u64(), 1.0)
+    preview_tonemap_hdr_to_rgba_mood(hdr, ctx.width, ctx.height, 1.0, ctx.mood)
 }
 
-/// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
-/// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
-/// GGX microfacet shading + forest canopy bounce GI + backlit foliage SSS, physical sky,
-/// 16-step volumetric light shafts + physical lens vignette, Karis 4-mip physical bloom, and AgX + IEC sRGB output.
-pub fn render_scene_preview(
+priv fn render_scene_preview_mood(
     meshes: [RawMesh],
     instances: [PreviewInstance],
     cam: PreviewCamera,
@@ -3497,18 +3816,21 @@ pub fn render_scene_preview(
     ground_y: f32,
     width: u32,
     height: u32,
+    mood: u32,
 ) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let basis = preview_make_camera_basis(cam, width, height)
     let sun_dir = preview_normalize_sun_dir(light.sun_dir)
     let setup = preview_prepare_scene_setup(meshes, instances, cam, basis, sun_dir)
+    let fog_density = preview_mood_fog_density(mood)
 
     let ctx = PreviewRenderContext {
         basis: basis, sun_dir: sun_dir, light: light, shadow: setup.shadow,
         fog_color: fog_color,
-        fog_density: PREVIEW_SCENE_FOG_DENSITY,
-        fog_rho: preview_compute_fog_rho(basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        fog_density: fog_density,
+        fog_rho: preview_compute_fog_rho(basis.eye.y, ground_y, fog_density),
         ground_y: ground_y, volumetric_fog: true,
+        mood: mood,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -3531,11 +3853,29 @@ pub fn render_scene_preview(
     preview_finish_scene_hdr(ctx, ground_y, zbuf, water_mask, mut hdr)
 }
 
+/// Renders a multi-instance scene (`meshes` + `instances`) with a 512x512 orthographic
+/// directional PCF 3x3 shadow map focused on the visible foreground clearing, Reverse-Z depth,
+/// GGX microfacet shading + forest canopy bounce GI + backlit foliage SSS, physical sky,
+/// 16-step volumetric light shafts + physical lens vignette, Karis 4-mip physical bloom, and AgX + IEC sRGB output.
+pub fn render_scene_preview(
+    meshes: [RawMesh],
+    instances: [PreviewInstance],
+    cam: PreviewCamera,
+    light: PreviewLight,
+    fog_color: core.Vec3,
+    ground_y: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    render_scene_preview_mood(
+        meshes, instances, cam, light, fog_color, ground_y, width, height, PREVIEW_MOOD_GOLDEN,
+    )
+}
+
 /// Renders a multi-instance scene with zero-mean centered rotated-grid sub-pixel anti-aliasing
-/// (`samples` clamped to `1..=4`). Reuses a single 512x512 shadow map across all sub-pixel
-/// passes, accumulates linear-HDR radiance per sample, then applies volumetric light shafts,
-/// Karis 4-mip bloom, and AgX + IEC sRGB once on the resolved HDR buffer.
-pub fn render_scene_preview_aa(
+/// (`samples` clamped to `1..=4`) and mood-aware sky, clouds, wetness, alpenglow, volumetric fog,
+/// and photographic grading (`PREVIEW_MOOD_GOLDEN..PREVIEW_MOOD_DUSK`).
+pub fn render_scene_preview_aa_mood(
     meshes: [RawMesh],
     instances: [PreviewInstance],
     cam: PreviewCamera,
@@ -3545,22 +3885,27 @@ pub fn render_scene_preview_aa(
     width: u32,
     height: u32,
     samples: u32,
+    mood: u32,
 ) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let n_samples = if samples <= 1u32 { 1u32 } else if samples > 4u32 { 4u32 } else { samples }
     if n_samples == 1u32 {
-        return render_scene_preview(meshes, instances, cam, light, fog_color, ground_y, width, height)
+        return render_scene_preview_mood(
+            meshes, instances, cam, light, fog_color, ground_y, width, height, mood,
+        )
     }
 
     let base_basis = preview_make_camera_basis(cam, width, height)
     let sun_dir = preview_normalize_sun_dir(light.sun_dir)
     let setup = preview_prepare_scene_setup(meshes, instances, cam, base_basis, sun_dir)
+    let fog_density = preview_mood_fog_density(mood)
     let ctx = PreviewRenderContext {
         basis: base_basis, sun_dir: sun_dir, light: light, shadow: setup.shadow,
         fog_color: fog_color,
-        fog_density: PREVIEW_SCENE_FOG_DENSITY,
-        fog_rho: preview_compute_fog_rho(base_basis.eye.y, ground_y, PREVIEW_SCENE_FOG_DENSITY),
+        fog_density: fog_density,
+        fog_rho: preview_compute_fog_rho(base_basis.eye.y, ground_y, fog_density),
         ground_y: ground_y, volumetric_fog: true,
+        mood: mood,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -3622,6 +3967,26 @@ pub fn render_scene_preview_aa(
     }
     ctx.basis = preview_make_camera_basis(cam, width, height)
     preview_finish_scene_hdr(ctx, ground_y, resolved_z, resolved_water, mut accum_hdr)
+}
+
+/// Renders a multi-instance scene with zero-mean centered rotated-grid sub-pixel anti-aliasing
+/// (`samples` clamped to `1..=4`). Reuses a single 512x512 shadow map across all sub-pixel
+/// passes, accumulates linear-HDR radiance per sample, then applies volumetric light shafts,
+/// Karis 4-mip bloom, and AgX + IEC sRGB once on the resolved HDR buffer.
+pub fn render_scene_preview_aa(
+    meshes: [RawMesh],
+    instances: [PreviewInstance],
+    cam: PreviewCamera,
+    light: PreviewLight,
+    fog_color: core.Vec3,
+    ground_y: f32,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> Vec<u8> {
+    render_scene_preview_aa_mood(
+        meshes, instances, cam, light, fog_color, ground_y, width, height, samples, PREVIEW_MOOD_GOLDEN,
+    )
 }
 
 /// Renders a cooked 64v/124t meshlet `CookedMesh` directly from 24-byte `ClusterVertex`
@@ -3702,6 +4067,7 @@ pub fn render_cooked_mesh_preview(
         basis: basis, sun_dir: sun_dir, light: light, shadow: shadow,
         fog_color: preview_default_fog_color(light.sky_color),
         fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: width, height: height,
         srgb_lut: preview_build_srgb_lut(),
     }
@@ -3732,7 +4098,7 @@ pub fn render_cooked_mesh_preview(
         }
     }
     preview_fill_background_hdr(ctx, preview_ground_from_aabb(box_all, has_asset), zbuf, mut hdr)
-    preview_tonemap_hdr_to_rgba(hdr, pixel_count, 1.0)
+    preview_tonemap_hdr_to_rgba_mood(hdr, width, height, 1.0, ctx.mood)
 }
 
 // ============================================================================
@@ -3898,6 +4264,7 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
         basis: basis, sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
         fog_color: preview_default_fog_color(light.sky_color),
         fog_density: 0.0, fog_rho: 0.0, ground_y: 0.0, volumetric_fog: false,
+        mood: PREVIEW_MOOD_GOLDEN,
         width: width, height: height, srgb_lut: srgb_lut,
     }
     let ground = preview_ground_from_aabb(vox_box, has_vox)
@@ -3907,7 +4274,10 @@ pub fn render_voxels_preview(vox: CookedVoxels, cam: PreviewCamera, light: Previ
             let off = (row_idx + px.to_u64()) * 4u64
             let bg = preview_eval_background(preview_pixel_ray_dir(ctx.basis, px, py, inv_w, inv_h), ctx, ground)
             let trans = acc[off + 3u64]
-            preview_write_rgba(core.vec3(acc[off] + bg.x * trans, acc[off + 1u64] + bg.y * trans, acc[off + 2u64] + bg.z * trans), mut out, off)
+            preview_write_rgba_mood(
+                core.vec3(acc[off] + bg.x * trans, acc[off + 1u64] + bg.y * trans, acc[off + 2u64] + bg.z * trans),
+                ctx.mood, px, py, mut out, off,
+            )
         }
     }
     out

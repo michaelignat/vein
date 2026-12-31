@@ -313,6 +313,11 @@ typedef enum VeinDebugView {
     VEIN_DEBUG_VERTEX_AO = 5,
 } VeinDebugView;
 
+#define VEIN_MOOD_GOLDEN   0u
+#define VEIN_MOOD_OVERCAST 1u
+#define VEIN_MOOD_NOON     2u
+#define VEIN_MOOD_DUSK     3u
+
 typedef struct VeinDeviceCaps {
     uint32_t backend;
     uint32_t supports_mesh_shaders;
@@ -349,7 +354,7 @@ typedef struct VeinCamera {
     float sky_color_and_ambient[4];    // rgb = sky color, a = ambient
     uint32_t enable_hiz;
     float time_sec;                    // Optional elapsed time in seconds for GPU wind
-    uint32_t pad0;
+    uint32_t mood;                     // VEIN_MOOD_GOLDEN..VEIN_MOOD_DUSK
     uint32_t pad1;
     float wind_dir[3];                 // Optional unit horizontal wind dir (zero => default)
     float wind_strength;               // Optional wind strength 0..1.5
@@ -379,6 +384,7 @@ _Static_assert(offsetof(VeinCamera, sun_dir_and_intensity) == 256, "Camera.sun_d
 _Static_assert(offsetof(VeinCamera, sky_color_and_ambient) == 272, "Camera.sky_color_and_ambient offset");
 _Static_assert(offsetof(VeinCamera, enable_hiz) == 288, "Camera.enable_hiz offset");
 _Static_assert(offsetof(VeinCamera, time_sec) == 292, "Camera.time_sec offset");
+_Static_assert(offsetof(VeinCamera, mood) == 296, "Camera.mood offset");
 _Static_assert(offsetof(VeinCamera, wind_dir) == 304, "Camera.wind_dir offset");
 _Static_assert(offsetof(VeinCamera, wind_strength) == 316, "Camera.wind_strength offset");
 _Static_assert(offsetof(VeinCamera, fog_color) == 320, "Camera.fog_color offset");

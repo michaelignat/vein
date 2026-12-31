@@ -157,6 +157,7 @@ int main(int argc, char **argv) {
 
     assert(sizeof(VeinCamera) == 336u);
     assert(offsetof(VeinCamera, time_sec) == 292u);
+    assert(offsetof(VeinCamera, mood) == 296u);
     assert(offsetof(VeinCamera, wind_dir) == 304u);
     assert(offsetof(VeinCamera, fog_color) == 320u);
     assert(sizeof(VeinViewerConfig) == 368u);
@@ -1094,6 +1095,189 @@ int main(int argc, char **argv) {
         assert(vein_gpu_run_interactive_viewer(
             (VeinGpuDevice *)&dummy_dev_tok, (const VeinGpuScene *)&dummy_scene_tok, &vcfg) == -3);
 #endif
+    }
+
+    // M19 atmospheric mood presets, uniform packing, and TAA history reset tests.
+    {
+        assert(VEIN_MOOD_GOLDEN == 0u);
+        assert(VEIN_MOOD_OVERCAST == 1u);
+        assert(VEIN_MOOD_NOON == 2u);
+        assert(VEIN_MOOD_DUSK == 3u);
+        assert(vein_sanitize_mood(VEIN_MOOD_GOLDEN) == VEIN_MOOD_GOLDEN);
+        assert(vein_sanitize_mood(VEIN_MOOD_OVERCAST) == VEIN_MOOD_OVERCAST);
+        assert(vein_sanitize_mood(VEIN_MOOD_NOON) == VEIN_MOOD_NOON);
+        assert(vein_sanitize_mood(VEIN_MOOD_DUSK) == VEIN_MOOD_DUSK);
+        assert(vein_sanitize_mood(4u) == VEIN_MOOD_GOLDEN);
+        assert(vein_sanitize_mood(99u) == VEIN_MOOD_GOLDEN);
+        assert(strcmp(vein_mood_name(VEIN_MOOD_GOLDEN), "Golden") == 0);
+        assert(strcmp(vein_mood_name(VEIN_MOOD_OVERCAST), "Overcast") == 0);
+        assert(strcmp(vein_mood_name(VEIN_MOOD_NOON), "Noon") == 0);
+        assert(strcmp(vein_mood_name(VEIN_MOOD_DUSK), "Dusk") == 0);
+        assert(strcmp(vein_mood_name(42u), "Golden") == 0);
+
+        VeinCamera mood_cam;
+        memset(&mood_cam, 0, sizeof(mood_cam));
+        mood_cam.view[0] = 1.0f;
+        mood_cam.view[5] = 1.0f;
+        mood_cam.view[10] = 1.0f;
+        mood_cam.view[15] = 1.0f;
+        mood_cam.camera_pos_and_lod_scale[0] = 3.5f;
+        mood_cam.camera_pos_and_lod_scale[1] = 2.25f;
+        mood_cam.camera_pos_and_lod_scale[2] = -7.5f;
+        mood_cam.camera_pos_and_lod_scale[3] = 512.0f;
+        mood_cam.proj_params[0] = 1.0f;
+        mood_cam.proj_params[1] = 1.7320508f;
+        mood_cam.proj_params[2] = 0.25f;
+        mood_cam.enable_hiz = 1u;
+        mood_cam.time_sec = 9.75f;
+        mood_cam.wind_dir[0] = 0.6f;
+        mood_cam.wind_dir[1] = 0.0f;
+        mood_cam.wind_dir[2] = 0.8f;
+        mood_cam.ground_y = -3.25f;
+
+        const float exp_intensity[4] = { 3.20f, 0.00f, 4.20f, 2.15f };
+        const float exp_sky[4][4] = {
+            { 0.35f,  0.56f,  0.88f,  0.28f },
+            { 0.54f,  0.65f,  0.70f,  0.43f },
+            { 0.40f,  0.62f,  0.96f,  0.24f },
+            { 0.105f, 0.165f, 0.345f, 0.22f },
+        };
+        const float exp_fog[4][3] = {
+            { 0.22f,  0.30f,  0.42f  },
+            { 0.36f,  0.46f,  0.49f  },
+            { 0.30f,  0.42f,  0.58f  },
+            { 0.105f, 0.145f, 0.285f },
+        };
+        const float exp_wind[4] = { 0.65f, 0.32f, 0.50f, 0.24f };
+        const float exp_fog_density[4] = { 0.008f, 0.015f, 0.0045f, 0.011f };
+        const float exp_fog_albedo[4] = { 0.85f, 0.92f, 0.82f, 0.88f };
+
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            VeinCamera c = mood_cam;
+            vein_apply_forest_mood(&c, m);
+            assert(c.mood == m);
+            const float slen = sqrtf(
+                c.sun_dir_and_intensity[0] * c.sun_dir_and_intensity[0] +
+                c.sun_dir_and_intensity[1] * c.sun_dir_and_intensity[1] +
+                c.sun_dir_and_intensity[2] * c.sun_dir_and_intensity[2]);
+            assert(fabsf(slen - 1.0f) < 1e-5f);
+            assert(fabsf(c.sun_dir_and_intensity[3] - exp_intensity[m]) < 1e-6f);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                assert(fabsf(c.sky_color_and_ambient[k] - exp_sky[m][k]) < 1e-6f);
+            }
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                assert(fabsf(c.fog_color[k] - exp_fog[m][k]) < 1e-6f);
+            }
+            assert(fabsf(c.wind_strength - exp_wind[m]) < 1e-6f);
+            // Preserves camera geometry/transform/timing/Hi-Z/wind_dir/ground_y fields.
+            assert(c.camera_pos_and_lod_scale[0] == 3.5f && c.camera_pos_and_lod_scale[3] == 512.0f);
+            assert(c.enable_hiz == 1u && c.time_sec == 9.75f && c.ground_y == -3.25f);
+            assert(c.wind_dir[0] == 0.6f && c.wind_dir[2] == 0.8f);
+
+            // Shade uniform preserves Overcast intensity == 0.0f.
+            VeinShadeUniforms su;
+            vein_fill_shade_uniforms(&su, &c, 640u, 360u, VEIN_DEBUG_SHADED);
+            assert(fabsf(su.sun_dir_and_intensity[3] - exp_intensity[m]) < 1e-6f);
+
+            // M9 uniforms pack mood in control[0] top 2 bits and per-mood fog density/albedo.
+            VeinM9Uniforms m9;
+            vein_fill_m9_uniforms(&m9, &c, 123u, 1u, 1u, 0u);
+            assert((m9.control[0] >> 30u) == m);
+            assert((m9.control[0] & 0x3FFFFFFFu) == 123u);
+            assert(fabsf(m9.fog_params[2] - exp_fog_density[m]) < 1e-6f);
+            assert(fabsf(m9.fog_params[3] - exp_fog_albedo[m]) < 1e-6f);
+
+            // TAA flag packer encodes reset (bit 0), bloom (bit 1), mood (bits 2..3).
+            assert(vein_pack_taa_flags(0u, 0u, m) == (m << 2u));
+            assert(vein_pack_taa_flags(1u, 0u, m) == (1u | (m << 2u)));
+            assert(vein_pack_taa_flags(0u, 1u, m) == (2u | (m << 2u)));
+            assert(vein_pack_taa_flags(1u, 1u, m) == (3u | (m << 2u)));
+        }
+
+        // Invalid mood sanitizes to Golden across apply_forest_mood, fill_m9_uniforms, and pack_taa_flags.
+        VeinCamera invalid_mood_cam = mood_cam;
+        vein_apply_forest_mood(&invalid_mood_cam, 77u);
+        assert(invalid_mood_cam.mood == VEIN_MOOD_GOLDEN);
+        assert(fabsf(invalid_mood_cam.sun_dir_and_intensity[3] - 3.20f) < 1e-6f);
+        invalid_mood_cam.mood = 77u;
+        VeinM9Uniforms m9_inv;
+        vein_fill_m9_uniforms(&m9_inv, &invalid_mood_cam, 0xFFFFFFFFu, 1u, 1u, 0u);
+        assert((m9_inv.control[0] >> 30u) == VEIN_MOOD_GOLDEN);
+        assert((m9_inv.control[0] & 0x3FFFFFFFu) == 0x3FFFFFFFu);
+        assert(vein_pack_taa_flags(1u, 1u, 77u) == 3u);
+
+        // Overcast with zeroed sun_dir still yields 0.0f intensity in vein_fill_shade_uniforms.
+        VeinCamera zero_sun_overcast = mood_cam;
+        zero_sun_overcast.mood = VEIN_MOOD_OVERCAST;
+        VeinShadeUniforms su_overcast;
+        vein_fill_shade_uniforms(&su_overcast, &zero_sun_overcast, 640u, 360u, VEIN_DEBUG_SHADED);
+        assert(su_overcast.sun_dir_and_intensity[3] == 0.0f);
+
+        // Mood change alone triggers vein_taa_should_reset even with identical camera pose & sun_dir.
+        VeinTaaHistoryState mood_hist;
+        memset(&mood_hist, 0, sizeof(mood_hist));
+        const int dummy_mood_scene = 1;
+        const float zero_j[2] = { 0.0f, 0.0f };
+        VeinCamera hist_cam = mood_cam;
+        vein_apply_forest_mood(&hist_cam, VEIN_MOOD_GOLDEN);
+        vein_taa_history_commit(&mood_hist, hist_cam.view_proj, &hist_cam, &dummy_mood_scene, zero_j, 0u, 1u);
+        assert(vein_taa_should_reset(&mood_hist, &hist_cam, &dummy_mood_scene, 0u) == 0u);
+        hist_cam.mood = VEIN_MOOD_OVERCAST;
+        assert(vein_taa_should_reset(&mood_hist, &hist_cam, &dummy_mood_scene, 0u) == 1u);
+        vein_taa_history_commit(&mood_hist, hist_cam.view_proj, &hist_cam, &dummy_mood_scene, zero_j, 0u, 1u);
+        assert(mood_hist.frame_index == 1u);
+        assert(vein_taa_should_reset(&mood_hist, &hist_cam, &dummy_mood_scene, 0u) == 0u);
+
+        // Mood-aware no-TAA fallback conversion parity tests (EV bias, photographic grade, endpoints, debug passthrough).
+        assert(fabsf(vein_mood_ev_bias(VEIN_MOOD_GOLDEN) - 0.0f) < 1e-6f);
+        assert(fabsf(vein_mood_ev_bias(VEIN_MOOD_OVERCAST) - (-0.15f)) < 1e-6f);
+        assert(fabsf(vein_mood_ev_bias(VEIN_MOOD_NOON) - (-0.10f)) < 1e-6f);
+        assert(fabsf(vein_mood_ev_bias(VEIN_MOOD_DUSK) - (-0.75f)) < 1e-6f);
+        assert(fabsf(vein_mood_ev_bias(99u) - 0.0f) < 1e-6f);
+
+        // 2x2 tile: (0,0)=black, (1,0)=mid-HDR (0.25), (0,1)=white/bright HDR (16.0), (1,1)=debug passthrough (a=0).
+        const uint16_t mood_hdr[4 * 4] = {
+            vein_f32_to_f16(0.0f),  vein_f32_to_f16(0.0f),  vein_f32_to_f16(0.0f),  vein_f32_to_f16(1.0f),
+            vein_f32_to_f16(0.25f), vein_f32_to_f16(0.25f), vein_f32_to_f16(0.25f), vein_f32_to_f16(1.0f),
+            vein_f32_to_f16(16.0f), vein_f32_to_f16(16.0f), vein_f32_to_f16(16.0f), vein_f32_to_f16(1.0f),
+            vein_f32_to_f16(0.2f),  vein_f32_to_f16(0.5f),  vein_f32_to_f16(0.8f),  vein_f32_to_f16(0.0f),
+        };
+        float mid_luma[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            uint8_t out_m[4 * 4];
+            memset(out_m, 0, sizeof(out_m));
+            vein_convert_hdr16f_to_agx_rgba8_mood(mood_hdr, out_m, 2u, 2u, m);
+
+            // Black endpoint stays 0, alpha 255.
+            assert(out_m[0] == 0u && out_m[1] == 0u && out_m[2] == 0u && out_m[3] == 255u);
+            // Mid-HDR pixel produces valid mid-range output with alpha 255.
+            assert(out_m[4] > 40u && out_m[4] < 220u && out_m[7] == 255u);
+            mid_luma[m] = 0.2126f * (float)out_m[4] + 0.7152f * (float)out_m[5] + 0.0722f * (float)out_m[6];
+            // Bright highlight rolls off cleanly near white (>= 240) and strictly brighter than mid-HDR.
+            assert(out_m[8] >= 240u && out_m[9] >= 240u && out_m[10] >= 235u && out_m[11] == 255u);
+            assert(out_m[8] > out_m[4] && out_m[9] > out_m[5] && out_m[10] > out_m[6]);
+            // Debug passthrough (a < 0.5) bypasses exposure, AgX, grade, sRGB, and dither verbatim.
+            assert(abs((int)out_m[12] - 51) <= 1);
+            assert(abs((int)out_m[13] - 128) <= 1);
+            assert(abs((int)out_m[14] - 204) <= 1);
+            assert(out_m[15] == 255u);
+
+            // Direct photographic grade check: finite outputs in [0, 1], black & white endpoints preserved.
+            float gr = 0.0f, gg = 0.0f, gb = 0.0f;
+            vein_apply_photographic_grade_rgb(&gr, &gg, &gb, m);
+            assert(gr == 0.0f && gg == 0.0f && gb == 0.0f);
+            gr = 1.0f; gg = 1.0f; gb = 1.0f;
+            vein_apply_photographic_grade_rgb(&gr, &gg, &gb, m);
+            assert(isfinite(gr) && isfinite(gg) && isfinite(gb));
+            assert(fabsf(gr - 1.0f) < 1e-4f && fabsf(gg - 1.0f) < 1e-4f && fabsf(gb - 1.0f) < 1e-4f);
+            gr = 0.85f; gg = 0.12f; gb = 0.05f;
+            vein_apply_photographic_grade_rgb(&gr, &gg, &gb, m);
+            assert(isfinite(gr) && isfinite(gg) && isfinite(gb));
+            assert(gr >= 0.0f && gr <= 1.0f && gg >= 0.0f && gg <= 1.0f && gb >= 0.0f && gb <= 1.0f);
+        }
+        // Identical mid-HDR input obeys Dusk < Overcast < Golden luminance ordering.
+        assert(mid_luma[VEIN_MOOD_DUSK] < mid_luma[VEIN_MOOD_OVERCAST]);
+        assert(mid_luma[VEIN_MOOD_OVERCAST] < mid_luma[VEIN_MOOD_GOLDEN]);
     }
 
     // Null-guard API safety (no physical GPU required).

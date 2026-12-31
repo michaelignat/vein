@@ -48,6 +48,15 @@ priv struct PngWriteReport {
 }
 
 @derive(std.Json)
+priv struct PreviewForestReport {
+    path: str
+    mood: str
+    width: u32
+    height: u32
+    bytes: u64
+}
+
+@derive(std.Json)
 priv struct GpuInfoReport {
     hardware_available: bool
     backend: str
@@ -85,6 +94,7 @@ priv struct GpuRunReport {
     backend: str
     device_name: str
     preset: str
+    mood: str
     width: u32
     height: u32
     frames: u32
@@ -116,6 +126,7 @@ priv struct GpuViewReport {
     backend: str
     device_name: str
     preset: str
+    mood: str
     width: u32
     height: u32
     static_instances: u32
@@ -138,6 +149,7 @@ priv struct GpuRunConfig {
     shaders_dir: str
     pbr_dir: str
     preset: gpu_native.GpuForestPreset
+    mood: gpu_native.GpuForestMood
     debug_view: u32
 }
 
@@ -703,7 +715,7 @@ priv fn forest_scatter_groundcover(
     }
 }
 
-priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_preview_forest(path: str, mood: gpu_native.GpuForestMood) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let w: u32 = 1024u32
     let h: u32 = 576u32
     let t_seed: u32 = 101u32
@@ -889,22 +901,59 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         target: core.vec3(-0.4, target_y, -19.0),
         fov_y_rad: 0.78,
     }
-    // Golden-hour low-angle sun filtering diagonally across the right conifers to cast rich dappled
-    // shadows across the sunlit clearing, ignite backlit needle SSS, and glow through valley mist.
-    let light = geom.PreviewLight {
-        sun_dir: core.vec3_normalize(core.vec3(0.60, 0.41, -0.68)),
-        sun_color: core.vec3(9.8, 6.6, 3.6),
-        sky_color: core.vec3(0.38, 0.58, 0.95),
-        ground_color: core.vec3(0.11, 0.17, 0.08),
+    // Mood-calibrated PNW lighting & valley fog matching GPU mood presets.
+    let (light, fog_color, preview_mood): (geom.PreviewLight, core.Vec3, u32) = match mood {
+        .Golden => (
+            geom.PreviewLight {
+                sun_dir: core.vec3_normalize(core.vec3(0.60, 0.41, -0.68)),
+                sun_color: core.vec3(9.8, 6.6, 3.6),
+                sky_color: core.vec3(0.38, 0.58, 0.95),
+                ground_color: core.vec3(0.11, 0.17, 0.08),
+            },
+            core.vec3(0.17, 0.25, 0.36),
+            geom.PREVIEW_MOOD_GOLDEN,
+        )
+        .Overcast => (
+            geom.PreviewLight {
+                sun_dir: core.vec3_normalize(core.vec3(0.45, 0.80, -0.39)),
+                sun_color: core.vec3(0.0, 0.0, 0.0),
+                sky_color: core.vec3(0.62, 0.74, 0.80),
+                ground_color: core.vec3(0.12, 0.18, 0.11),
+            },
+            core.vec3(0.42, 0.52, 0.56),
+            geom.PREVIEW_MOOD_OVERCAST,
+        )
+        .Noon => (
+            geom.PreviewLight {
+                sun_dir: core.vec3_normalize(core.vec3(0.27, 0.94, -0.21)),
+                sun_color: core.vec3(10.5, 9.8, 8.8),
+                sky_color: core.vec3(0.42, 0.65, 1.02),
+                ground_color: core.vec3(0.14, 0.21, 0.10),
+            },
+            core.vec3(0.30, 0.42, 0.58),
+            geom.PREVIEW_MOOD_NOON,
+        )
+        .Dusk => (
+            geom.PreviewLight {
+                sun_dir: core.vec3_normalize(core.vec3(0.68, 0.075, -0.73)),
+                sun_color: core.vec3(9.5, 4.1, 1.75),
+                sky_color: core.vec3(0.18, 0.26, 0.48),
+                ground_color: core.vec3(0.08, 0.11, 0.13),
+            },
+            core.vec3(0.14, 0.20, 0.36),
+            geom.PREVIEW_MOOD_DUSK,
+        )
     }
-    let fog_color = core.vec3(0.17, 0.25, 0.36)
     let ground_y = geom.terrain_height(0.0, -24.0, t_seed) - 6.8
 
-    let rgba = geom.render_scene_preview_aa(meshes, instances, cam, light, fog_color, ground_y, w, h, 2u32)
+    let rgba = geom.render_scene_preview_aa_mood(
+        meshes, instances, cam, light, fog_color, ground_y, w, h, 2u32, preview_mood,
+    )
     let png = core.png_encode_rgba8(w, h, rgba)
     std.sys.Fs.write(path, png)?
-    std.json.encode(PngWriteReport {
+    std.json.encode(PreviewForestReport {
         path: path.clone(),
+        mood: gpu_native.gpu_forest_mood_name(mood),
         width: w,
         height: h,
         bytes: png.len(),
@@ -1133,6 +1182,7 @@ priv fn is_known_gpu_flag(flag: str, allow_view: bool, allow_frames: bool) -> bo
         flag == "--shaders" ||
         flag == "--pbr-dir" ||
         flag == "--preset" ||
+        flag == "--mood" ||
         (allow_view && flag == "--view")
 }
 
@@ -1184,6 +1234,11 @@ priv fn parse_gpu_flags(
                 return .Some("error: invalid --preset '${val}' (valid: clearing | dense | aerial)")
             }
             cfg.preset = p
+        } else if flag == "--mood" {
+            let .Some(m) = gpu_native.parse_gpu_forest_mood(val) else {
+                return .Some("error: invalid --mood '${val}' (valid: golden | overcast | noon | dusk)")
+            }
+            cfg.mood = m
         } else {
             let .Some(v) = parse_gpu_debug_view(val) else {
                 return .Some("error: invalid --view '${val}' (valid: shaded | clusters | lod | depth | normals | ao)")
@@ -1316,8 +1371,8 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
 
     let scene_const = std.ffi.Ptr.as_const(scene)
     if cfg.interactive {
-        let initial_cam = gpu_native.gpu_forest_camera(
-            cfg.preset, cfg.width, cfg.height, 0.0, true,
+        let initial_cam = gpu_native.gpu_forest_camera_with_mood(
+            cfg.preset, cfg.mood, cfg.width, cfg.height, 0.0, true,
         )
         let viewer_cfg = gpu_native.native_viewer_config_default(
             initial_cam, cfg.width, cfg.height, cfg.debug_view,
@@ -1337,6 +1392,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
             backend: gpu_native.native_gpu_backend_name(active_caps),
             device_name: gpu_native.native_gpu_device_name(active_caps),
             preset: gpu_native.gpu_forest_preset_name(cfg.preset),
+            mood: gpu_native.gpu_forest_mood_name(cfg.mood),
             width: cfg.width,
             height: cfg.height,
             static_instances: static_instances,
@@ -1356,8 +1412,8 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
     let timings = gpu_native.native_frame_timings_zero()
 
     for wf in 0u32..cfg.warmup_frames {
-        let cam = gpu_native.gpu_forest_camera(
-            cfg.preset, cfg.width, cfg.height, wf.to_f32() * (1.0 / 60.0), true,
+        let cam = gpu_native.gpu_forest_camera_with_mood(
+            cfg.preset, cfg.mood, cfg.width, cfg.height, wf.to_f32() * (1.0 / 60.0), true,
         )
         let rc = gpu_native.render_headless_discard(
             .Some(dev), .Some(scene_const), cam, cfg.width, cfg.height, cfg.debug_view,
@@ -1386,8 +1442,8 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
 
     for f in 0u32..cfg.frames {
         let frame_idx = cfg.warmup_frames + f
-        let cam = gpu_native.gpu_forest_camera(
-            cfg.preset, cfg.width, cfg.height, frame_idx.to_f32() * (1.0 / 60.0), true,
+        let cam = gpu_native.gpu_forest_camera_with_mood(
+            cfg.preset, cfg.mood, cfg.width, cfg.height, frame_idx.to_f32() * (1.0 / 60.0), true,
         )
         let need_readback = cfg.write_png && (f + 1u32 == cfg.frames)
         let t0 = std.perf.now_ns()
@@ -1463,6 +1519,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         backend: gpu_native.native_gpu_backend_name(active_caps),
         device_name: gpu_native.native_gpu_device_name(active_caps),
         preset: gpu_native.gpu_forest_preset_name(cfg.preset),
+        mood: gpu_native.gpu_forest_mood_name(cfg.mood),
         width: cfg.width,
         height: cfg.height,
         frames: cfg.frames,
@@ -1491,7 +1548,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
 }
 
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | view [--width W] [--height H] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|cedar|alder|salal|mushrooms|river-boulders|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-flora <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | view [--width W] [--height H] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--mood golden|overcast|noon|dusk] [--view shaded|clusters|lod|depth|normals|ao] | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--mood golden|overcast|noon|dusk] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--mood golden|overcast|noon|dusk] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|cedar|alder|salal|mushrooms|river-boulders|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-flora <path> | preview-forest <path> [--mood golden|overcast|noon|dusk] | preview-pbr <path> [--size N] | write-test-png <path>)"
 }
 
 priv fn png_error_message(e: asset.PngDecodeError) -> str {
@@ -1554,6 +1611,7 @@ pub fn main() -> u8 {
                 shaders_dir: "",
                 pbr_dir: "",
                 preset: .Clearing,
+                mood: .Golden,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
             match parse_gpu_flags(args, 1u64, true, false, mut cfg) {
@@ -1571,7 +1629,7 @@ pub fn main() -> u8 {
             msg
         } else if cmd == "render-gpu" {
             if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
-                std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao]")
+                std.sys.Stdio.eprintln("error: render-gpu requires <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--mood golden|overcast|noon|dusk] [--view shaded|clusters|lod|depth|normals|ao]")
                 return 1u8
             }
             let cfg = GpuRunConfig {
@@ -1587,6 +1645,7 @@ pub fn main() -> u8 {
                 shaders_dir: "",
                 pbr_dir: "",
                 preset: .Clearing,
+                mood: .Golden,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
             match parse_gpu_flags(args, 2u64, true, true, mut cfg) {
@@ -1619,6 +1678,7 @@ pub fn main() -> u8 {
                 shaders_dir: "",
                 pbr_dir: "",
                 preset: .Dense,
+                mood: .Golden,
                 debug_view: gpu_native.NATIVE_DEBUG_SHADED,
             }
             match parse_gpu_flags(args, 1u64, false, true, mut cfg) {
@@ -1719,12 +1779,24 @@ pub fn main() -> u8 {
                 }
             }
         } else if cmd == "preview-forest" {
-            if args.len() < 2u64 {
-                std.sys.Stdio.eprintln("error: preview-forest requires <path>")
+            if args.len() < 2u64 || args[1].len() == 0u64 || std.text.byte(args[1], 0u64) == 45u8 {
+                std.sys.Stdio.eprintln("error: preview-forest requires <path> [--mood golden|overcast|noon|dusk]")
                 return 1u8
             }
+            let forest_mood: gpu_native.GpuForestMood = .Golden
+            if args.len() > 2u64 {
+                if args.len() != 4u64 || args[2] != "--mood" {
+                    std.sys.Stdio.eprintln("error: preview-forest usage: preview-forest <path> [--mood golden|overcast|noon|dusk]")
+                    return 1u8
+                }
+                let .Some(m) = gpu_native.parse_gpu_forest_mood(args[3]) else {
+                    std.sys.Stdio.eprintln("error: invalid --mood '${args[3]}' (valid: golden | overcast | noon | dusk)")
+                    return 1u8
+                }
+                forest_mood = m
+            }
             try {
-                "${run_preview_forest(args[1])?}\n"
+                "${run_preview_forest(args[1], forest_mood)?}\n"
             } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")

@@ -86,11 +86,13 @@ void froxelScatterMain(uint3 tid : SV_DispatchThreadID) {
     }
     float sigma = baseDensity * heightFactor * mistMod;
 
+    uint mood = uM9.control.x >> 30u;
+
     float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
     float3 L = (sunLenSq > 1e-10)
         ? (uShade.sunDirAndIntensity.xyz * rsqrt(sunLenSq))
         : float3(0.0, 1.0, 0.0);
-    float3 sunLight = float3(1.0, 0.95, 0.86) * uShade.sunDirAndIntensity.w;
+    float3 sunLight = evaluateSunTint(L.y) * max(uShade.sunDirAndIntensity.w, 0.0);
 
     float3 toPos = worldPos - uShade.cameraPosAndTime.xyz;
     float dist = length(toPos);
@@ -104,7 +106,14 @@ void froxelScatterMain(uint3 tid : SV_DispatchThreadID) {
     float k = 1.0 + g2 - 2.0 * g * cosTheta;
     float hg = (1.0 - g2) / (12.56637061 * k * sqrt(k));
 
-    float3 skyAmbient = evaluatePhysicalSky(normalize(float3(V.x * 0.25, 0.55, V.z * 0.25)), L, uShade.sunDirAndIntensity.w);
+    float3 skyAmbient = evaluateWeatherSky(
+        normalize(float3(V.x * 0.25, 0.55, V.z * 0.25)),
+        L,
+        uShade.sunDirAndIntensity.w,
+        uShade.skyColorAndAmbient.rgb,
+        mood,
+        false
+    );
     float3 scatterColor = sigma * fogAlbedo * (sunLight * csm * hg * 2.5 + uShade.fogColorAndGroundY.rgb * 0.45 + skyAmbient * 0.25);
     float4 current = float4(max(scatterColor, float3(0.0, 0.0, 0.0)), sigma);
 

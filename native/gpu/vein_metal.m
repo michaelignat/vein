@@ -1537,12 +1537,10 @@ static int32_t metal_render_frame(
 
         VeinTaaUniforms taaU;
         vein_fill_taa_uniforms(&taaU, &dev->taa_state, camera, activeVP, curJitter, scene, width, height, debug_view);
-        if (!enable_taa) {
-            taaU.reset = VEIN_TAA_RESET_BIT;
-        }
-        if (enable_bloom != 0u) {
-            taaU.reset |= VEIN_TAA_BLOOM_BIT;
-        }
+        taaU.reset = vein_pack_taa_flags(
+            (!enable_taa || (taaU.reset & VEIN_TAA_RESET_BIT) != 0u) ? 1u : 0u,
+            enable_bloom,
+            camera->mood);
 
         const uint32_t m9Reset = histReset;
         const uint32_t m9Frame = m9Reset ? 0u : dev->taa_state.frame_index;
@@ -2054,7 +2052,8 @@ static int32_t metal_render_frame(
                           bytesPerRow:(NSUInteger)width * 8u
                            fromRegion:MTLRegionMake2D(0, 0, width, height)
                           mipmapLevel:0];
-                vein_convert_hdr16f_to_agx_rgba8(hdrBuf, pixelCount, out_rgba8);
+                vein_convert_hdr16f_to_agx_rgba8_mood(
+                    hdrBuf, out_rgba8, width, height, vein_sanitize_mood(camera->mood));
                 free(hdrBuf);
             }
         }
@@ -2207,6 +2206,28 @@ int32_t vein_gpu_render_headless(
 
 static BOOL sVeinAppLaunched = NO;
 
+static NSString *vein_format_viewer_title(
+    uint32_t mood,
+    BOOL has_stats,
+    double fps,
+    double gpu_ms,
+    uint32_t visible_clusters,
+    BOOL paused,
+    BOOL vsync_enabled
+) {
+    const char *moodName = vein_mood_name(mood);
+    const char *animStr = paused ? "Paused" : "Live";
+    const char *vsyncStr = vsync_enabled ? "On" : "Off";
+    if (has_stats) {
+        return [NSString stringWithFormat:
+            @"Vein — %s | %.0f FPS (%.2f ms GPU) | %u clusters | Wind/Water: %s | VSync: %s | [WASD/QE+Drag, Shift, 1-6 View, T Mood, P Pause, V VSync, R Reset, ESC]",
+            moodName, fps, gpu_ms, visible_clusters, animStr, vsyncStr];
+    }
+    return [NSString stringWithFormat:
+        @"Vein — %s | -- FPS (-- ms GPU) | -- clusters | Wind/Water: %s | VSync: %s | [WASD/QE+Drag, Shift, 1-6 View, T Mood, P Pause, V VSync, R Reset, ESC]",
+        moodName, animStr, vsyncStr];
+}
+
 int32_t vein_gpu_run_interactive_viewer(
     VeinGpuDevice *dev,
     const VeinGpuScene *scene,
@@ -2251,7 +2272,6 @@ int32_t vein_gpu_run_interactive_viewer(
             return -1;
         }
         window.releasedWhenClosed = NO;
-        window.title = @"Vein — Interactive Viewport | [WASD/QE+Drag, Shift, 1-6 View, R Reset, ESC Quit]";
         [window center];
 
         CAMetalLayer *layer = [CAMetalLayer layer];
@@ -2272,14 +2292,24 @@ int32_t vein_gpu_run_interactive_viewer(
         VeinViewerDelegate *delegate = [[VeinViewerDelegate alloc] init];
         window.delegate = delegate;
 
+        VeinFlyCamera flyCam;
+        vein_fly_camera_init(&flyCam, &resolved.initial_camera);
+        uint32_t debugView = resolved.debug_view;
+        uint32_t mood = vein_sanitize_mood(resolved.initial_camera.mood);
+        BOOL moodOverride = NO;
+        BOOL paused = NO;
+        double lastFps = 0.0;
+        double lastGpuMs = 0.0;
+        uint32_t lastVisibleClusters = 0u;
+        BOOL hasStats = NO;
+
+        window.title = vein_format_viewer_title(
+            mood, hasStats, lastFps, lastGpuMs, lastVisibleClusters, paused, layer.displaySyncEnabled);
+
         [window makeKeyAndOrderFront:nil];
         if (@available(macOS 14.0, *)) {
             [app activate];
         }
-
-        VeinFlyCamera flyCam;
-        vein_fly_camera_init(&flyCam, &resolved.initial_camera);
-        uint32_t debugView = resolved.debug_view;
 
         BOOL keyW = NO, keyA = NO, keyS = NO, keyD = NO, keyQ = NO, keyE = NO;
         BOOL sprintHeld = NO;
@@ -2287,6 +2317,8 @@ int32_t vein_gpu_run_interactive_viewer(
 
         const double startTime = [NSProcessInfo processInfo].systemUptime;
         double lastFrameTime = startTime;
+        double animationTime = (double)resolved.initial_camera.time_sec;
+        double animationLast = startTime;
         double lastTitleTime = startTime;
         uint32_t titleFrames = 0u;
         double titleGpuMsSum = 0.0;
@@ -2329,6 +2361,32 @@ int32_t vein_gpu_run_interactive_viewer(
                             forwardToApp = NO;
                             if (event.keyCode == 53u || ch == 27u) {
                                 [window performClose:nil];
+                            } else if (event.keyCode == 17u) {
+                                if (!event.isARepeat) {
+                                    mood = (mood + 1u) & 3u;
+                                    moodOverride = YES;
+                                    dev->hiz_history_valid = 0u;
+                                    vein_taa_history_reset(&dev->taa_state);
+                                    window.title = vein_format_viewer_title(
+                                        mood, hasStats, lastFps, lastGpuMs, lastVisibleClusters, paused, layer.displaySyncEnabled);
+                                }
+                            } else if (event.keyCode == 35u) {
+                                if (!event.isARepeat) {
+                                    const double t = [NSProcessInfo processInfo].systemUptime;
+                                    if (!paused && t > animationLast) {
+                                        animationTime += (t - animationLast);
+                                    }
+                                    animationLast = t;
+                                    paused = !paused;
+                                    window.title = vein_format_viewer_title(
+                                        mood, hasStats, lastFps, lastGpuMs, lastVisibleClusters, paused, layer.displaySyncEnabled);
+                                }
+                            } else if (event.keyCode == 9u) {
+                                if (!event.isARepeat) {
+                                    layer.displaySyncEnabled = !layer.displaySyncEnabled;
+                                    window.title = vein_format_viewer_title(
+                                        mood, hasStats, lastFps, lastGpuMs, lastVisibleClusters, paused, layer.displaySyncEnabled);
+                                }
                             } else if (ch == 'w') {
                                 keyW = YES;
                             } else if (ch == 's') {
@@ -2459,6 +2517,7 @@ int32_t vein_gpu_run_interactive_viewer(
                         [app postEvent:wake atStart:YES];
                     }
                     lastFrameTime = [NSProcessInfo processInfo].systemUptime;
+                    animationLast = lastFrameTime;
                     continue;
                 }
 
@@ -2520,6 +2579,7 @@ int32_t vein_gpu_run_interactive_viewer(
                         break;
                     }
                     lastFrameTime = [NSProcessInfo processInfo].systemUptime;
+                    animationLast = lastFrameTime;
                     continue;
                 }
                 nilDrawableCount = 0u;
@@ -2535,7 +2595,11 @@ int32_t vein_gpu_run_interactive_viewer(
                 const double now = [NSProcessInfo processInfo].systemUptime;
                 const float dt = (float)(now - lastFrameTime);
                 lastFrameTime = now;
-                const float timeSec = resolved.initial_camera.time_sec + (float)(now - startTime);
+                if (!paused && now > animationLast) {
+                    animationTime += (now - animationLast);
+                }
+                animationLast = now;
+                const float timeSec = (float)animationTime;
 
                 const float fwdInput = (keyW ? 1.0f : 0.0f) - (keyS ? 1.0f : 0.0f);
                 const float rgtInput = (keyD ? 1.0f : 0.0f) - (keyA ? 1.0f : 0.0f);
@@ -2552,6 +2616,9 @@ int32_t vein_gpu_run_interactive_viewer(
                     rc = -1;
                     break;
                 }
+                if (moodOverride) {
+                    vein_apply_forest_mood(&frameCam, mood);
+                }
 
                 VeinFrameTimings timings;
                 memset(&timings, 0, sizeof(timings));
@@ -2566,11 +2633,12 @@ int32_t vein_gpu_run_interactive_viewer(
                 titleGpuMsSum += (double)timings.total_gpu_ns * 1e-6;
                 const double titleElapsed = now - lastTitleTime;
                 if (titleElapsed >= 0.5 && titleFrames > 0u) {
-                    const double fps = (double)titleFrames / titleElapsed;
-                    const double avgGpuMs = titleGpuMsSum / (double)titleFrames;
-                    window.title = [NSString stringWithFormat:
-                        @"Vein — %.0f FPS (%.2f ms GPU) | %u clusters | [WASD/QE+Drag, Shift, 1-6 View, R Reset, ESC Quit]",
-                        fps, avgGpuMs, timings.visible_clusters];
+                    lastFps = (double)titleFrames / titleElapsed;
+                    lastGpuMs = titleGpuMsSum / (double)titleFrames;
+                    lastVisibleClusters = timings.visible_clusters;
+                    hasStats = YES;
+                    window.title = vein_format_viewer_title(
+                        mood, hasStats, lastFps, lastGpuMs, lastVisibleClusters, paused, layer.displaySyncEnabled);
                     titleFrames = 0u;
                     titleGpuMsSum = 0.0;
                     lastTitleTime = now;

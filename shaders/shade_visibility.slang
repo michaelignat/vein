@@ -350,7 +350,7 @@ float3 computeSkyRay(uint2 px) {
 
 // Shared Henyey-Greenstein Mie scattering + analytic height-fog integral for both sky and geometry.
 // Pass dist < 0.0 for sky pixels so horizon radiance matches distant geometry identically.
-float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 sunLight) {
+float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 sunLight, uint mood) {
     const float g = 0.76;
     const float g2 = g * g;
     float cosTheta = clamp(dot(R, L), -1.0, 1.0);
@@ -359,7 +359,8 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
     float3 S = uShade.fogColorAndGroundY.rgb + 0.85 * sunLight * HG;
 
     float camAlt = max(uShade.cameraPosAndTime.y - uShade.fogColorAndGroundY.w, -20.0);
-    float rho = 0.008 * exp(-0.045 * camAlt);
+    float baseDensity = (uM9.fogParams.z > 0.0) ? uM9.fogParams.z : 0.008;
+    float rho = baseDensity * exp(-0.045 * camAlt);
 
     float3 surfaceColor = baseColor;
     float T;
@@ -373,7 +374,7 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
         if (tailDist > 0.001) {
             float h0 = max((uShade.cameraPosAndTime.y + R.y * 160.0) - uShade.fogColorAndGroundY.w, 0.0);
             float3 tailTrans = evaluateAlpineAerialTransmittance(h0, R.y, tailDist);
-            float3 airlight = evaluatePhysicalSkyNoSunDisk(R, L, uShade.sunDirAndIntensity.w);
+            float3 airlight = evaluateWeatherSky(R, L, uShade.sunDirAndIntensity.w, uShade.skyColorAndAmbient.rgb, mood, false);
             float airGain = evaluateAlpineAirlightGain(dist);
             surfaceColor = surfaceColor * tailTrans + airlight * airGain * (1.0 - tailTrans);
         }
@@ -600,6 +601,7 @@ float3 computeWaterNormal(
     float depthM,
     float timeSec,
     float worldPixelFootprint,
+    float rippleScale,
     out float2 p0,
     out float2 p1,
     out float phaseBlend
@@ -627,7 +629,7 @@ float3 computeWaterNormal(
     float w1 = phaseBlend;
     float varianceNorm = rsqrt(max(w0 * w0 + w1 * w1, 0.5));
     float shoreDamp = lerp(0.45, 1.0, smoothstep(0.0, 0.06, depthM));
-    float2 slope = (s0 * w0 + s1 * w1) * (varianceNorm * shoreDamp);
+    float2 slope = (s0 * w0 + s1 * w1) * (varianceNorm * shoreDamp * rippleScale);
 
     float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
     float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
@@ -656,7 +658,8 @@ float3 shadeWaterSurface(
     float worldPixelFootprint,
     float2 p0,
     float2 p1,
-    float phaseBlend
+    float phaseBlend,
+    uint mood
 ) {
     const float WATER_F0 = 0.020373;
     const float3 WATER_ABSORB = float3(0.65, 0.19, 0.095);
@@ -670,18 +673,22 @@ float3 shadeWaterSurface(
     float3 R = rawR * rsqrt(max(dot(rawR, rawR), 1e-8));
 
     float sunIntensity = uShade.sunDirAndIntensity.w;
-    float3 reflSky = evaluateCloudDeck(
-        evaluatePhysicalSkyNoSunDisk(R, L, sunIntensity),
+    float3 reflSky = evaluateWeatherCloudDeck(
+        evaluateWeatherSky(R, L, sunIntensity, uShade.skyColorAndAmbient.rgb, mood, false),
         R,
         L,
         sunIntensity,
-        uShade.cameraPosAndTime
+        uShade.skyColorAndAmbient.rgb,
+        uShade.cameraPosAndTime,
+        mood
     );
 
     // Forest-canopy horizon mask: conifers lining both banks replace milky grazing sky washout
     // with deep shaded canopy bounce while opening smoothly to sky/clouds overhead.
     float canopyOpen = smoothstep(0.08, 0.48, R.y);
-    float3 forestCanopyRefl = float3(0.014, 0.030, 0.013) * max(sunIntensity, 0.2);
+    float3 forestCanopyRefl = (mood == MOOD_OVERCAST)
+        ? (float3(0.042, 0.095, 0.038) * uShade.skyColorAndAmbient.rgb * (0.48 + uShade.skyColorAndAmbient.w))
+        : (float3(0.014, 0.030, 0.013) * max(sunIntensity, 0.2));
     float3 baseReflected = lerp(forestCanopyRefl, reflSky, canopyOpen);
 
     float3 canopy = float3(0.0, 0.0, 0.0);
@@ -759,7 +766,8 @@ float3 shadeWaterSurface(
     float3 bedLit = bedDirect + bedAmbient;
 
     float3 trans = exp(-pathM * WATER_ABSORB);
-    float3 waterScatter = float3(0.018, 0.055, 0.062) * (0.25 + 0.75 * csmShadow) * skyBounce;
+    float scatterShadow = (mood == MOOD_OVERCAST) ? 1.0 : (0.25 + 0.75 * csmShadow);
+    float3 waterScatter = float3(0.018, 0.055, 0.062) * scatterShadow * skyBounce;
     float3 throughWater = bedLit * trans + waterScatter * (1.0 - trans);
     float3 waterColor = lerp(throughWater, reflected, fresnel);
 
@@ -1161,12 +1169,13 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    uint mood = uM9.control.x >> 30u;
     float2 pixelUv = (float2(tid.xy) + 0.5) / float2(float(uShade.screenWidth), float(uShade.screenHeight));
     float sunLenSq = dot(uShade.sunDirAndIntensity.xyz, uShade.sunDirAndIntensity.xyz);
     float3 L = (sunLenSq > 1e-10)
         ? (uShade.sunDirAndIntensity.xyz * rsqrt(sunLenSq))
         : float3(0.0, 1.0, 0.0);
-    float3 sunLight = float3(1.0, 0.95, 0.86) * uShade.sunDirAndIntensity.w;
+    float3 sunLight = evaluateSunTint(L.y) * max(uShade.sunDirAndIntensity.w, 0.0);
 
     float depth = gDepth.Load(int3(tid.xy, 0));
     if (depth <= 0.0) {
@@ -1175,16 +1184,16 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             gMotion[tid.xy] = float2(0.0, 0.0);
             return;
         }
-        // Sky background (Reverse-Z clear value is 0.0) using Rayleigh+Mie+Ozone physical sky + PNW clouds.
+        // Sky background (Reverse-Z clear value is 0.0) using weather-aware sky + PNW clouds.
         float3 R = computeSkyRay(tid.xy);
-        float3 physSky = evaluatePhysicalSky(R, L, uShade.sunDirAndIntensity.w);
-        physSky = evaluateCloudDeck(physSky, R, L, uShade.sunDirAndIntensity.w, uShade.cameraPosAndTime);
+        float3 physSky = evaluateWeatherSky(R, L, uShade.sunDirAndIntensity.w, uShade.skyColorAndAmbient.rgb, mood, true);
+        physSky = evaluateWeatherCloudDeck(physSky, R, L, uShade.sunDirAndIntensity.w, uShade.skyColorAndAmbient.rgb, uShade.cameraPosAndTime, mood);
         float3 skyHdr;
         if (uM9.control.z != 0u) {
             float4 skyFog = gVolumetricFog.SampleLevel(gLinearClamp, float3(pixelUv, 63.5 / 64.0), 0.0);
             skyHdr = physSky * skyFog.a + skyFog.rgb;
         } else {
-            skyHdr = applyAtmosphere(physSky, R, -1.0, L, sunLight);
+            skyHdr = applyAtmosphere(physSky, R, -1.0, L, sunLight, mood);
         }
         gOutHdr[tid.xy] = float4(sanitizeHdr3(skyHdr), 1.0);
 
@@ -1375,6 +1384,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             waterDepthM,
             timeSec,
             waterFootprint,
+            (mood == MOOD_OVERCAST) ? 0.65 : 1.0,
             waterP0,
             waterP1,
             waterPhaseBlend
@@ -1580,6 +1590,22 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+    // Overcast Hoh Rainforest polish: subtle PNW rain-wetness floor on damp forest surfaces.
+    if (mood == MOOD_OVERCAST) {
+        float rainMask = 0.0;
+        if (matId == MAT_TERRAIN || matId == MAT_BARK || matId == MAT_MOSS || matId == MAT_ROCK || matId == MAT_FERN) {
+            rainMask = 1.0;
+        } else if (matId == MAT_HORIZON) {
+            rainMask = 1.0 - horizonBlend;
+        }
+        if (rainMask > 1e-4) {
+            float rainWet = 0.34 * rainMask;
+            albedo *= lerp(1.0, 0.93, rainMask);
+            rough = lerp(rough, min(rough, 0.28), rainWet);
+            F0 = lerp(F0, max(F0, 0.038), rainWet);
+        }
+    }
+
     if (uShade.debugView == 4u) {
         gOutHdr[tid.xy] = float4(worldN * 0.5 + 0.5, 0.0);
         gMotion[tid.xy] = float2(0.0, 0.0);
@@ -1622,7 +1648,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             waterFootprint,
             waterP0,
             waterP1,
-            waterPhaseBlend
+            waterPhaseBlend,
+            mood
         );
     } else {
         albedo = saturate(albedo);
@@ -1646,6 +1673,11 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float omvH = 1.0 - vH;
         float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
         float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
+        if (mood == MOOD_DUSK && isHorizon) {
+            float altAboveGround = max(worldPos.y - uShade.fogColorAndGroundY.w, 0.0);
+            float peakSunVis = lerp(0.12, 1.0, smoothstep(80.0, 350.0, altAboveGround));
+            direct *= lerp(1.0, peakSunVis, horizonBlend);
+        }
 
         float shadow = csmShadow;
         float macroAo = saturate(vertexAO * microAO);
@@ -1730,7 +1762,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             float3 rayDir = -V;
             float h0 = max((uShade.cameraPosAndTime.y + rayDir.y * rayFar) - uShade.fogColorAndGroundY.w, 0.0);
             float3 tailTrans = evaluateAlpineAerialTransmittance(h0, rayDir.y, tailDist);
-            float3 airlight = evaluatePhysicalSkyNoSunDisk(rayDir, L, uShade.sunDirAndIntensity.w);
+            float3 airlight = evaluateWeatherSky(rayDir, L, uShade.sunDirAndIntensity.w, uShade.skyColorAndAmbient.rgb, mood, false);
             float airGain = evaluateAlpineAirlightGain(dist);
             float3 farLit = litColor * tailTrans + airlight * airGain * (1.0 - tailTrans);
             hdrColor = fog.rgb + fog.a * farLit;
@@ -1738,7 +1770,7 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             hdrColor = fog.rgb + fog.a * litColor;
         }
     } else {
-        hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
+        hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight, mood);
     }
 
     // Analytical wind-aware motion vector: reuse previous-frame wind bend phase across all 3 vertices.
