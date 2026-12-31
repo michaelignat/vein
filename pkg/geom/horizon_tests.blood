@@ -290,3 +290,91 @@ test "gen_alpine_horizon_ring is watertight 2-manifold across 2:1 angular transi
     assert boundary_outer == outer_cols
     assert interior_edges > 0u64
 }
+
+test "gen_alpine_horizon_ring keeps forested Aerial foothill slopes smooth without granite polka-dots" {
+    let seed: u32 = 101u32
+    let ox: f32 = -240.0
+    let oz: f32 = -360.0
+    let size: f32 = 480.0
+    let cells: u32 = 96u32
+    let terrain = gen_terrain_patch(ox, oz, size, cells, seed)
+    let horizon = gen_alpine_horizon_ring(terrain, ox, oz, size, cells, seed)
+
+    // Seam band u <= 35 m evaluates terrain_height verbatim; far u >= 145 m fades fine octaves out.
+    assert horizon_base_terrain_height(123.4, -275.6, 0.0, seed) == terrain_height(123.4, -275.6, seed)
+    assert horizon_base_terrain_height(123.4, -275.6, 35.0, seed) == terrain_height(123.4, -275.6, seed)
+    assert std.f32.abs(horizon_base_terrain_height(123.4, -275.6, 35.1, seed) - terrain_height(123.4, -275.6, seed)) < 1.0e-3
+    assert std.f32.is_finite(horizon_base_terrain_height(123.4, -275.6, 200.0, seed))
+
+    let perim_cols = 4u64 * cells.to_u64()
+    let outer_cols = perim_cols * 2u64
+    let ring_starts: Vec<u64> = Vec.with_capacity((HORIZON_TOTAL_RINGS + 1u32).to_u64())
+    let cursor: u64 = 0u64
+    for j in 0u32..(HORIZON_TOTAL_RINGS + 1u32) {
+        ring_starts.push(cursor)
+        let cols = if j >= HORIZON_REFINE_RING { outer_cols } else { perim_cols }
+        cursor += cols
+    }
+    assert cursor == horizon.positions.len()
+
+    // Inspect forested foothill rings (j = 11..22 -> r ~ 400..650 m across forested foothill band).
+    let sampled: u64 = 0u64
+    let spike_count: u64 = 0u64
+    let max_color_step: i32 = 0
+    let min_normal_dot: f32 = 1.0
+    for j in 11u32..23u32 {
+        let row_prev = ring_starts[(j - 1u32).to_u64()]
+        let row_cur = ring_starts[j.to_u64()]
+        let row_next = ring_starts[(j + 1u32).to_u64()]
+        for i in 0u64..outer_cols {
+            let i_prev = if i > 0u64 { i - 1u64 } else { outer_cols - 1u64 }
+            let i_next = if i + 1u64 < outer_cols { i + 1u64 } else { 0u64 }
+            let idx = row_cur + i
+            let idx_l = row_cur + i_prev
+            let idx_r = row_cur + i_next
+            let idx_in = row_prev + i
+            let idx_out = row_next + i
+
+            let (r, g, b, _) = core.unpack_tint_ao(horizon.tint_ao[idx])
+            let (rl, gl, bl, _) = core.unpack_tint_ao(horizon.tint_ao[idx_l])
+            let (rr, gr, br, _) = core.unpack_tint_ao(horizon.tint_ao[idx_r])
+            let (rin, gin, bin, _) = core.unpack_tint_ao(horizon.tint_ao[idx_in])
+            let (rout, gout, bout, _) = core.unpack_tint_ao(horizon.tint_ao[idx_out])
+
+            // Check for isolated bright granite polka-dots against the 4 ring neighbors.
+            let nb_r_avg = (rl.to_i32() + rr.to_i32() + rin.to_i32() + rout.to_i32()) / 4
+            if r.to_i32() - nb_r_avg >= 18 {
+                spike_count += 1u64
+            }
+
+            let d_ang_r = std.i32.abs(r.to_i32() - rr.to_i32())
+            let d_ang_g = std.i32.abs(g.to_i32() - gr.to_i32())
+            let d_ang_b = std.i32.abs(b.to_i32() - br.to_i32())
+            let d_rad_r = std.i32.abs(r.to_i32() - rout.to_i32())
+            let d_rad_g = std.i32.abs(g.to_i32() - gout.to_i32())
+            let d_rad_b = std.i32.abs(b.to_i32() - bout.to_i32())
+            if d_ang_r > max_color_step { max_color_step = d_ang_r }
+            if d_ang_g > max_color_step { max_color_step = d_ang_g }
+            if d_ang_b > max_color_step { max_color_step = d_ang_b }
+            if d_rad_r > max_color_step { max_color_step = d_rad_r }
+            if d_rad_g > max_color_step { max_color_step = d_rad_g }
+            if d_rad_b > max_color_step { max_color_step = d_rad_b }
+
+            let n = horizon.normals[idx]
+            let dot_ang = core.vec3_dot(n, horizon.normals[idx_r])
+            let dot_rad = core.vec3_dot(n, horizon.normals[idx_out])
+            let d_n = std.f32.min(dot_ang, dot_rad)
+            if d_n < min_normal_dot { min_normal_dot = d_n }
+
+            // Check left/inner neighbors too for symmetric color continuity.
+            let d_left = std.i32.abs(g.to_i32() - gl.to_i32()) + std.i32.abs(b.to_i32() - bl.to_i32())
+            let d_in = std.i32.abs(g.to_i32() - gin.to_i32()) + std.i32.abs(b.to_i32() - bin.to_i32())
+            assert d_left < 48 && d_in < 48
+            sampled += 1u64
+        }
+    }
+    assert sampled > 8000u64
+    assert spike_count == 0u64
+    assert max_color_step <= 24
+    assert min_normal_dot > 0.80
+}

@@ -1754,12 +1754,6 @@ priv fn preview_pcg_hash_u32(v: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn preview_horizon_hash_2d(ix: i32, iy: i32) -> u32 {
-    preview_pcg_hash_u32(ix.to_u32() ^ preview_pcg_hash_u32(iy.to_u32() ^ 0x85EBCA6Bu32))
-}
-
-@inline(always)
-@overflow(wrap)
 priv fn preview_abi_lattice_hash(ix: i32, iy: i32) -> f32 {
     let h = preview_pcg_hash_u32(ix.to_u32() ^ preview_pcg_hash_u32(iy.to_u32()))
     (h & 0x00FFFFFFu32).to_f32() * (1.0 / 16777216.0)
@@ -1966,204 +1960,170 @@ priv fn preview_eval_terrain_material(
     }
 }
 
-/// Analytically Nyquist-filtered 3-scale distant alpine terrain mirroring
+@inline(always)
+priv fn preview_horizon_nyquist_fade(footprint: f32, wavelength: f32) -> f32 {
+    1.0 - geom_smoothstep(0.18, 0.45, footprint / wavelength)
+}
+
+/// Analytically Nyquist-filtered multi-scale distant alpine terrain mirroring
 /// `shaders/shade_visibility.slang` (`evaluateHorizonMaterial`):
-/// timber stands (~36 m / 95 m) + 16 m conifer-stand clumps + bounded 2x2 jittered 5.5 m conifer
-/// cone crowns + 2.2 m bough grain, 14 m / 3.5 m granite cliff strata, and 18 m alpine snow.
+/// domain-warped continuous PNW conifer stands (105 m / 53 m) + timber clumps (31 m / 19 m) +
+/// fine crown grain (8.5 m), UV-consistent granite strata (42 m / 17 m), and soft alpine snow
+/// drifts (36 m x 18 m).
 priv fn preview_eval_horizon_material(
     world_pos: core.Vec3,
     geom_n: core.Vec3,
     vertex_tint: core.Vec3,
     footprint: f32,
-    canopy_footprint: f32,
 ) -> PreviewHorizonMaterial {
     let min_tint = std.f32.min(vertex_tint.x, std.f32.min(vertex_tint.y, vertex_tint.z))
-    let snow_mask = geom_smoothstep(0.30, 0.56, min_tint)
-    let forest_mask = geom_smoothstep(0.003, 0.020, vertex_tint.y - vertex_tint.x) *
-        geom_smoothstep(0.40, 0.68, geom_n.y) * (1.0 - snow_mask)
+    let snow_mask = geom_smoothstep(0.32, 0.60, min_tint)
+    let forest_mask = geom_smoothstep(0.010, 0.022, vertex_tint.y - vertex_tint.x) *
+        (1.0 - geom_smoothstep(0.075, 0.17, vertex_tint.x)) *
+        geom_smoothstep(0.32, 0.65, geom_n.y) *
+        (1.0 - snow_mask)
     let rock_mask = preview_sat(1.0 - forest_mask - snow_mask)
 
     let albedo = vertex_tint
     let perturbed_n = geom_n
     let micro_ao: f32 = 1.0
 
-    // 1. Macro timberland stand variation (~36 m / 95 m), 16 m conifer-stand clump octave,
-    //    5.5 m jittered 2x2 conifer crowns, and 2.2 m bough detail — each energy-preserving
-    //    and attenuated by volumetric `canopy_footprint`.
-    let stand_res = 1.0 - geom_smoothstep(0.25, 0.72, canopy_footprint * (1.0 / 36.0))
-    if forest_mask > 0.02 && stand_res > 0.01 {
-        let stand_a = preview_abi_value_noise_2d(world_pos.x * (1.0 / 36.0) + 7.3, world_pos.z * (1.0 / 36.0) - 11.9)
-        let (rx, rz) = preview_rotate37(world_pos.x, world_pos.z)
-        let stand_b = preview_abi_value_noise_2d(rx * (1.0 / 95.0) - 19.1, rz * (1.0 / 95.0) + 23.4)
-        let stand_mix = stand_a * 0.62 + stand_b * 0.38
-        let stand_tint = preview_vec3_lerp(core.vec3(0.86, 0.96, 0.94), core.vec3(1.12, 1.03, 0.90), stand_mix)
-        albedo = preview_vec3_mul(albedo, preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), stand_tint, forest_mask * stand_res))
-    }
+    // Smooth low-frequency domain warp breaks any axis alignment across stands, rock strata, and snow drifts.
+    let px = world_pos.x
+    let pz = world_pos.z
+    let (prx, prz) = preview_rotate37(px, pz)
+    let warp_x = preview_abi_value_noise_2d(px * (1.0 / 125.0) + 7.3, pz * (1.0 / 125.0) - 11.9) - 0.5
+    let warp_z = preview_abi_value_noise_2d(prx * (1.0 / 137.0) - 19.1, prz * (1.0 / 137.0) + 23.4) - 0.5
+    let wx = px + warp_x * 24.0
+    let wz = pz + warp_z * 24.0
+    let (wrx, wrz) = preview_rotate37(wx, wz)
+    let (wirx, wirz) = preview_inv_rotate37(wx, wz)
 
-    let clump_res = 1.0 - geom_smoothstep(0.25, 0.72, canopy_footprint * (1.0 / 16.0))
-    if forest_mask > 0.02 && clump_res > 0.01 {
-        let (crx, crz) = preview_rotate37(world_pos.x, world_pos.z)
-        let clump_n = preview_abi_value_noise_2d(crx * (1.0 / 16.0) - 5.7, crz * (1.0 / 16.0) + 13.2)
-        let clump_w = forest_mask * clump_res
-        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, std.f32.lerp(0.78, 1.16, clump_n), clump_w))
-        let (cgrx, cgrz) = preview_abi_noise_grad_2d(crx * (1.0 / 16.0) - 5.7, crz * (1.0 / 16.0) + 13.2)
-        let (cgx, cgz) = preview_inv_rotate37(cgrx, cgrz)
-        let cg = core.vec3(cgx, 0.0, cgz)
-        let cg_dot_n = core.vec3_dot(geom_n, cg)
-        let ck = clump_w * 0.38
-        perturbed_n = core.vec3(
-            perturbed_n.x - (cg.x - geom_n.x * cg_dot_n) * ck,
-            perturbed_n.y - (cg.y - geom_n.y * cg_dot_n) * ck,
-            perturbed_n.z - (cg.z - geom_n.z * cg_dot_n) * ck,
-        )
-    }
+    // 1. Continuous domain-warped PNW conifer canopy (stands 105 m / 53 m, timber clumps 31 m / 19 m, crown grain 8.5 m).
+    if forest_mask > 0.01 {
+        let f105 = preview_horizon_nyquist_fade(footprint, 105.0)
+        let f53 = preview_horizon_nyquist_fade(footprint, 53.0)
+        let stand_a = if f105 > 0.001 {
+            preview_abi_value_noise_2d(wrx * (1.0 / 105.0) + 7.3, wrz * (1.0 / 105.0) - 11.9)
+        } else {
+            0.5
+        }
+        let stand_b = if f53 > 0.001 {
+            preview_abi_value_noise_2d(wirx * (1.0 / 53.0) - 19.1, wirz * (1.0 / 53.0) + 23.4)
+        } else {
+            0.5
+        }
+        let stand = 0.58 * std.f32.lerp(0.5, stand_a, f105) + 0.42 * std.f32.lerp(0.5, stand_b, f53)
+        let stand_tint = preview_vec3_lerp(core.vec3(0.90, 0.98, 0.96), core.vec3(1.10, 1.02, 0.92), stand)
+        albedo = preview_vec3_mul(albedo, preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), stand_tint, forest_mask))
 
-    let crown_cell: f32 = 5.5
-    let crown_res = 1.0 - geom_smoothstep(0.25, 0.72, canopy_footprint * (1.0 / crown_cell))
-    if forest_mask > 0.02 && crown_res > 0.01 {
-        let ccx = world_pos.x * (1.0 / crown_cell)
-        let ccz = world_pos.z * (1.0 / crown_cell)
-        let base_cx = std.f32.floor(ccx - 0.5).to_i32()
-        let base_cz = std.f32.floor(ccz - 0.5).to_i32()
+        let f31 = preview_horizon_nyquist_fade(footprint, 31.0)
+        let f19 = preview_horizon_nyquist_fade(footprint, 19.0)
+        let clump_uva_x = wrx * (1.0 / 31.0) - 13.7
+        let clump_uva_z = wrz * (1.0 / 31.0) + 9.2
+        let clump_uvb_x = wirx * (1.0 / 19.0) + 3.7
+        let clump_uvb_z = wirz * (1.0 / 19.0) - 5.1
+        let clump_a = if f31 > 0.001 { preview_abi_value_noise_2d(clump_uva_x, clump_uva_z) } else { 0.5 }
+        let clump_b = if f19 > 0.001 { preview_abi_value_noise_2d(clump_uvb_x, clump_uvb_z) } else { 0.5 }
+        let clump = 0.62 * std.f32.lerp(0.5, clump_a, f31) + 0.38 * std.f32.lerp(0.5, clump_b, f19)
 
-        let best_c: f32 = 0.0
-        let best_u: f32 = 0.0
-        let best_h: f32 = 1.0
-        let best_a: f32 = 0.5
-        let best_dist: f32 = 1.0
-        let best_qx: f32 = 0.0
-        let best_qz: f32 = 0.0
-        let best_hue: f32 = 0.5
-
-        let inv255: f32 = 1.0 / 255.0
-        for dy in 0i32..2i32 {
-            for dx in 0i32..2i32 {
-                let cx = base_cx + dx
-                let cz = base_cz + dy
-                let h0 = preview_horizon_hash_2d(cx, cz)
-                let h1 = preview_pcg_hash_u32(h0 ^ 0x9E3779B9u32)
-
-                let jx = ((h0 & 0xFFu32).to_f32() * inv255 - 0.5) * 0.56
-                let jy = (((h0 >> 8u32) & 0xFFu32).to_f32() * inv255 - 0.5) * 0.56
-                let a = std.f32.lerp(0.42, 0.62, ((h0 >> 16u32) & 0xFFu32).to_f32() * inv255)
-                let h_crown = std.f32.lerp(0.75, 1.35, ((h0 >> 24u32) & 0xFFu32).to_f32() * inv255)
-
-                let qx = ccx - (cx.to_f32() + 0.5 + jx)
-                let qz = ccz - (cz.to_f32() + 0.5 + jy)
-                let d = std.f32.sqrt(qx * qx + qz * qz)
-                let u_crown = std.f32.max(0.0, 1.0 - d / a)
-                let c_val = h_crown * u_crown
-                if c_val > best_c {
-                    best_c = c_val
-                    best_u = u_crown
-                    best_h = h_crown
-                    best_a = a
-                    best_dist = d
-                    best_qx = qx
-                    best_qz = qz
-                    best_hue = (h1 & 0xFFu32).to_f32() * inv255
-                }
+        if f31 > 0.001 || f19 > 0.001 {
+            let cgx: f32 = 0.0
+            let cgz: f32 = 0.0
+            if f31 > 0.001 {
+                let (gax, gaz) = preview_abi_noise_grad_2d(clump_uva_x, clump_uva_z)
+                let (iax, iaz) = preview_inv_rotate37(gax, gaz)
+                cgx += iax * (0.62 * f31)
+                cgz += iaz * (0.62 * f31)
             }
-        }
-
-        let crown_weight = forest_mask * crown_res
-        let tip_factor = std.f32.pow(preview_sat(best_c * (1.0 / 0.95)), 0.55)
-        let crown_mod = std.f32.lerp(0.38, 1.18, tip_factor)
-        let crown_hue = preview_vec3_lerp(core.vec3(0.86, 0.98, 1.06), core.vec3(1.12, 1.02, 0.88), best_hue)
-
-        let bough_res = 1.0 - geom_smoothstep(0.25, 0.72, canopy_footprint * (1.0 / 2.2))
-        let bough_mod: f32 = 1.0
-        if bough_res > 0.01 && best_c > 0.02 {
-            let (brx, brz) = preview_rotate37(world_pos.x, world_pos.z)
-            let bough_n = preview_abi_value_noise_2d(brx * (1.0 / 2.2) + 3.7, brz * (1.0 / 2.2) - 5.1)
-            bough_mod = std.f32.lerp(1.0, std.f32.lerp(0.86, 1.14, bough_n), bough_res * preview_sat(best_c * 2.0))
-        }
-
-        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, crown_mod * bough_mod, crown_weight))
-        albedo = preview_vec3_mul(
-            albedo,
-            preview_vec3_lerp(core.vec3(1.0, 1.0, 1.0), crown_hue, crown_weight * 0.85 * preview_sat(best_c * 2.5)),
-        )
-        micro_ao = std.f32.lerp(1.0, std.f32.lerp(0.40, 1.0, tip_factor), crown_weight * 0.85)
-
-        if best_c > 1.0e-4 {
-            let skirt_smooth = geom_smoothstep(0.0, 0.12, best_u)
-            let inv_d = 1.0 / std.f32.max(best_dist, 0.08)
-            let grad_scale = -(best_h / best_a) * inv_d * skirt_smooth
-            let g = core.vec3(best_qx * grad_scale, 0.0, best_qz * grad_scale)
-            let g_dot_n = core.vec3_dot(geom_n, g)
-            let k = crown_weight * 0.70
+            if f19 > 0.001 {
+                let (gbx, gbz) = preview_abi_noise_grad_2d(clump_uvb_x, clump_uvb_z)
+                let (rbx, rbz) = preview_rotate37(gbx, gbz)
+                cgx += rbx * (0.38 * f19)
+                cgz += rbz * (0.38 * f19)
+            }
+            let cg = core.vec3(cgx, 0.0, cgz)
+            let cg_dot_n = core.vec3_dot(geom_n, cg)
+            let ck = 0.10 * forest_mask
             perturbed_n = core.vec3(
-                perturbed_n.x - (g.x - geom_n.x * g_dot_n) * k,
-                perturbed_n.y - (g.y - geom_n.y * g_dot_n) * k,
-                perturbed_n.z - (g.z - geom_n.z * g_dot_n) * k,
+                perturbed_n.x - (cg.x - geom_n.x * cg_dot_n) * ck,
+                perturbed_n.y - (cg.y - geom_n.y * cg_dot_n) * ck,
+                perturbed_n.z - (cg.z - geom_n.z * cg_dot_n) * ck,
+            )
+        }
+
+        let f85 = preview_horizon_nyquist_fade(footprint, 8.5)
+        let grain = if f85 > 0.001 {
+            std.f32.lerp(0.5, preview_abi_value_noise_2d(wrx * (1.0 / 8.5) + 17.2, wrz * (1.0 / 8.5) + 8.6), f85)
+        } else {
+            0.5
+        }
+
+        let forest_gain = 1.0 + 0.26 * (stand - 0.5) + 0.20 * (clump - 0.5) + 0.12 * (grain - 0.5)
+        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, forest_gain, forest_mask))
+        micro_ao = 1.0 - forest_mask * (0.14 + 0.16 * (1.0 - clump))
+    }
+
+    // 2. Continuous, UV-consistent granite strata (42 m & 17 m) on exposed rock faces.
+    if rock_mask > 0.01 {
+        let f42 = preview_horizon_nyquist_fade(footprint, 42.0)
+        let f17 = preview_horizon_nyquist_fade(footprint, 17.0)
+        if f42 > 0.001 || f17 > 0.001 {
+            let r42: f32 = 0.5
+            let g42x: f32 = 0.0
+            let g42z: f32 = 0.0
+            if f42 > 0.001 {
+                let ruv42_x = wrx * (1.0 / 42.0) + 4.1
+                let ruv42_z = wrz * (1.0 / 42.0) - 8.3
+                r42 = preview_abi_value_noise_2d(ruv42_x, ruv42_z)
+                let (gx, gz) = preview_abi_noise_grad_2d(ruv42_x, ruv42_z)
+                let (ix, iz) = preview_inv_rotate37(gx, gz)
+                g42x = ix * f42
+                g42z = iz * f42
+            }
+            let r17: f32 = 0.5
+            let g17x: f32 = 0.0
+            let g17z: f32 = 0.0
+            if f17 > 0.001 {
+                let ruv17_x = wirx * (1.0 / 17.0) - 11.7
+                let ruv17_z = wirz * (1.0 / 17.0) + 6.2
+                r17 = preview_abi_value_noise_2d(ruv17_x, ruv17_z)
+                let (gx, gz) = preview_abi_noise_grad_2d(ruv17_x, ruv17_z)
+                let (rx, rz) = preview_rotate37(gx, gz)
+                g17x = rx * f17
+                g17z = rz * f17
+            }
+            let rock_mod = 1.0 +
+                0.16 * (std.f32.lerp(0.5, r42, f42) - 0.5) +
+                0.10 * (std.f32.lerp(0.5, r17, f17) - 0.5)
+            albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, rock_mod, rock_mask))
+            let rock_g = core.vec3(g42x * 0.07 + g17x * 0.035, 0.0, g42z * 0.07 + g17z * 0.035)
+            let rg_dot_n = core.vec3_dot(geom_n, rock_g)
+            perturbed_n = core.vec3(
+                perturbed_n.x - (rock_g.x - geom_n.x * rg_dot_n) * rock_mask,
+                perturbed_n.y - (rock_g.y - geom_n.y * rg_dot_n) * rock_mask,
+                perturbed_n.z - (rock_g.z - geom_n.z * rg_dot_n) * rock_mask,
             )
         }
     }
 
-    // 2. Granite micro-detail (~14 m strata + ~3.5 m ledges) on exposed rock faces.
-    let rock_res14 = 1.0 - geom_smoothstep(0.25, 0.72, footprint * (1.0 / 14.0))
-    if rock_mask > 0.02 && rock_res14 > 0.01 {
-        let r14 = preview_abi_value_noise_2d(
-            world_pos.x * 0.07 + world_pos.z * 0.05 + 4.1,
-            world_pos.y * 0.14 - 8.3,
-        )
-        let ridge14 = 1.0 - std.f32.abs(r14 * 2.0 - 1.0)
-        let (g14x, g14z) = preview_abi_noise_grad_2d(
-            world_pos.x * (1.0 / 14.0) + 4.1,
-            world_pos.z * (1.0 / 14.0) - 8.3,
-        )
-        let rock_shade = std.f32.lerp(0.84, 1.16, ridge14)
-        let rock_sx = g14x * (0.28 * rock_res14)
-        let rock_sz = g14z * (0.28 * rock_res14)
-        let strata_y = (r14 - 0.5) * 0.30 * rock_res14
-
-        let rock_res35 = 1.0 - geom_smoothstep(0.25, 0.72, footprint * (1.0 / 3.5))
-        if rock_res35 > 0.01 {
-            let (rrx, rrz) = preview_rotate37(world_pos.x, world_pos.z)
-            let r35 = preview_abi_value_noise_2d(
-                rrx * (1.0 / 3.5) + world_pos.y * 0.22,
-                rrz * (1.0 / 3.5) - world_pos.y * 0.18,
+    // 3. Soft wide wind-sculpted alpine snow drifts (36 m x 18 m, gated by shorter 18 m Nyquist axis).
+    if snow_mask > 0.01 {
+        let f_snow = preview_horizon_nyquist_fade(footprint, 18.0)
+        if f_snow > 0.001 {
+            let suv_x = wrx * (1.0 / 36.0) + 15.3
+            let suv_z = wrz * (1.0 / 18.0) - 4.7
+            let (sgrx, sgrz) = preview_abi_noise_grad_2d(suv_x, suv_z)
+            let (sgx, sgz) = preview_inv_rotate37(sgrx, sgrz * 2.0)
+            let s_scale = 0.035 * f_snow * snow_mask
+            let s_g = core.vec3(sgx * s_scale, 0.0, sgz * s_scale)
+            let sg_dot_n = core.vec3_dot(geom_n, s_g)
+            perturbed_n = core.vec3(
+                perturbed_n.x - (s_g.x - geom_n.x * sg_dot_n),
+                perturbed_n.y - (s_g.y - geom_n.y * sg_dot_n),
+                perturbed_n.z - (s_g.z - geom_n.z * sg_dot_n),
             )
-            let ridge35 = 1.0 - std.f32.abs(r35 * 2.0 - 1.0)
-            rock_shade *= std.f32.lerp(1.0, std.f32.lerp(0.88, 1.12, ridge35), rock_res35)
-            let (g35rx, g35rz) = preview_abi_noise_grad_2d(
-                rrx * (1.0 / 3.5) - 11.7,
-                rrz * (1.0 / 3.5) + 6.2,
-            )
-            let (g35x, g35z) = preview_inv_rotate37(g35rx, g35rz)
-            rock_sx += g35x * (0.20 * rock_res35)
-            rock_sz += g35z * (0.20 * rock_res35)
-            strata_y += (r35 - 0.5) * 0.18 * rock_res35
         }
-
-        albedo = core.vec3_scale(albedo, std.f32.lerp(1.0, rock_shade, rock_mask * rock_res14))
-        let rock_g = core.vec3(rock_sx, strata_y, rock_sz)
-        let rg_dot_n = core.vec3_dot(geom_n, rock_g)
-        perturbed_n = core.vec3(
-            perturbed_n.x - (rock_g.x - geom_n.x * rg_dot_n) * rock_mask,
-            perturbed_n.y - (rock_g.y - geom_n.y * rg_dot_n) * rock_mask,
-            perturbed_n.z - (rock_g.z - geom_n.z * rg_dot_n) * rock_mask,
-        )
-    }
-
-    // 3. Subtle wind-sculpted alpine snow drift ripples (~18 m scale).
-    let snow_res18 = 1.0 - geom_smoothstep(0.25, 0.72, footprint * (1.0 / 18.0))
-    if snow_mask > 0.02 && snow_res18 > 0.01 {
-        let (srx, srz) = preview_rotate37(world_pos.x, world_pos.z)
-        let (sgrx, sgrz) = preview_abi_noise_grad_2d(
-            srx * (1.0 / 18.0) + 15.3,
-            srz * (1.0 / 9.0) - 4.7,
-        )
-        let (sgx, sgz) = preview_inv_rotate37(sgrx, sgrz)
-        let s_scale = 0.14 * snow_res18 * snow_mask
-        let s_g = core.vec3(sgx * s_scale, 0.0, sgz * s_scale)
-        let sg_dot_n = core.vec3_dot(geom_n, s_g)
-        perturbed_n = core.vec3(
-            perturbed_n.x - (s_g.x - geom_n.x * sg_dot_n),
-            perturbed_n.y - (s_g.y - geom_n.y * sg_dot_n),
-            perturbed_n.z - (s_g.z - geom_n.z * sg_dot_n),
-        )
     }
 
     let n_len_sq = core.vec3_len_sq(perturbed_n)
@@ -2175,7 +2135,7 @@ priv fn preview_eval_horizon_material(
     PreviewHorizonMaterial {
         albedo: core.vec3(preview_sat(albedo.x), preview_sat(albedo.y), preview_sat(albedo.z)),
         normal: out_n,
-        roughness: forest_mask * 0.88 + rock_mask * 0.78 + snow_mask * 0.66,
+        roughness: forest_mask * 0.90 + rock_mask * 0.78 + snow_mask * 0.66,
         f0: forest_mask * 0.028 + rock_mask * 0.042 + snow_mask * 0.040,
         micro_ao: micro_ao,
         snow_mask: snow_mask,
@@ -2302,9 +2262,8 @@ priv fn preview_shade_surface_with_wetness(
             let view_z = std.f32.max(core.vec3_dot(delta, ctx.basis.forward), ctx.basis.near)
             let abs_ndv = std.f32.abs(core.vec3_dot(geo_n, v))
             let horizon_footprint = view_z / std.f32.max(f_px * std.f32.max(abs_ndv, 0.14), 1.0)
-            let canopy_footprint = view_z / std.f32.max(f_px * std.f32.max(abs_ndv, 0.42), 1.0)
 
-            let hm = preview_eval_horizon_material(world_pos, geo_n, albedo, horizon_footprint, canopy_footprint)
+            let hm = preview_eval_horizon_material(world_pos, geo_n, albedo, horizon_footprint)
             if horizon_blend < 0.99 {
                 let tm = preview_eval_terrain_material(world_pos, geo_n, albedo, 0.0, bump_fade)
                 albedo = preview_vec3_lerp(tm.albedo, hm.albedo, horizon_blend)

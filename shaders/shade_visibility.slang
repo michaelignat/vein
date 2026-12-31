@@ -993,19 +993,18 @@ void evaluateTerrainMaterial(
     outF0 = lerp(baseF0, 0.038, shoreWet);
 }
 
-uint horizonHash2D(int2 p) {
-    return waterHashU32(uint(p.x) ^ waterHashU32(uint(p.y) ^ 0x85EBCA6Bu));
+float horizonNyquistFade(float footprint, float wavelength) {
+    return 1.0 - smoothstep(0.18, 0.45, footprint / wavelength);
 }
 
 // Analytically Nyquist-filtered multi-scale distant alpine terrain:
-// timber stands (~36m/95m) + 16m stand clumps + 5.5m 2x2 jittered conifer cone crowns + 2.2m bough grain,
-// 14m/3.5m granite cliff strata, and wind-sculpted alpine snow.
+// domain-warped continuous PNW conifer stands (105m/53m) + timber clumps (31m/19m) + fine crown grain (8.5m),
+// UV-consistent granite strata (42m/17m), and soft wide alpine snow drifts (36m x 18m).
 void evaluateHorizonMaterial(
     float3 worldPos,
     float3 geomN,
     float3 vertexTint,
     float footprint,
-    float canopyFootprint,
     out float3 outAlbedo,
     out float3 outNormal,
     out float outRough,
@@ -1014,9 +1013,11 @@ void evaluateHorizonMaterial(
     out float outSnowMask
 ) {
     float minTint = min(vertexTint.r, min(vertexTint.g, vertexTint.b));
-    float snowMask = smoothstep(0.30, 0.56, minTint);
-    float forestMask = smoothstep(0.003, 0.020, vertexTint.g - vertexTint.r)
-        * smoothstep(0.40, 0.68, geomN.y) * (1.0 - snowMask);
+    float snowMask = smoothstep(0.32, 0.60, minTint);
+    float forestMask = smoothstep(0.010, 0.022, vertexTint.g - vertexTint.r)
+        * (1.0 - smoothstep(0.075, 0.17, vertexTint.r))
+        * smoothstep(0.32, 0.65, geomN.y)
+        * (1.0 - snowMask);
     float rockMask = saturate(1.0 - forestMask - snowMask);
     outSnowMask = snowMask;
 
@@ -1024,140 +1025,106 @@ void evaluateHorizonMaterial(
     float3 perturbedN = geomN;
     float microAO = 1.0;
 
-    // 1. Macro timberland stand variation (~36 m / 95 m), 16 m stand clumps, 5.5 m jittered 2x2 conifer crowns,
-    //    and 2.2 m bough detail — each energy-preserving and attenuated by canopy pixel footprint.
-    float standRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 36.0));
-    if (forestMask > 0.02 && standRes > 0.01) {
-        float standA = valueNoise2D(worldPos.xz * (1.0 / 36.0) + float2(7.3, -11.9));
-        float standB = valueNoise2D(rotate37(worldPos.xz) * (1.0 / 95.0) + float2(-19.1, 23.4));
-        float standMix = standA * 0.62 + standB * 0.38;
-        float3 standTint = lerp(float3(0.86, 0.96, 0.94), float3(1.12, 1.03, 0.90), standMix);
-        albedo *= lerp(float3(1.0, 1.0, 1.0), standTint, forestMask * standRes);
-    }
+    // Smooth low-frequency domain warp breaks any axis alignment across stands, rock strata, and snow drifts.
+    float2 p = worldPos.xz;
+    float2 warp = float2(
+        valueNoise2D(p * (1.0 / 125.0) + float2(7.3, -11.9)) - 0.5,
+        valueNoise2D(rotate37(p) * (1.0 / 137.0) + float2(-19.1, 23.4)) - 0.5
+    );
+    float2 W = p + warp * 24.0;
 
-    float clumpRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 16.0));
-    if (forestMask > 0.02 && clumpRes > 0.01) {
-        float2 clumpUv = rotate37(worldPos.xz) * (1.0 / 16.0) + float2(-13.7, 9.2);
-        float clumpN = valueNoise2D(clumpUv);
-        float clumpWeight = forestMask * clumpRes;
-        albedo *= lerp(1.0, lerp(0.78, 1.16, clumpN), clumpWeight);
-        float2 clumpG = invRotate37(waterNoiseGrad(clumpUv));
-        float3 cG = float3(clumpG.x, 0.0, clumpG.y);
-        float3 clumpTanG = cG - geomN * dot(geomN, cG);
-        perturbedN -= clumpTanG * (clumpWeight * 0.38);
-    }
+    // 1. Continuous domain-warped PNW conifer canopy (stands 105m/53m, timber clumps 31m/19m, crown grain 8.5m).
+    if (forestMask > 0.01) {
+        float f105 = horizonNyquistFade(footprint, 105.0);
+        float f53 = horizonNyquistFade(footprint, 53.0);
+        float standA = (f105 > 0.001)
+            ? valueNoise2D(rotate37(W) * (1.0 / 105.0) + float2(7.3, -11.9))
+            : 0.5;
+        float standB = (f53 > 0.001)
+            ? valueNoise2D(invRotate37(W) * (1.0 / 53.0) + float2(-19.1, 23.4))
+            : 0.5;
+        float stand = 0.58 * lerp(0.5, standA, f105) + 0.42 * lerp(0.5, standB, f53);
+        float3 standTint = lerp(float3(0.90, 0.98, 0.96), float3(1.10, 1.02, 0.92), stand);
+        albedo *= lerp(float3(1.0, 1.0, 1.0), standTint, forestMask);
 
-    const float CROWN_CELL = 5.5;
-    float crownRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / CROWN_CELL));
-    if (forestMask > 0.02 && crownRes > 0.01) {
-        float2 cellCoord = worldPos.xz * (1.0 / CROWN_CELL);
-        int2 baseCell = int2(floor(cellCoord - 0.5));
+        float f31 = horizonNyquistFade(footprint, 31.0);
+        float f19 = horizonNyquistFade(footprint, 19.0);
+        float2 clumpUvA = rotate37(W) * (1.0 / 31.0) + float2(-13.7, 9.2);
+        float2 clumpUvB = invRotate37(W) * (1.0 / 19.0) + float2(3.7, -5.1);
+        float clumpA = (f31 > 0.001) ? valueNoise2D(clumpUvA) : 0.5;
+        float clumpB = (f19 > 0.001) ? valueNoise2D(clumpUvB) : 0.5;
+        float clump = 0.62 * lerp(0.5, clumpA, f31) + 0.38 * lerp(0.5, clumpB, f19);
 
-        float bestC = 0.0;
-        float bestU = 0.0;
-        float bestH = 1.0;
-        float bestA = 0.5;
-        float bestDist = 1.0;
-        float2 bestQ = float2(0.0, 0.0);
-        float bestHue = 0.5;
-
-        [unroll]
-        for (int dy = 0; dy < 2; ++dy) {
-            [unroll]
-            for (int dx = 0; dx < 2; ++dx) {
-                int2 cell = baseCell + int2(dx, dy);
-                uint h0 = horizonHash2D(cell);
-                uint h1 = waterHashU32(h0 ^ 0x9E3779B9u);
-
-                float jx = (float(h0 & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.56;
-                float jy = (float((h0 >> 8u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.56;
-                float a = lerp(0.42, 0.62, float((h0 >> 16u) & 0xFFu) * (1.0 / 255.0));
-                float hCrown = lerp(0.75, 1.35, float((h0 >> 24u) & 0xFFu) * (1.0 / 255.0));
-
-                float2 center = float2(cell) + 0.5 + float2(jx, jy);
-                float2 q = cellCoord - center;
-                float d = length(q);
-                float uCrown = max(0.0, 1.0 - d / a);
-                float cVal = hCrown * uCrown;
-                if (cVal > bestC) {
-                    bestC = cVal;
-                    bestU = uCrown;
-                    bestH = hCrown;
-                    bestA = a;
-                    bestDist = d;
-                    bestQ = q;
-                    bestHue = float(h1 & 0xFFu) * (1.0 / 255.0);
-                }
+        if (f31 > 0.001 || f19 > 0.001) {
+            float2 clumpG = float2(0.0, 0.0);
+            if (f31 > 0.001) {
+                clumpG += invRotate37(waterNoiseGrad(clumpUvA)) * (0.62 * f31);
             }
+            if (f19 > 0.001) {
+                clumpG += rotate37(waterNoiseGrad(clumpUvB)) * (0.38 * f19);
+            }
+            float3 cG = float3(clumpG.x, 0.0, clumpG.y);
+            float3 clumpTanG = cG - geomN * dot(geomN, cG);
+            perturbedN -= clumpTanG * (0.10 * forestMask);
         }
 
-        float crownWeight = forestMask * crownRes;
-        float tipFactor = pow(saturate(bestC * (1.0 / 0.95)), 0.55);
-        float crownMod = lerp(0.38, 1.18, tipFactor);
-        float3 crownHue = lerp(float3(0.86, 0.98, 1.06), float3(1.12, 1.02, 0.88), bestHue);
-
-        float boughRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 2.2));
-        float boughMod = 1.0;
-        if (boughRes > 0.01 && bestC > 0.02) {
-            float boughN = valueNoise2D(rotate37(worldPos.xz) * (1.0 / 2.2) + float2(3.7, -5.1));
-            boughMod = lerp(1.0, lerp(0.86, 1.14, boughN), boughRes * saturate(bestC * 2.0));
+        float f85 = horizonNyquistFade(footprint, 8.5);
+        float grain = 0.5;
+        if (f85 > 0.001) {
+            float2 grainUv = rotate37(W) * (1.0 / 8.5) + float2(17.2, 8.6);
+            grain = lerp(0.5, valueNoise2D(grainUv), f85);
         }
 
-        albedo *= lerp(1.0, crownMod * boughMod, crownWeight);
-        albedo *= lerp(float3(1.0, 1.0, 1.0), crownHue, crownWeight * 0.85 * saturate(bestC * 2.5));
-        microAO = lerp(1.0, lerp(0.40, 1.0, tipFactor), crownWeight * 0.85);
+        float forestGain = 1.0 + 0.26 * (stand - 0.5) + 0.20 * (clump - 0.5) + 0.12 * (grain - 0.5);
+        albedo *= lerp(1.0, forestGain, forestMask);
+        microAO = 1.0 - forestMask * (0.14 + 0.16 * (1.0 - clump));
+    }
 
-        if (bestC > 1e-4) {
-            float skirtSmooth = smoothstep(0.0, 0.12, bestU);
-            float2 crownGrad = -(bestH / bestA) * (bestQ / max(bestDist, 0.08)) * skirtSmooth;
-            float3 G = float3(crownGrad.x, 0.0, crownGrad.y);
-            float3 tangentG = G - geomN * dot(geomN, G);
-            perturbedN -= tangentG * (crownWeight * 0.70);
+    // 2. Continuous, UV-consistent granite strata (42m & 17m) on exposed rock faces.
+    if (rockMask > 0.01) {
+        float f42 = horizonNyquistFade(footprint, 42.0);
+        float f17 = horizonNyquistFade(footprint, 17.0);
+        if (f42 > 0.001 || f17 > 0.001) {
+            float r42 = 0.5;
+            float2 g42 = float2(0.0, 0.0);
+            if (f42 > 0.001) {
+                float2 rockUv42 = rotate37(W) * (1.0 / 42.0) + float2(4.1, -8.3);
+                r42 = valueNoise2D(rockUv42);
+                g42 = invRotate37(waterNoiseGrad(rockUv42)) * f42;
+            }
+            float r17 = 0.5;
+            float2 g17 = float2(0.0, 0.0);
+            if (f17 > 0.001) {
+                float2 rockUv17 = invRotate37(W) * (1.0 / 17.0) + float2(-11.7, 6.2);
+                r17 = valueNoise2D(rockUv17);
+                g17 = rotate37(waterNoiseGrad(rockUv17)) * f17;
+            }
+            float rockMod = 1.0 + 0.16 * (lerp(0.5, r42, f42) - 0.5)
+                + 0.10 * (lerp(0.5, r17, f17) - 0.5);
+            albedo *= lerp(1.0, rockMod, rockMask);
+            float2 rockSlope = g42 * 0.07 + g17 * 0.035;
+            float3 rockG = float3(rockSlope.x, 0.0, rockSlope.y);
+            float3 rockTanG = rockG - geomN * dot(geomN, rockG);
+            perturbedN -= rockTanG * rockMask;
         }
     }
 
-    // 2. Granite micro-detail (~14 m strata + ~3.5 m ledges) on exposed rock faces.
-    float rockRes14 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 14.0));
-    if (rockMask > 0.02 && rockRes14 > 0.01) {
-        float2 rockUv14 = float2(worldPos.x * 0.07 + worldPos.z * 0.05, worldPos.y * 0.14);
-        float r14 = valueNoise2D(rockUv14 + float2(4.1, -8.3));
-        float ridge14 = 1.0 - abs(r14 * 2.0 - 1.0);
-        float2 g14 = waterNoiseGrad(worldPos.xz * (1.0 / 14.0) + float2(4.1, -8.3));
-
-        float rockShade = lerp(0.84, 1.16, ridge14);
-        float2 rockSlope = g14 * (0.28 * rockRes14);
-        float strataY = (r14 - 0.5) * 0.30 * rockRes14;
-
-        float rockRes35 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 3.5));
-        if (rockRes35 > 0.01) {
-            float2 rockUv35 = rotate37(worldPos.xz) * (1.0 / 3.5) + float2(worldPos.y * 0.22, -worldPos.y * 0.18);
-            float r35 = valueNoise2D(rockUv35);
-            float ridge35 = 1.0 - abs(r35 * 2.0 - 1.0);
-            rockShade *= lerp(1.0, lerp(0.88, 1.12, ridge35), rockRes35);
-            float2 g35 = invRotate37(waterNoiseGrad(rotate37(worldPos.xz) * (1.0 / 3.5) + float2(-11.7, 6.2)));
-            rockSlope += g35 * (0.20 * rockRes35);
-            strataY += (r35 - 0.5) * 0.18 * rockRes35;
+    // 3. Soft wide wind-sculpted alpine snow drifts (36m x 18m, gated by shorter 18m Nyquist axis).
+    if (snowMask > 0.01) {
+        float fSnow = horizonNyquistFade(footprint, 18.0);
+        if (fSnow > 0.001) {
+            float2 snowUv = rotate37(W) * float2(1.0 / 36.0, 1.0 / 18.0) + float2(15.3, -4.7);
+            float2 snowG = invRotate37(waterNoiseGrad(snowUv) * float2(1.0, 2.0)) * (0.035 * fSnow);
+            float3 sG = float3(snowG.x, 0.0, snowG.y);
+            float3 sTanG = sG - geomN * dot(geomN, sG);
+            perturbedN -= sTanG * snowMask;
         }
-
-        albedo *= lerp(1.0, rockShade, rockMask * rockRes14);
-        float3 rockG = float3(rockSlope.x, strataY, rockSlope.y);
-        float3 rockTanG = rockG - geomN * dot(geomN, rockG);
-        perturbedN -= rockTanG * rockMask;
-    }
-
-    // 3. Subtle wind-sculpted alpine snow drift ripples (~18 m scale).
-    float snowRes18 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 18.0));
-    if (snowMask > 0.02 && snowRes18 > 0.01) {
-        float2 snowG = invRotate37(waterNoiseGrad(rotate37(worldPos.xz) * float2(1.0 / 18.0, 1.0 / 9.0) + float2(15.3, -4.7)));
-        float3 sG = float3(snowG.x, 0.0, snowG.y) * (0.14 * snowRes18);
-        float3 sTanG = sG - geomN * dot(geomN, sG);
-        perturbedN -= sTanG * snowMask;
     }
 
     float nLenSq = dot(perturbedN, perturbedN);
     outNormal = (nLenSq > 1e-8) ? (perturbedN * rsqrt(nLenSq)) : geomN;
     outAlbedo = albedo;
-    outRough = forestMask * 0.88 + rockMask * 0.78 + snowMask * 0.66;
+    outRough = forestMask * 0.90 + rockMask * 0.78 + snowMask * 0.66;
     outF0 = forestMask * 0.028 + rockMask * 0.042 + snowMask * 0.040;
     outMicroAO = microAO;
 }
@@ -1435,7 +1402,6 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             float fPx = 0.5 * float(uShade.screenHeight) * max(length(uShade.viewProj[1].xyz), 0.5);
             float horizonViewZ = max(uShade.nearPlane, 1e-4) / max(depth, 1e-8);
             float horizonFootprint = horizonViewZ / max(fPx * max(abs(dot(geomN, V)), 0.14), 1.0);
-            float canopyFootprint = horizonViewZ / max(fPx * max(abs(dot(geomN, V)), 0.42), 1.0);
 
             float3 hAlbedo;
             float3 hNormal;
@@ -1448,7 +1414,6 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
                 geomN,
                 vertexTint,
                 horizonFootprint,
-                canopyFootprint,
                 hAlbedo,
                 hNormal,
                 hRough,

@@ -1583,6 +1583,44 @@ test "M18 MAT_HORIZON is excluded from shadow map fitting/casting and renders fi
     assert preview_test_count_diff_pixels(img_no_h, img_with_h) > 400u64
 }
 
+test "M18 preview_eval_horizon_material prevents granite leakage into forest_mask and stays Nyquist-smooth" {
+    let flat_n = core.vec3(0.0, 1.0, 0.0)
+    let slope_n = core.vec3_normalize(core.vec3(0.18, 0.92, 0.34))
+
+    // Neutral granite tint (0.20, 0.205, 0.19) must NEVER leak into forest_mask even on flat slopes.
+    let granite_tint = core.vec3(0.20, 0.205, 0.19)
+    let granite_near = preview_eval_horizon_material(core.vec3(140.0, 160.0, -780.0), flat_n, granite_tint, 2.0)
+    assert std.f32.abs(granite_near.roughness - 0.78) < 1.0e-5
+    assert std.f32.abs(granite_near.f0 - 0.042) < 1.0e-5
+    assert std.f32.abs(granite_near.micro_ao - 1.0) < 1.0e-5
+    assert granite_near.snow_mask == 0.0
+    assert std.f32.abs(core.vec3_len(granite_near.normal) - 1.0) < 1.0e-4
+
+    // Deep conifer tint engages full continuous canopy shading and converges smoothly at huge footprint.
+    let conifer_tint = core.vec3(0.018, 0.046, 0.028)
+    let conifer_near = preview_eval_horizon_material(core.vec3(14.0, 68.0, -480.0), slope_n, conifer_tint, 2.0)
+    let conifer_far = preview_eval_horizon_material(core.vec3(14.0, 68.0, -480.0), slope_n, conifer_tint, 200.0)
+    assert std.f32.abs(conifer_near.roughness - 0.90) < 1.0e-5
+    assert std.f32.abs(conifer_near.f0 - 0.028) < 1.0e-5
+    assert conifer_near.micro_ao > 0.65 && conifer_near.micro_ao < 0.90
+    assert conifer_near.snow_mask == 0.0
+    // At huge footprint (all F(L) == 0), stand/clump/grain converge cleanly to 0.5 -> micro_ao == 0.78, normal == slope_n.
+    assert std.f32.abs(conifer_far.micro_ao - 0.78) < 1.0e-5
+    assert core.vec3_len(core.vec3_sub(conifer_far.normal, slope_n)) < 1.0e-5
+    assert std.f32.abs(conifer_far.albedo.x - conifer_tint.x) < 1.0e-5
+    assert std.f32.abs(conifer_far.albedo.y - conifer_tint.y) < 1.0e-5
+    assert std.f32.abs(conifer_far.albedo.z - conifer_tint.z * 0.94) < 1.0e-5
+
+    // High-alpine snow tint activates pure snow_mask with gentle drift normal and roughness 0.66.
+    let snow_tint = core.vec3(0.74, 0.78, 0.83)
+    let snow_mat = preview_eval_horizon_material(core.vec3(-40.0, 295.0, -1470.0), slope_n, snow_tint, 4.0)
+    assert std.f32.abs(snow_mat.snow_mask - 1.0) < 1.0e-5
+    assert std.f32.abs(snow_mat.roughness - 0.66) < 1.0e-5
+    assert std.f32.abs(snow_mat.f0 - 0.040) < 1.0e-5
+    assert std.f32.abs(snow_mat.micro_ao - 1.0) < 1.0e-5
+    assert std.f32.abs(core.vec3_len(snow_mat.normal) - 1.0) < 1.0e-4
+}
+
 test "M18 alpine aerial perspective transitions C1 across PREVIEW_VOL_MAX_DIST_M and approaches disk-free sky at 1.6 km" {
     let sun_dir = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
     let sun_color = core.vec3(9.8, 6.6, 3.6)

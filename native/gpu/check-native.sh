@@ -1674,7 +1674,7 @@ int main(int argc, char **argv) {
                         {
                             .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 0.5f,
                             .normal_cone = 0x7F000000u,
-                            .lod_error = 1.0f, .parent_error = FLT_MAX, .group_id = 1u,
+                            .lod_error = 0.002f, .parent_error = FLT_MAX, .group_id = 1u,
                             .vertex_offset = 4u, .triangle_offset = 2u,
                             .counts = (1u << 16u) | 3u, .generating_group_id = 0u,
                         },
@@ -1706,7 +1706,7 @@ int main(int argc, char **argv) {
                     assert(sc != NULL);
 
                     VeinCamera stale_cam = grid_cam;
-                    // Frame 1: lod_scale = 100000 -> threshold(cl0) = 0.5/1e5 < 0.002, threshold(cl1) = 4.5/1e5 < 1.0.
+                    // Frame 1: instPos == camPos -> distToCam = 0.1, lod_scale = 100000 -> threshold = 0.1 / 1e5 = 1e-6 < 0.002 (cl0 survives, cl1 culled).
                     stale_cam.camera_pos_and_lod_scale[3] = 100000.0f;
                     VeinFrameTimings tf1;
                     memset(&tf1, 0, sizeof(tf1));
@@ -1721,7 +1721,7 @@ int main(int argc, char **argv) {
                     assert(tf1.visible_clusters == quad_n);
                     assert(cov1 > (pixel_count * 90u) / 100u);
 
-                    // Frame 2: lod_scale = 1.0 -> threshold(cl0) = 0.5 >= 0.002 (culled), threshold(cl1) = 4.5 >= 1.0 (survives).
+                    // Frame 2: instPos == camPos -> distToCam = 0.1, lod_scale = 1.0 -> threshold = 0.1 / 1.0 = 0.1 >= 0.002 (cl0 culled, cl1 survives).
                     stale_cam.camera_pos_and_lod_scale[3] = 1.0f;
                     VeinFrameTimings tf2;
                     memset(&tf2, 0, sizeof(tf2));

@@ -131,6 +131,29 @@ priv fn horizon_perimeter_src_index(pi: u32, grid_cells: u32) -> u64 {
     gz.to_u64() * vps + gx.to_u64()
 }
 
+/// Evaluates the 4-octave local terrain height verbatim when `u <= 35.0` (exact seam match
+/// with `terrain_height`) and smoothly fades fine octaves 2 & 3 (~29 m and ~14 m wavelengths)
+/// out over `u in [35, 145] m` so distant mountain slopes never alias fine local-terrain noise.
+priv fn horizon_base_terrain_height(x: f32, z: f32, u: f32, seed: u32) -> f32 {
+    if u <= 35.0 {
+        return terrain_height(x, z, seed)
+    }
+    let fine_w = 1.0 - geom_smoothstep(35.0, 145.0, u)
+    let amp: f32 = 18.0
+    let freq: f32 = 0.008
+    let sum: f32 = 0.0
+    for oct in 0u32..4u32 {
+        let w = if oct >= 2u32 { fine_w } else { 1.0 }
+        if w > 0.0 {
+            let n = horizon_snoise_2d(x * freq, z * freq, horizon_seed(seed, oct * 97u32))
+            sum += n * amp * w
+        }
+        amp *= 0.48
+        freq *= 2.07
+    }
+    sum
+}
+
 /// Evaluates the seamless 3-range alpine horizon elevation and mountain-band elevation
 /// above the local base terrain (`mtn_elev`) at world `(x, z)` around patch center
 /// `(center_x, center_z)` with square half-extent `half`.
@@ -145,9 +168,8 @@ priv fn alpine_horizon_height_and_base(
     let dx = x - center_x
     let dz = z - center_z
     let r = std.f32.sqrt(dx * dx + dz * dz)
-    let base_h = terrain_height(x, z, seed)
     if r <= 1.0e-4 {
-        return (base_h, 0.0)
+        return (terrain_height(x, z, seed), 0.0)
     }
     let inv_r = 1.0 / r
     let ux = dx * inv_r
@@ -155,6 +177,7 @@ priv fn alpine_horizon_height_and_base(
     let cheb = std.f32.max(std.f32.abs(ux), std.f32.abs(uz))
     let r0 = half / std.f32.max(cheb, 1.0e-4)
     let u = std.f32.max(r - r0, 0.0)
+    let base_h = horizon_base_terrain_height(x, z, u, seed)
     let w_mtn = geom_smoothstep(14.0, 145.0, u)
     if w_mtn <= 0.0 {
         return (base_h, 0.0)
@@ -223,21 +246,25 @@ priv fn alpine_horizon_height_and_base(
     let m12 = horizon_smax_nonneg(m1, m2, 14.0)
     let mtn_base = horizon_smax_nonneg(m12, m3, 14.0)
 
-    // Geological granite spurs/buttresses above treeline + jagged conifer canopy envelope below.
+    // Band-limited granite spurs above treeline + smooth macro conifer canopy envelope below.
     let treeline = 135.0 + 22.0 * horizon_snoise_2d(x / 95.0, z / 95.0, horizon_seed(seed, 101u32))
     let wx = x + 32.0 * horizon_snoise_2d(x / 180.0, z / 180.0, horizon_seed(seed, 113u32))
     let wz = z + 32.0 * horizon_snoise_2d(x / 180.0 + 19.3, z / 180.0 - 11.7, horizon_seed(seed, 127u32))
-    let r_coarse = 1.0 - std.f32.abs(horizon_snoise_2d(wx / 110.0, wz / 110.0, horizon_seed(seed, 131u32)))
-    let r_fine = 1.0 - std.f32.abs(horizon_snoise_2d(wx / 48.0, wz / 48.0, horizon_seed(seed, 137u32)))
-    let ridged = (r_coarse * r_coarse * 0.65 + r_fine * r_fine * r_coarse * 0.35) - 0.32
+    let cos37: f32 = 0.79863551
+    let sin37: f32 = 0.60181502
+    let r37_wx = cos37 * wx - sin37 * wz
+    let r37_wz = sin37 * wx + cos37 * wz
+    let r_coarse = 1.0 - std.f32.abs(horizon_snoise_2d(wx / 145.0, wz / 145.0, horizon_seed(seed, 131u32)))
+    let r_fine = 1.0 - std.f32.abs(horizon_snoise_2d(r37_wx / 90.0, r37_wz / 90.0, horizon_seed(seed, 137u32)))
+    let ridged = (r_coarse * r_coarse * 0.75 + r_fine * r_fine * r_coarse * 0.25) - 0.32
     let spur_w = geom_smoothstep(treeline - 35.0, treeline + 35.0, mtn_base) * geom_smoothstep(45.0, 120.0, mtn_base)
     let spur_disp = ridged * 42.0 * spur_w
 
-    let canopy_n = 0.58 * horizon_snoise_2d(x / 25.0, z / 25.0, horizon_seed(seed, 149u32)) +
-        0.42 * horizon_snoise_2d(x / 13.0, z / 13.0, horizon_seed(seed, 157u32))
+    let canopy_n = 0.65 * horizon_snoise_2d(wx / 115.0, wz / 115.0, horizon_seed(seed, 149u32)) +
+        0.35 * horizon_snoise_2d(r37_wx / 78.0, r37_wz / 78.0, horizon_seed(seed, 157u32))
     let canopy_mask = geom_smoothstep(45.0, 105.0, u) *
         (1.0 - geom_smoothstep(treeline - 15.0, treeline + 18.0, mtn_base))
-    let canopy_disp = (2.0 + 7.0 * (canopy_n * 0.5 + 0.5)) * canopy_mask
+    let canopy_disp = (5.5 + 1.5 * canopy_n) * canopy_mask
 
     // Outer reverse slope: taper ridges smoothly down toward terrain_height * 0.25 + 18.0 by 1840 m
     // so the outer rim stays occluded behind the Cascade crest from all supported cameras.
@@ -297,46 +324,46 @@ priv fn eval_horizon_vertex(
 ) -> (core.Vec3, core.Vec3, u32, u32) {
     let (h, mtn_elev) = alpine_horizon_height_and_base(x, z, center_x, center_z, half, seed)
 
-    let eps = std.f32.lerp(2.0, 6.0, geom_smoothstep(0.0, 200.0, u))
+    let eps = std.f32.lerp(2.0, 24.0, geom_smoothstep(0.0, 160.0, u))
     let hx0 = alpine_horizon_height(x - eps, z, center_x, center_z, half, seed)
     let hx1 = alpine_horizon_height(x + eps, z, center_x, center_z, half, seed)
     let hz0 = alpine_horizon_height(x, z - eps, center_x, center_z, half, seed)
     let hz1 = alpine_horizon_height(x, z + eps, center_x, center_z, half, seed)
     let normal = safe_normalize_up(core.vec3(hx0 - hx1, 2.0 * eps, hz0 - hz1))
 
-    // Concavity K > 0 in valleys/gullies, K < 0 on exposed ridge crests.
-    let d_c: f32 = 12.0
+    // Concavity K > 0 in valleys/gullies, K < 0 on exposed ridge crests (second-derivative scaled to 12 m baseline).
+    let d_c: f32 = 36.0
     let h_avg = 0.25 * (
         alpine_horizon_height(x + d_c, z, center_x, center_z, half, seed) +
         alpine_horizon_height(x - d_c, z, center_x, center_z, half, seed) +
         alpine_horizon_height(x, z + d_c, center_x, center_z, half, seed) +
         alpine_horizon_height(x, z - d_c, center_x, center_z, half, seed)
     )
-    let concavity = h_avg - h
+    let concavity = (h_avg - h) * (12.0 / 36.0) * (12.0 / 36.0)
 
     let treeline = 135.0 + 22.0 * horizon_snoise_2d(x / 95.0, z / 95.0, horizon_seed(seed, 101u32))
-    let patch_n = horizon_snoise_2d(x / 75.0, z / 75.0, horizon_seed(seed, 163u32))
+    let patch_n = horizon_snoise_2d(x / 120.0, z / 120.0, horizon_seed(seed, 163u32))
     let alpine = geom_smoothstep(treeline - 20.0, treeline + 25.0, mtn_elev)
-    let cliff_below = 1.0 - geom_smoothstep(0.45, 0.68, normal.y)
-    let cliff_above = 1.0 - geom_smoothstep(0.50, 0.78, normal.y)
+    let cliff_below = 1.0 - geom_smoothstep(0.30, 0.54, normal.y)
+    let cliff_above = 1.0 - geom_smoothstep(0.38, 0.72, normal.y)
     let cliff = std.f32.lerp(cliff_below, cliff_above, alpine)
     let forest = (1.0 - alpine) * (1.0 - cliff)
-    let snow_gully = std.f32.lerp(0.28, 1.0, geom_smoothstep(0.3, 4.5, concavity))
-    let snow = geom_smoothstep(175.0, 230.0, mtn_elev + patch_n * 20.0) *
-        geom_smoothstep(0.52, 0.84, normal.y) *
+    let snow_gully = std.f32.lerp(0.40, 1.0, geom_smoothstep(0.3, 4.5, concavity))
+    let snow = geom_smoothstep(180.0, 245.0, mtn_elev + patch_n * 15.0) *
+        geom_smoothstep(0.48, 0.86, normal.y) *
         snow_gully
 
     // Calibrated PNW linear albedo: deep cool conifer carpet, weathered Cascade granite, alpine snow.
     let t_forest = horizon_sat(
         0.5 +
-        0.35 * horizon_snoise_2d(x / 85.0, z / 85.0, horizon_seed(seed, 173u32)) +
-        0.20 * horizon_snoise_2d(x / 28.0, z / 28.0, horizon_seed(seed, 179u32)),
+        0.35 * horizon_snoise_2d(x / 145.0, z / 145.0, horizon_seed(seed, 173u32)) +
+        0.20 * horizon_snoise_2d(x / 78.0, z / 78.0, horizon_seed(seed, 179u32)),
     )
     let forest_r = std.f32.lerp(0.010, 0.025, t_forest)
     let forest_g = std.f32.lerp(0.032, 0.060, t_forest)
     let forest_b = std.f32.lerp(0.020, 0.038, t_forest)
 
-    let t_rock = horizon_sat(0.5 + 0.5 * horizon_snoise_2d(x / 60.0, z / 60.0, horizon_seed(seed, 191u32)))
+    let t_rock = horizon_sat(0.5 + 0.5 * horizon_snoise_2d(x / 105.0, z / 105.0, horizon_seed(seed, 191u32)))
     let rock_r = std.f32.lerp(0.17, 0.24, t_rock)
     let rock_g = std.f32.lerp(0.175, 0.245, t_rock)
     let rock_b = std.f32.lerp(0.165, 0.235, t_rock)
