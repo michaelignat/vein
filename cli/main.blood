@@ -105,6 +105,7 @@ priv struct GpuRunReport {
     taa_ms: f32
     total_ms: f32
     fps: f32
+    non_black_pct: f32
     pbr_source: str
     output_path: str
 }
@@ -954,6 +955,20 @@ priv fn ns_avg_to_ms(total_ns: u64, count: u32) -> f32 {
     (total_ns.to_f64() / (count.to_f64() * 1_000_000.0)).to_f32()
 }
 
+priv fn compute_non_black_pct(rgba8: [u8], pixels: u64) -> f32 {
+    if pixels == 0u64 || pixels > rgba8.len() / 4u64 {
+        return 0.0
+    }
+    let non_black: u64 = 0u64
+    for p in 0u64..pixels {
+        let off = p * 4u64
+        if rgba8[off] > 8u8 || rgba8[off + 1u64] > 8u8 || rgba8[off + 2u64] > 8u8 {
+            non_black += 1u64
+        }
+    }
+    ((non_black.to_f64() * 100.0) / pixels.to_f64()).to_f32()
+}
+
 priv fn is_known_gpu_flag(flag: str, allow_view: bool, allow_frames: bool) -> bool {
     flag == "--width" ||
         flag == "--height" ||
@@ -1254,7 +1269,8 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
     gpu_native.VeinGpuFfi.destroy_scene(.Some(dev), .Some(scene))
     gpu_native.VeinGpuFfi.destroy(.Some(dev))
 
-    if cfg.write_png {
+    let non_black_pct: f32 = if cfg.write_png {
+        let pct = compute_non_black_pct(out_rgba8, pixels)
         let png = core.png_encode_rgba8(cfg.width, cfg.height, out_rgba8)
         try {
             std.sys.Fs.write(cfg.out_path, png)?
@@ -1263,6 +1279,9 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
                 return (2u8, "error: I/O failure writing '${cfg.out_path}'")
             }
         }
+        pct
+    } else {
+        0.0
     }
 
     let csm_ms = ns_avg_to_ms(sum_csm_ns, cfg.frames)
@@ -1307,6 +1326,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
         taa_ms: taa_ms,
         total_ms: total_ms,
         fps: fps,
+        non_black_pct: non_black_pct,
         pbr_source: pbr_source,
         output_path: if cfg.write_png { cfg.out_path.clone() } else { "" },
     }
@@ -1593,4 +1613,34 @@ pub fn main() -> u8 {
             }
         }
     }
+}
+
+test "compute_non_black_pct handles empty, undersized, and RGB threshold" {
+    let empty: Vec<u8> = []
+    assert compute_non_black_pct(empty, 0u64) == 0.0
+    assert compute_non_black_pct(empty, 1u64) == 0.0
+
+    // Undersized buffer and overflowing pixel count (would overflow pixels * 4u64).
+    let partial: Vec<u8> = [255u8, 255u8, 255u8]
+    assert compute_non_black_pct(partial, 1u64) == 0.0
+    let one_px: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+    assert compute_non_black_pct(one_px, 0u64) == 0.0
+    assert compute_non_black_pct(one_px, 2u64) == 0.0
+    assert compute_non_black_pct(one_px, 0xFFFF_FFFF_FFFF_FFFFu64) == 0.0
+    assert compute_non_black_pct(one_px, 0x4000_0000_0000_0000u64) == 0.0
+
+    // Threshold is strictly > 8 on R, G, or B; alpha is ignored.
+    let mixed: Vec<u8> = [
+        8u8, 8u8, 8u8, 255u8, // black (at threshold, alpha ignored)
+        9u8, 0u8, 0u8, 0u8,   // non-black via R
+        0u8, 9u8, 0u8, 0u8,   // non-black via G
+        0u8, 0u8, 9u8, 0u8,   // non-black via B
+    ]
+    assert std.f32.abs(compute_non_black_pct(mixed, 4u64) - 75.0) < 1.0e-4
+
+    let all_black: Vec<u8> = [0u8, 0u8, 0u8, 255u8, 8u8, 8u8, 8u8, 255u8]
+    assert compute_non_black_pct(all_black, 2u64) == 0.0
+
+    let all_lit: Vec<u8> = [9u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+    assert std.f32.abs(compute_non_black_pct(all_lit, 2u64) - 100.0) < 1.0e-4
 }

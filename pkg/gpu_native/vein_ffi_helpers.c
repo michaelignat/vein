@@ -97,8 +97,11 @@ int32_t vein_ffi_configure_groundcover_flat(
     if (species_count > UINT32_MAX) {
         return -1;
     }
+    if (terrain_res < 2u || terrain_res > 8192u) {
+        return -1;
+    }
     const uint64_t expected_floats = (uint64_t)terrain_res * (uint64_t)terrain_res * 4u;
-    if (terrain_res < 2u || (uint64_t)terrain_floats < expected_floats) {
+    if ((uint64_t)terrain_floats < expected_floats) {
         return -1;
     }
     VeinGroundcoverDesc desc;

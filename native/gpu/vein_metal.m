@@ -1180,7 +1180,11 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
             return NULL;
         }
 
-        uint32_t max_vis = vein_clamp_max_visible_clusters(desc->max_visible_clusters, work_count, 0u);
+        const uint32_t hw_mesh_cap = vein_compute_mesh_grid_capacity(
+            VEIN_METAL_MAX_MESH_GRID_AXIS,
+            VEIN_METAL_MAX_MESH_GRID_AXIS,
+            VEIN_METAL_APPLE9_MAX_MESH_GROUPS);
+        uint32_t max_vis = vein_clamp_max_visible_clusters(desc->max_visible_clusters, work_count, hw_mesh_cap);
 
         VeinMetalScene *s = [[VeinMetalScene alloc] init];
         s.instanceCount = desc->instance_count;
@@ -1196,7 +1200,8 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
         s.triangles = create_shared_buffer(m.device, desc->triangles, (size_t)desc->triangle_count * sizeof(uint32_t));
         s.visibleOut = create_shared_buffer(m.device, NULL, (size_t)max_vis * sizeof(VeinVisibleCluster));
         s.meshDispatchArgs = create_shared_buffer(m.device, NULL, sizeof(VeinDispatchIndirectArgs));
-        s.indexedFallbackArgs = create_shared_buffer(m.device, NULL, (size_t)max_vis * sizeof(VeinDrawIndexedIndirectArgs));
+        // Mesh-only devices never write fallback args (emit_indexed_fallback == 0u), so bind a 1-element dummy buffer.
+        s.indexedFallbackArgs = create_shared_buffer(m.device, NULL, sizeof(VeinDrawIndexedIndirectArgs));
         s.rawCounter = create_shared_buffer(m.device, NULL, sizeof(uint32_t));
 
         free(auto_work);
@@ -1294,17 +1299,22 @@ int32_t vein_gpu_configure_groundcover(
             s.workItems = grownWork;
             s.workCapacity = desc->capacity;
         }
-        uint32_t needed_max_vis = vein_clamp_max_visible_clusters(desc->capacity, desc->capacity, 0u);
+        const uint32_t inst_room = desc->capacity - desc->instance_base;
+        const uint32_t work_room = desc->capacity - desc->work_base;
+        const uint32_t max_emit = (inst_room < work_room) ? inst_room : work_room;
+        const uint32_t max_total_work = desc->work_base + max_emit;
+        const uint32_t hw_mesh_cap = vein_compute_mesh_grid_capacity(
+            VEIN_METAL_MAX_MESH_GRID_AXIS,
+            VEIN_METAL_MAX_MESH_GRID_AXIS,
+            VEIN_METAL_APPLE9_MAX_MESH_GROUPS);
+        uint32_t needed_max_vis = vein_clamp_max_visible_clusters(max_total_work, max_total_work, hw_mesh_cap);
         if (needed_max_vis > s.maxVisibleClusters) {
             id<MTLBuffer> newVis = create_shared_buffer(
                 m.device, NULL, (size_t)needed_max_vis * sizeof(VeinVisibleCluster));
-            id<MTLBuffer> newFb = create_shared_buffer(
-                m.device, NULL, (size_t)needed_max_vis * sizeof(VeinDrawIndexedIndirectArgs));
-            if (!newVis || !newFb) {
+            if (!newVis) {
                 return -1;
             }
             s.visibleOut = newVis;
-            s.indexedFallbackArgs = newFb;
             s.maxVisibleClusters = needed_max_vis;
         }
 
@@ -1619,6 +1629,7 @@ static int32_t metal_render_frame(
                     [renc setMeshBuffer:s.visibleOut offset:0 atIndex:3];
                     [renc setMeshBuffer:s.vertices offset:0 atIndex:4];
                     [renc setMeshBuffer:s.triangles offset:0 atIndex:5];
+                    [renc setMeshBuffer:s.rawCounter offset:0 atIndex:6];
                     [renc drawMeshThreadgroupsWithIndirectBuffer:s.meshDispatchArgs
                                             indirectBufferOffset:0
                                      threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -1731,6 +1742,7 @@ static int32_t metal_render_frame(
             [renc setMeshBuffer:s.visibleOut offset:0 atIndex:3];
             [renc setMeshBuffer:s.vertices offset:0 atIndex:4];
             [renc setMeshBuffer:s.triangles offset:0 atIndex:5];
+            [renc setMeshBuffer:s.rawCounter offset:0 atIndex:6];
             [renc drawMeshThreadgroupsWithIndirectBuffer:s.meshDispatchArgs
                                     indirectBufferOffset:0
                              threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -2048,7 +2060,8 @@ static int32_t metal_render_frame(
 
         if (out_timings) {
             memset(out_timings, 0, sizeof(*out_timings));
-            out_timings->visible_clusters = ((const VeinDispatchIndirectArgs *)s.meshDispatchArgs.contents)->x;
+            const uint32_t raw_vis = *(const uint32_t *)s.rawCounter.contents;
+            out_timings->visible_clusters = (raw_vis < s.maxVisibleClusters) ? raw_vis : s.maxVisibleClusters;
 
             double gpuSec = cmdBuf.GPUEndTime - cmdBuf.GPUStartTime;
             uint64_t totalNs = (gpuSec > 0.0) ? (uint64_t)(gpuSec * 1e9) : 0u;

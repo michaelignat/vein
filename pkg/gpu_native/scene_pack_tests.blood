@@ -15,6 +15,13 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
         assert forest.triangles.len() > 0u64
         assert forest.total_raw_triangles > 500_000u64
 
+        let max_vis = compute_forest_max_visible_clusters(
+            forest.work_items.len(),
+            forest.groundcover_capacity,
+        )
+        assert max_vis.to_u64() <= GPU_FOREST_MAX_VISIBLE_CLUSTERS
+        assert max_vis.to_u64() >= forest.work_items.len()
+
         match preset {
             .Clearing => {
                 assert forest.static_instance_count >= 140u32
@@ -22,6 +29,7 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.terrain_res == 65u32
                 assert forest.voxel_bricks.len() > 0u64
                 assert forest.voxel_bricks.len() <= 2048u64
+                assert max_vis.to_u64() == forest.work_items.len() + forest.groundcover_capacity.to_u64()
             }
             .Dense => {
                 assert forest.static_instance_count >= 2000u32
@@ -29,6 +37,8 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.terrain_res == 97u32
                 assert forest.voxel_bricks.len() > 0u64
                 assert forest.voxel_bricks.len() <= 2048u64
+                assert forest.work_items.len() + forest.groundcover_capacity.to_u64() > 262144u64
+                assert max_vis.to_u64() == forest.work_items.len() + forest.groundcover_capacity.to_u64()
             }
             .Aerial => {
                 assert forest.static_instance_count >= 3500u32
@@ -36,6 +46,8 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.terrain_res == 97u32
                 assert forest.voxel_bricks.len() == 0u64
                 assert forest.voxel_attrs.len() == 0u64
+                assert forest.work_items.len() > 262144u64
+                assert max_vis.to_u64() == forest.work_items.len()
             }
         }
 
@@ -392,5 +404,112 @@ test "gpu_forest_camera produces finite Reverse-Z matrices and contains look-at 
                 assert signed_d >= 0.0
             }
         }
+    }
+}
+
+test "compute_forest_max_visible_clusters lifts legacy 262144 cap and clamps at GPU_FOREST_MAX_VISIBLE_CLUSTERS" {
+    let cap = GPU_FOREST_MAX_VISIBLE_CLUSTERS
+    let cap_u32 = cap.to_u32()
+    assert compute_forest_max_visible_clusters(0u64, 0u32) == 0u32
+    assert compute_forest_max_visible_clusters(100_000u64, 65536u32) == 165_536u32
+    assert compute_forest_max_visible_clusters(262_144u64, 0u32) == 262_144u32
+    assert compute_forest_max_visible_clusters(400_000u64, 0u32) == 400_000u32
+    assert compute_forest_max_visible_clusters(cap - 1u64, 0u32) == cap_u32 - 1u32
+    assert compute_forest_max_visible_clusters(cap - 1u64, 1u32) == cap_u32
+    assert compute_forest_max_visible_clusters(cap - 1u64, 2u32) == cap_u32
+    assert compute_forest_max_visible_clusters(cap, 0u32) == cap_u32
+    assert compute_forest_max_visible_clusters(1_000_000u64, 65536u32) == cap_u32
+    assert compute_forest_max_visible_clusters(5_000_000u64, 65536u32) == cap_u32
+    assert compute_forest_max_visible_clusters(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFFu32) == cap_u32
+}
+
+test "upload_packed_forest rejects inconsistent counts and groundcover capacity overflow" {
+    provide { VeinGpuFfi } {
+        // Mismatched static_work_count vs work_items.len() returns None before FFI.
+        let bad_work = test_minimal_packed_forest(1u32, 2u32, 0u32, false)
+        assert match upload_packed_forest(.None, bad_work) {
+            .None => true
+            .Some(_) => false
+        }
+
+        // Mismatched static_instance_count vs instances.len() returns None before FFI.
+        let bad_inst = test_minimal_packed_forest(2u32, 1u32, 0u32, false)
+        assert match upload_packed_forest(.None, bad_inst) {
+            .None => true
+            .Some(_) => false
+        }
+
+        // base_max (1) + groundcover_capacity (0x7FFF_FFFF) exceeds 0x7FFF_FFFFu64.
+        let bad_gc_i32 = test_minimal_packed_forest(1u32, 1u32, 0x7FFF_FFFFu32, true)
+        assert match upload_packed_forest(.None, bad_gc_i32) {
+            .None => true
+            .Some(_) => false
+        }
+
+        // base_max (1) + groundcover_capacity (0xFFFF_FFFF) would wrap u32 addition.
+        let bad_gc_u32 = test_minimal_packed_forest(1u32, 1u32, 0xFFFF_FFFFu32, true)
+        assert match upload_packed_forest(.None, bad_gc_u32) {
+            .None => true
+            .Some(_) => false
+        }
+    }
+}
+
+priv fn test_minimal_packed_forest(
+    static_instance_count: u32,
+    static_work_count: u32,
+    groundcover_capacity: u32,
+    with_species: bool,
+) -> PackedGpuForest {
+    let species: Vec<NativeGroundcoverSpecies> = if with_species {
+        [
+            NativeGroundcoverSpecies {
+                asset_id: 7u32,
+                first_cluster: 0u32,
+                cluster_count: 1u32,
+                material_id: core.MAT_FOLIAGE,
+            },
+        ]
+    } else {
+        []
+    }
+    PackedGpuForest {
+        instances: [
+            NativeInstanceGpu {
+                pos_x: 0.0,
+                pos_y: 0.0,
+                pos_z: 0.0,
+                asset_id: 0u32,
+                rot_xy: 0u32,
+                rot_zw: 0u32,
+                material_id: 0u32,
+                flags: 0u32,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                scale_z: 1.0,
+                variation_seed: 0u32,
+            },
+        ],
+        clusters: [],
+        vertices: [],
+        triangles: [],
+        work_items: [
+            NativeCullWorkItem {
+                instance_index: 0u32,
+                cluster_index: 0u32,
+            },
+        ],
+        voxel_bricks: [],
+        voxel_attrs: [],
+        terrain_field_rgba32f: [],
+        terrain_res: 0u32,
+        terrain_origin_x: 0.0,
+        terrain_origin_z: 0.0,
+        terrain_inv_step: 0.0,
+        groundcover_species: species,
+        static_instance_count: static_instance_count,
+        static_work_count: static_work_count,
+        groundcover_capacity: groundcover_capacity,
+        total_raw_triangles: 0u64,
     }
 }

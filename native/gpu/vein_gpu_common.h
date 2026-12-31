@@ -10,6 +10,9 @@
 #define VEIN_MAX_HIZ_MIPS 16u
 // Visibility buffer packs (visClusterIndex << 7) | (triId & 0x7F) into 32 bits -> 25-bit cluster cap.
 #define VEIN_MAX_VISIBLE_CLUSTERS 0x01FFFFFFu
+#define VEIN_MESH_GRID_STRIDE_X 1024u
+#define VEIN_METAL_MAX_MESH_GRID_AXIS 65535u
+#define VEIN_METAL_APPLE9_MAX_MESH_GROUPS 1048575u
 #define VEIN_CSM_CASCADE_COUNT 3u
 #define VEIN_SHADOW_MAP_SIZE 2048u
 #define VEIN_PBR_LAYER_COUNT 6u
@@ -46,7 +49,10 @@ typedef struct VeinCsmCascades {
 } VeinCsmCascades;
 
 static inline uint32_t vein_div_ceil_u32(uint32_t a, uint32_t b) {
-    return (a + b - 1u) / b;
+    if (b == 0u) {
+        return 0u;
+    }
+    return a ? (1u + (a - 1u) / b) : 0u;
 }
 
 static inline uint32_t vein_compute_mip_count(uint32_t w, uint32_t h) {
@@ -178,6 +184,48 @@ static inline void vein_fill_terrain_meta_uniforms(
     out->origin_xz_inv_step_res[1] = origin_z;
     out->origin_xz_inv_step_res[2] = inv_step;
     out->origin_xz_inv_step_res[3] = (terrain_res > 1u) ? (float)(terrain_res - 1u) : 0.0f;
+}
+
+static inline uint32_t vein_compute_mesh_grid_capacity(
+    uint32_t hw_max_x,
+    uint32_t hw_max_y,
+    uint32_t hw_max_total
+) {
+    if (hw_max_x == 0u || hw_max_y == 0u || hw_max_total == 0u) {
+        return 0u;
+    }
+    uint64_t cap = 0u;
+    if (hw_max_x < VEIN_MESH_GRID_STRIDE_X || hw_max_total < VEIN_MESH_GRID_STRIDE_X) {
+        cap = (hw_max_x < hw_max_total) ? (uint64_t)hw_max_x : (uint64_t)hw_max_total;
+    } else {
+        uint64_t max_rows_total = (uint64_t)hw_max_total / (uint64_t)VEIN_MESH_GRID_STRIDE_X;
+        uint64_t rows = ((uint64_t)hw_max_y < max_rows_total) ? (uint64_t)hw_max_y : max_rows_total;
+        cap = rows * (uint64_t)VEIN_MESH_GRID_STRIDE_X;
+    }
+    if (cap > (uint64_t)VEIN_MAX_VISIBLE_CLUSTERS) {
+        cap = (uint64_t)VEIN_MAX_VISIBLE_CLUSTERS;
+    }
+    return (uint32_t)cap;
+}
+
+static inline void vein_compute_mesh_grid_dims(
+    uint32_t visible_count,
+    uint32_t *out_x,
+    uint32_t *out_y
+) {
+    uint32_t gx = 0u;
+    uint32_t gy = 1u;
+    if (visible_count > 0u) {
+        gx = (visible_count < VEIN_MESH_GRID_STRIDE_X) ? visible_count : VEIN_MESH_GRID_STRIDE_X;
+        gy = (uint32_t)(((uint64_t)visible_count + (uint64_t)(VEIN_MESH_GRID_STRIDE_X - 1u)) /
+                        (uint64_t)VEIN_MESH_GRID_STRIDE_X);
+    }
+    if (out_x) {
+        *out_x = gx;
+    }
+    if (out_y) {
+        *out_y = gy;
+    }
 }
 
 static inline uint32_t vein_clamp_max_visible_clusters(

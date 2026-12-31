@@ -560,7 +560,42 @@ int main(int argc, char **argv) {
         assert(vein_hiz_camera_matches(v0, p0, v1, p1) == 0u);
     }
 
-    // Shared common helper checks (25-bit vis cap + HW mesh dispatch cap + work-item expansion).
+    // Shared common helper checks (overflow-safe div_ceil + 25-bit vis cap + 2D mesh grid capacity/dims + HW dispatch cap + work-item expansion).
+    assert(vein_div_ceil_u32(0u, 8u) == 0u);
+    assert(vein_div_ceil_u32(1u, 8u) == 1u);
+    assert(vein_div_ceil_u32(8u, 8u) == 1u);
+    assert(vein_div_ceil_u32(9u, 8u) == 2u);
+    assert(vein_div_ceil_u32(UINT32_MAX, 1u) == UINT32_MAX);
+    assert(vein_div_ceil_u32(UINT32_MAX, 64u) == 67108864u);
+    assert(vein_div_ceil_u32(10u, 0u) == 0u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, 1048575u) == 1047552u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, 4194303u) == 4193280u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, 4194304u) == 4194304u);
+    assert(vein_compute_mesh_grid_capacity(512u, 65535u, 4194304u) == 512u);
+    assert(vein_compute_mesh_grid_capacity(0u, 65535u, 4194304u) == 0u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 0u, 4194304u) == 0u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, 0u) == 0u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, 512u) == 512u);
+    assert(vein_compute_mesh_grid_capacity(65535u, 65535u, UINT32_MAX) == VEIN_MAX_VISIBLE_CLUSTERS);
+    {
+        uint32_t gx = 999u, gy = 999u;
+        vein_compute_mesh_grid_dims(0u, &gx, &gy);
+        assert(gx == 0u && gy == 1u);
+        vein_compute_mesh_grid_dims(1u, &gx, &gy);
+        assert(gx == 1u && gy == 1u);
+        vein_compute_mesh_grid_dims(1024u, &gx, &gy);
+        assert(gx == 1024u && gy == 1u);
+        vein_compute_mesh_grid_dims(1025u, &gx, &gy);
+        assert(gx == 1024u && gy == 2u);
+        vein_compute_mesh_grid_dims(65535u, &gx, &gy);
+        assert(gx == 1024u && gy == 64u);
+        vein_compute_mesh_grid_dims(65536u, &gx, &gy);
+        assert(gx == 1024u && gy == 64u);
+        vein_compute_mesh_grid_dims(65537u, &gx, &gy);
+        assert(gx == 1024u && gy == 65u);
+        vein_compute_mesh_grid_dims(262144u, &gx, &gy);
+        assert(gx == 1024u && gy == 256u);
+    }
     assert(vein_clamp_max_visible_clusters(0u, 0u, 0u) == 1u);
     assert(vein_clamp_max_visible_clusters(0u, 0x05000000u, 0u) == VEIN_MAX_VISIBLE_CLUSTERS);
     assert(vein_clamp_max_visible_clusters(0x05000000u, 10u, 65535u) == 65535u);
@@ -993,6 +1028,8 @@ int main(int argc, char **argv) {
 
 #ifdef __APPLE__
     // Live Metal 3 device-caps & optional 2-frame 15-shader render smoke check on macOS.
+    const char *req_live_env = getenv("VEIN_REQUIRE_LIVE_METAL");
+    const int require_live_metal = (req_live_env != NULL && strcmp(req_live_env, "1") == 0);
     VeinDeviceCaps live_caps;
     memset(&live_caps, 0, sizeof(live_caps));
     VeinGpuDevice *live_dev = vein_gpu_create(&live_caps);
@@ -1007,7 +1044,13 @@ int main(int argc, char **argv) {
                live_caps.device_name, live_caps.supports_mesh_shaders,
                live_caps.max_mesh_verts, live_caps.max_mesh_tris);
 
-        if (live_caps.supports_mesh_shaders != 0u && argc > 1 && argv[1][0] != '\0') {
+        if (live_caps.supports_mesh_shaders == 0u || argc <= 1 || argv[1][0] == '\0') {
+            vein_gpu_destroy(live_dev);
+            if (require_live_metal) {
+                fprintf(stderr, "ERROR: VEIN_REQUIRE_LIVE_METAL=1 requires Metal 3 mesh shaders and compiled shaders\n");
+                return 1;
+            }
+        } else {
             const char *shader_dir = argv[1];
             VeinShaderBundleDesc smoke_bundle;
             memset(&smoke_bundle, 0, sizeof(smoke_bundle));
@@ -1173,6 +1216,333 @@ int main(int argc, char **argv) {
                    t2.visible_clusters, (unsigned long long)t2.hiz_gpu_ns,
                    (unsigned long long)t2.csm_gpu_ns, (unsigned long long)t2.total_gpu_ns);
 
+            // 2D Indirect Mesh Grid & Geometry Coverage Regression Suite (VEIN_DEBUG_DEPTH: sky=0, geometry>8).
+            {
+                VeinCamera grid_cam = smoke_cam;
+                grid_cam.enable_hiz = 0u;
+
+                VeinInstanceGpu grid_insts[2] = {
+                    // Instance 0: visible at origin
+                    smoke_inst,
+                    // Instance 1: behind camera (+Z), frustum-culled
+                    {
+                        .pos_x = 0.0f, .pos_y = 0.0f, .pos_z = 50.0f, .asset_id = 1u,
+                        .rot_xy = 0u, .rot_zw = (0x7FFFu << 16u), .material_id = 0u, .flags = 0u,
+                        .scale_x = 1.0f, .scale_y = 1.0f, .scale_z = 1.0f, .variation_seed = 2u,
+                    },
+                };
+                VeinClusterVertex grid_verts[7] = {
+                    // Cluster 0: full-viewport center quad at z = -5
+                    { -3.0f, -3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    {  3.0f, -3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    {  3.0f,  3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    { -3.0f,  3.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    // Cluster 1: zero-area degenerate micro-cluster at z = -5 (survives cull, rasterizes 0 px)
+                    {  0.0f,  0.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    {  0.0f,  0.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                    {  0.0f,  0.0f, -5.0f, 0u, 0xFFC0C0C0u, 0u },
+                };
+                uint32_t grid_tris[3] = {
+                    0u | (1u << 8u) | (2u << 16u),
+                    0u | (2u << 8u) | (3u << 16u),
+                    0u | (1u << 8u) | (2u << 16u),
+                };
+                VeinClusterHeader grid_cl[2] = {
+                    {
+                        .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 4.5f,
+                        .normal_cone = 0x7F000000u,
+                        .lod_error = 0.0f, .parent_error = 1e6f, .group_id = 0u,
+                        .vertex_offset = 0u, .triangle_offset = 0u,
+                        .counts = (2u << 16u) | 4u, .generating_group_id = 0u,
+                    },
+                    {
+                        .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 0.5f,
+                        .normal_cone = 0x7F000000u,
+                        .lod_error = 0.0f, .parent_error = 1e6f, .group_id = 1u,
+                        .vertex_offset = 4u, .triangle_offset = 2u,
+                        .counts = (1u << 16u) | 3u, .generating_group_id = 0u,
+                    },
+                };
+
+                const uint32_t pixel_count = sw * sh;
+                const uint32_t center_off = ((sh / 2u) * sw + (sw / 2u)) * 4u;
+
+                // Case 0: 0 survivors (frustum-culled instance) -> visible_clusters == 0, covered == 0.
+                {
+                    VeinCullWorkItem w0[1] = { { 1u, 0u } };
+                    VeinSceneUploadDesc d0 = {
+                        .instances = grid_insts, .instance_count = 2u,
+                        .clusters = grid_cl, .cluster_count = 2u,
+                        .work_items = w0, .work_item_count = 1u,
+                        .vertices = grid_verts, .vertex_count = 7u,
+                        .triangles = grid_tris, .triangle_count = 3u,
+                        .max_visible_clusters = 16u,
+                    };
+                    VeinGpuScene *sc = vein_gpu_upload_scene(live_dev, &d0);
+                    assert(sc != NULL);
+                    VeinFrameTimings tg;
+                    memset(&tg, 0, sizeof(tg));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &grid_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tg) == 0);
+                    uint32_t covered = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++covered;
+                        }
+                    }
+                    assert(tg.visible_clusters == 0u);
+                    assert(covered == 0u);
+                    vein_gpu_destroy_scene(live_dev, sc);
+                }
+
+                // Case 1: Deterministic wave-order-independent later-row (gid.y > 0) tiled coverage proof.
+                // 2,048 non-overlapping quads (64 cols x 32 rows) tile x,y in [-3.0, 3.0] at z = -5.0.
+                // Row 0 (1,024 clusters) can cover at most ~54% of viewport pixels regardless of wave order;
+                // > 90% coverage mathematically proves gid.y == 1 rasterized geometry.
+                {
+                    const uint32_t tile_cols = 64u;
+                    const uint32_t tile_rows = 32u;
+                    const uint32_t tile_count = tile_cols * tile_rows;
+                    VeinClusterVertex *tile_verts =
+                        (VeinClusterVertex *)malloc((size_t)tile_count * 4u * sizeof(VeinClusterVertex));
+                    uint32_t *tile_tris =
+                        (uint32_t *)malloc((size_t)tile_count * 2u * sizeof(uint32_t));
+                    VeinClusterHeader *tile_cl =
+                        (VeinClusterHeader *)calloc((size_t)tile_count, sizeof(VeinClusterHeader));
+                    VeinCullWorkItem *tile_work =
+                        (VeinCullWorkItem *)malloc((size_t)tile_count * sizeof(VeinCullWorkItem));
+                    assert(tile_verts != NULL && tile_tris != NULL && tile_cl != NULL && tile_work != NULL);
+
+                    for (uint32_t r = 0u; r < tile_rows; ++r) {
+                        const float y0 = -3.0f + 6.0f * (float)r / (float)tile_rows;
+                        const float y1 = -3.0f + 6.0f * (float)(r + 1u) / (float)tile_rows;
+                        for (uint32_t c = 0u; c < tile_cols; ++c) {
+                            const float x0 = -3.0f + 6.0f * (float)c / (float)tile_cols;
+                            const float x1 = -3.0f + 6.0f * (float)(c + 1u) / (float)tile_cols;
+                            const uint32_t idx = r * tile_cols + c;
+                            const uint32_t vbase = idx * 4u;
+                            const uint32_t tbase = idx * 2u;
+
+                            tile_verts[vbase + 0u] = (VeinClusterVertex){ x0, y0, -5.0f, 0u, 0xFFC0C0C0u, 0u };
+                            tile_verts[vbase + 1u] = (VeinClusterVertex){ x1, y0, -5.0f, 0u, 0xFFC0C0C0u, 0u };
+                            tile_verts[vbase + 2u] = (VeinClusterVertex){ x1, y1, -5.0f, 0u, 0xFFC0C0C0u, 0u };
+                            tile_verts[vbase + 3u] = (VeinClusterVertex){ x0, y1, -5.0f, 0u, 0xFFC0C0C0u, 0u };
+
+                            tile_tris[tbase + 0u] = 0u | (1u << 8u) | (2u << 16u);
+                            tile_tris[tbase + 1u] = 0u | (2u << 8u) | (3u << 16u);
+
+                            tile_cl[idx].center_x = 0.5f * (x0 + x1);
+                            tile_cl[idx].center_y = 0.5f * (y0 + y1);
+                            tile_cl[idx].center_z = -5.0f;
+                            tile_cl[idx].radius = 0.2f;
+                            tile_cl[idx].normal_cone = 0x7F000000u;
+                            tile_cl[idx].lod_error = 0.0f;
+                            tile_cl[idx].parent_error = 1e6f;
+                            tile_cl[idx].group_id = idx;
+                            tile_cl[idx].vertex_offset = vbase;
+                            tile_cl[idx].triangle_offset = tbase;
+                            tile_cl[idx].counts = (2u << 16u) | 4u;
+                            tile_cl[idx].generating_group_id = 0u;
+
+                            tile_work[idx].instance_index = 0u;
+                            tile_work[idx].cluster_index = idx;
+                        }
+                    }
+
+                    VeinSceneUploadDesc dt = {
+                        .instances = grid_insts, .instance_count = 2u,
+                        .clusters = tile_cl, .cluster_count = tile_count,
+                        .work_items = tile_work, .work_item_count = tile_count,
+                        .vertices = tile_verts, .vertex_count = tile_count * 4u,
+                        .triangles = tile_tris, .triangle_count = tile_count * 2u,
+                        .max_visible_clusters = tile_count,
+                    };
+                    VeinGpuScene *sc = vein_gpu_upload_scene(live_dev, &dt);
+                    free(tile_verts);
+                    free(tile_tris);
+                    free(tile_cl);
+                    free(tile_work);
+                    assert(sc != NULL);
+
+                    VeinFrameTimings tg;
+                    memset(&tg, 0, sizeof(tg));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &grid_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tg) == 0);
+                    uint32_t covered = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++covered;
+                        }
+                    }
+                    assert(tg.visible_clusters == tile_count);
+                    assert(covered > (pixel_count * 90u) / 100u);
+                    vein_gpu_destroy_scene(live_dev, sc);
+                }
+
+                // Case 2: Deterministic stale-entry gRawCounter[0] trailing-slot guard test.
+                // Frame 1 fills all 2,048 visibleOut slots with live full-viewport quads (cl 0).
+                // Frame 2 LOD-culls all 2,048 quads while 1,025 degenerates (cl 1) survive -> 1024x2 grid
+                // with stale live quads still sitting in visibleOut[1025..2047]. covered == 0 proves
+                // trailing row-1 threads check gRawCounter[0] and exit early.
+                {
+                    VeinClusterHeader stale_cl[2] = {
+                        {
+                            .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 4.5f,
+                            .normal_cone = 0x7F000000u,
+                            .lod_error = 0.0f, .parent_error = 0.002f, .group_id = 0u,
+                            .vertex_offset = 0u, .triangle_offset = 0u,
+                            .counts = (2u << 16u) | 4u, .generating_group_id = 0u,
+                        },
+                        {
+                            .center_x = 0.0f, .center_y = 0.0f, .center_z = -5.0f, .radius = 0.5f,
+                            .normal_cone = 0x7F000000u,
+                            .lod_error = 1.0f, .parent_error = FLT_MAX, .group_id = 1u,
+                            .vertex_offset = 4u, .triangle_offset = 2u,
+                            .counts = (1u << 16u) | 3u, .generating_group_id = 0u,
+                        },
+                    };
+                    const uint32_t quad_n = 2048u;
+                    const uint32_t degen_n = 1025u;
+                    const uint32_t total_w = quad_n + degen_n;
+                    VeinCullWorkItem *w = (VeinCullWorkItem *)malloc((size_t)total_w * sizeof(VeinCullWorkItem));
+                    assert(w != NULL);
+                    for (uint32_t i = 0u; i < quad_n; ++i) {
+                        w[i].instance_index = 0u;
+                        w[i].cluster_index = 0u;
+                    }
+                    for (uint32_t i = 0u; i < degen_n; ++i) {
+                        w[quad_n + i].instance_index = 0u;
+                        w[quad_n + i].cluster_index = 1u;
+                    }
+
+                    VeinSceneUploadDesc ds = {
+                        .instances = grid_insts, .instance_count = 2u,
+                        .clusters = stale_cl, .cluster_count = 2u,
+                        .work_items = w, .work_item_count = total_w,
+                        .vertices = grid_verts, .vertex_count = 7u,
+                        .triangles = grid_tris, .triangle_count = 3u,
+                        .max_visible_clusters = quad_n,
+                    };
+                    VeinGpuScene *sc = vein_gpu_upload_scene(live_dev, &ds);
+                    free(w);
+                    assert(sc != NULL);
+
+                    VeinCamera stale_cam = grid_cam;
+                    // Frame 1: lod_scale = 100000 -> threshold(cl0) = 0.5/1e5 < 0.002, threshold(cl1) = 4.5/1e5 < 1.0.
+                    stale_cam.camera_pos_and_lod_scale[3] = 100000.0f;
+                    VeinFrameTimings tf1;
+                    memset(&tf1, 0, sizeof(tf1));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &stale_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tf1) == 0);
+                    uint32_t cov1 = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++cov1;
+                        }
+                    }
+                    assert(tf1.visible_clusters == quad_n);
+                    assert(cov1 > (pixel_count * 90u) / 100u);
+
+                    // Frame 2: lod_scale = 1.0 -> threshold(cl0) = 0.5 >= 0.002 (culled), threshold(cl1) = 4.5 >= 1.0 (survives).
+                    stale_cam.camera_pos_and_lod_scale[3] = 1.0f;
+                    VeinFrameTimings tf2;
+                    memset(&tf2, 0, sizeof(tf2));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &stale_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tf2) == 0);
+                    uint32_t cov2 = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++cov2;
+                        }
+                    }
+                    assert(tf2.visible_clusters == degen_n);
+                    assert(cov2 == 0u);
+                    vein_gpu_destroy_scene(live_dev, sc);
+                }
+
+                // Cases 3 & 4: 65,537 (1024x65) and 262,144 (1024x256) survivors.
+                const uint32_t grid_counts[2] = { 65537u, 262144u };
+                for (uint32_t ci = 0u; ci < 2u; ++ci) {
+                    const uint32_t n = grid_counts[ci];
+                    VeinCullWorkItem *w = (VeinCullWorkItem *)malloc((size_t)n * sizeof(VeinCullWorkItem));
+                    assert(w != NULL);
+                    for (uint32_t i = 0u; i + 1u < n; ++i) {
+                        w[i].instance_index = 0u;
+                        w[i].cluster_index = 1u;
+                    }
+                    w[n - 1u].instance_index = 0u;
+                    w[n - 1u].cluster_index = 0u;
+
+                    VeinSceneUploadDesc dn = {
+                        .instances = grid_insts, .instance_count = 2u,
+                        .clusters = grid_cl, .cluster_count = 2u,
+                        .work_items = w, .work_item_count = n,
+                        .vertices = grid_verts, .vertex_count = 7u,
+                        .triangles = grid_tris, .triangle_count = 3u,
+                        .max_visible_clusters = n,
+                    };
+                    VeinGpuScene *sc = vein_gpu_upload_scene(live_dev, &dn);
+                    free(w);
+                    assert(sc != NULL);
+
+                    VeinFrameTimings tg;
+                    memset(&tg, 0, sizeof(tg));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &grid_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tg) == 0);
+                    uint32_t covered = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++covered;
+                        }
+                    }
+                    assert(tg.visible_clusters == n);
+                    assert(covered > pixel_count / 4u);
+                    assert(rgba[center_off] > 8u);
+                    vein_gpu_destroy_scene(live_dev, sc);
+                }
+
+                // Case 5: Overflow clamp (2,048 survivors with max_visible_clusters = 1,500).
+                {
+                    const uint32_t n = 2048u;
+                    const uint32_t cap = 1500u;
+                    VeinCullWorkItem *w = (VeinCullWorkItem *)malloc((size_t)n * sizeof(VeinCullWorkItem));
+                    assert(w != NULL);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        w[i].instance_index = 0u;
+                        // > (n - cap) center quads guarantee coverage regardless of GPU wave order.
+                        w[i].cluster_index = (i < 600u) ? 0u : 1u;
+                    }
+                    VeinSceneUploadDesc dc = {
+                        .instances = grid_insts, .instance_count = 2u,
+                        .clusters = grid_cl, .cluster_count = 2u,
+                        .work_items = w, .work_item_count = n,
+                        .vertices = grid_verts, .vertex_count = 7u,
+                        .triangles = grid_tris, .triangle_count = 3u,
+                        .max_visible_clusters = cap,
+                    };
+                    VeinGpuScene *sc = vein_gpu_upload_scene(live_dev, &dc);
+                    free(w);
+                    assert(sc != NULL);
+
+                    VeinFrameTimings tg;
+                    memset(&tg, 0, sizeof(tg));
+                    memset(rgba, 0, (size_t)pixel_count * 4u);
+                    assert(vein_gpu_render_headless(live_dev, sc, &grid_cam, sw, sh, VEIN_DEBUG_DEPTH, rgba, &tg) == 0);
+                    uint32_t covered = 0u;
+                    for (uint32_t i = 0u; i < pixel_count; ++i) {
+                        if (rgba[i * 4u] > 8u) {
+                            ++covered;
+                        }
+                    }
+                    assert(tg.visible_clusters == cap);
+                    assert(covered > pixel_count / 4u);
+                    vein_gpu_destroy_scene(live_dev, sc);
+                }
+
+                printf("Live Metal 3 2D indirect mesh grid regression suite passed "
+                       "(0, tiled-2048 gid.y>0, stale-slot 2048->1025, 65537, 262144, overflow-clamp 2048->1500)\n");
+            }
+
             free(rgba);
             vein_gpu_destroy_scene(live_dev, smoke_scene);
             free((void *)smoke_bundle.cull_clusters.data);
@@ -1190,10 +1560,13 @@ int main(int argc, char **argv) {
             free((void *)smoke_bundle.froxel_accumulate.data);
             free((void *)smoke_bundle.bloom_downsample.data);
             free((void *)smoke_bundle.bloom_upsample.data);
+            vein_gpu_destroy(live_dev);
         }
-
-        vein_gpu_destroy(live_dev);
     } else {
+        if (require_live_metal) {
+            fprintf(stderr, "ERROR: VEIN_REQUIRE_LIVE_METAL=1 failed: no Metal hardware device present\n");
+            return 1;
+        }
         printf("No Metal hardware device present; skipped live Metal caps check.\n");
     }
 #endif
@@ -1222,6 +1595,9 @@ if [ "$OS" = "Darwin" ]; then
     echo "Compiling 15 Metal 3 shaders for live 2-frame smoke test..."
     "$REPO_ROOT/shaders/compile-shaders.sh" "$OUT/shaders" metal
     "$OUT/abi_harness" "$OUT/shaders/metal"
+  elif [ "${VEIN_REQUIRE_LIVE_METAL:-0}" = "1" ]; then
+    echo "ERROR: VEIN_REQUIRE_LIVE_METAL=1 requires slangc and shaders/compile-shaders.sh" >&2
+    exit 1
   else
     "$OUT/abi_harness"
   fi

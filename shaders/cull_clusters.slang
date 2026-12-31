@@ -169,7 +169,10 @@ void cullClustersMain(uint3 tid : SV_DispatchThreadID) {
     baseIdx = WaveReadLaneFirst(baseIdx);
     if (isFirst && waveCount > 0u && baseIdx < uCull.maxVisibleClusters) {
         uint endIdx = min(baseIdx + waveCount, uCull.maxVisibleClusters);
-        InterlockedMax(gMeshDispatchArgs[0].x, endIdx);
+        uint gridX = min(endIdx, MESH_GRID_STRIDE_X);
+        uint gridY = (endIdx + MESH_GRID_STRIDE_X - 1u) / MESH_GRID_STRIDE_X;
+        InterlockedMax(gMeshDispatchArgs[0].x, gridX);
+        InterlockedMax(gMeshDispatchArgs[0].y, gridY);
     }
 
     if (survived) {

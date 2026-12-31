@@ -207,6 +207,7 @@ expected_spv_bindings = {
         "gVisibleClusters": ("descriptorTableSlot", 3),
         "gVertices": ("descriptorTableSlot", 4),
         "gTriangles": ("descriptorTableSlot", 5),
+        "gRawCounter": ("descriptorTableSlot", 6),
     },
     "shadow_mesh": {
         "uView": ("descriptorTableSlot", 0),
@@ -215,6 +216,7 @@ expected_spv_bindings = {
         "gVisibleClusters": ("descriptorTableSlot", 3),
         "gVertices": ("descriptorTableSlot", 4),
         "gTriangles": ("descriptorTableSlot", 5),
+        "gRawCounter": ("descriptorTableSlot", 6),
     },
     "synth_pbr": {
         "uSynth": ("descriptorTableSlot", 0),
@@ -362,6 +364,7 @@ expected_metal_bindings = {
         "gVisibleClusters": ("constantBuffer", 3),
         "gVertices": ("constantBuffer", 4),
         "gTriangles": ("constantBuffer", 5),
+        "gRawCounter": ("constantBuffer", 6),
     },
     "shadow_mesh": {
         "uView": ("constantBuffer", 0),
@@ -370,6 +373,7 @@ expected_metal_bindings = {
         "gVisibleClusters": ("constantBuffer", 3),
         "gVertices": ("constantBuffer", 4),
         "gTriangles": ("constantBuffer", 5),
+        "gRawCounter": ("constantBuffer", 6),
     },
     "synth_pbr": {
         "uSynth": ("constantBuffer", 0),

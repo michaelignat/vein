@@ -69,6 +69,8 @@ struct VeinGpuDevice {
     float timestamp_period_ns;
     VkDeviceSize min_ubo_align;
     uint32_t max_mesh_workgroup_count_x;
+    uint32_t max_mesh_workgroup_count_y;
+    uint32_t max_mesh_workgroup_total_count;
     VeinDeviceCaps caps;
 
     PFN_vkCmdDrawMeshTasksIndirectEXT cmd_draw_mesh_tasks_indirect;
@@ -920,14 +922,15 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
     VkShaderStageFlags vis_stage = dev->caps.supports_mesh_shaders
         ? (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)
         : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-    // Pass 2: vis_meshlet (bindings 0..5)
-    const VkDescriptorSetLayoutBinding vis_b[6] = {
+    // Pass 2: vis_meshlet & shadow_meshlet (bindings 0..6)
+    const VkDescriptorSetLayoutBinding vis_b[7] = {
         { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, vis_stage, NULL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
         { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
         { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
         { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
+        { 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, vis_stage, NULL },
     };
     // Pass 3: hiz_reduce (bindings 0..2)
     const VkDescriptorSetLayoutBinding hiz_b[3] = {
@@ -1041,7 +1044,7 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
     VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     lci.bindingCount = 10; lci.pBindings = cull_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_cull) != VK_SUCCESS) return -1;
-    lci.bindingCount = 6; lci.pBindings = vis_b;
+    lci.bindingCount = 7; lci.pBindings = vis_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_vis) != VK_SUCCESS) return -1;
     lci.bindingCount = 3; lci.pBindings = hiz_b;
     if (vkCreateDescriptorSetLayout(dev->device, &lci, NULL, &dev->dsl_hiz) != VK_SUCCESS) return -1;
@@ -1100,7 +1103,7 @@ static int32_t init_descriptors_and_layouts(VeinGpuDevice *dev) {
     const uint32_t total_sets = 10u + VEIN_MAX_HIZ_MIPS + VEIN_BLOOM_PASS_COUNT;
     const VkDescriptorPoolSize pool_sizes[5] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 23u + VEIN_MAX_HIZ_MIPS },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 26u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 27u },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  30u + VEIN_MAX_HIZ_MIPS },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  17u + VEIN_MAX_HIZ_MIPS },
         { VK_DESCRIPTOR_TYPE_SAMPLER,        14u },
@@ -1955,11 +1958,15 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
         avail_mesh.meshShader == VK_TRUE &&
         mesh_props.maxMeshOutputVertices >= 64u &&
         mesh_props.maxMeshOutputPrimitives >= 124u &&
-        mesh_props.maxMeshWorkGroupCount[0] > 0u;
+        mesh_props.maxMeshWorkGroupCount[0] > 0u &&
+        mesh_props.maxMeshWorkGroupCount[1] > 0u &&
+        mesh_props.maxMeshWorkGroupTotalCount > 0u;
 
     dev->timestamp_period_ns = props2.properties.limits.timestampPeriod;
     dev->min_ubo_align = props2.properties.limits.minUniformBufferOffsetAlignment;
     dev->max_mesh_workgroup_count_x = mesh_ok ? mesh_props.maxMeshWorkGroupCount[0] : 0u;
+    dev->max_mesh_workgroup_count_y = mesh_ok ? mesh_props.maxMeshWorkGroupCount[1] : 0u;
+    dev->max_mesh_workgroup_total_count = mesh_ok ? mesh_props.maxMeshWorkGroupTotalCount : 0u;
     dev->caps.backend = VEIN_BACKEND_VULKAN13;
     dev->caps.supports_mesh_shaders = mesh_ok;
     dev->caps.subgroup_width = subgroup_props.subgroupSize ? subgroup_props.subgroupSize : 32u;
@@ -2074,7 +2081,7 @@ VeinGpuDevice *vein_gpu_create(VeinDeviceCaps *out_caps) {
         create_buffer(dev, sizeof(uint32_t) * 2u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &dev->dummy_scatter_counter) != 0 ||
-        create_buffer(dev, sizeof(VeinDispatchIndirectArgs), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        create_buffer(dev, sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &dev->readback_stats) != 0 ||
         init_samplers(dev) != 0 ||
@@ -2574,8 +2581,12 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
         return NULL;
     }
 
+    const uint32_t hw_mesh_cap = vein_compute_mesh_grid_capacity(
+        dev->max_mesh_workgroup_count_x,
+        dev->max_mesh_workgroup_count_y,
+        dev->max_mesh_workgroup_total_count);
     uint32_t max_vis = vein_clamp_max_visible_clusters(
-        desc->max_visible_clusters, work_count, dev->max_mesh_workgroup_count_x);
+        desc->max_visible_clusters, work_count, hw_mesh_cap);
     scene->instance_count = desc->instance_count;
     scene->instance_capacity = desc->instance_count;
     scene->cluster_count = desc->cluster_count;
@@ -2599,11 +2610,13 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->mesh_dispatch_args);
-    err |= create_buffer(dev, (VkDeviceSize)max_vis * sizeof(VeinDrawIndexedIndirectArgs),
+    // Mesh-only devices never write fallback args (emit_indexed_fallback == 0u), so bind a 1-element dummy buffer.
+    err |= create_buffer(dev, sizeof(VeinDrawIndexedIndirectArgs),
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->indexed_fallback_args);
     err |= create_buffer(dev, sizeof(uint32_t),
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scene->raw_counter);
 
     free(auto_work);
@@ -2838,28 +2851,27 @@ int32_t vein_gpu_configure_groundcover(
         }
         scene->work_capacity = desc->capacity;
     }
+    const uint32_t inst_room = desc->capacity - desc->instance_base;
+    const uint32_t work_room = desc->capacity - desc->work_base;
+    const uint32_t max_emit = (inst_room < work_room) ? inst_room : work_room;
+    const uint32_t max_total_work = desc->work_base + max_emit;
+    const uint32_t hw_mesh_cap = vein_compute_mesh_grid_capacity(
+        dev->max_mesh_workgroup_count_x,
+        dev->max_mesh_workgroup_count_y,
+        dev->max_mesh_workgroup_total_count);
     uint32_t needed_max_vis = vein_clamp_max_visible_clusters(
-        desc->capacity, desc->capacity, dev->max_mesh_workgroup_count_x);
+        max_total_work, max_total_work, hw_mesh_cap);
     if (needed_max_vis > scene->max_visible_clusters) {
         VkBufAlloc new_vis = {0};
-        VkBufAlloc new_fb = {0};
         if (create_buffer(
                 dev, (VkDeviceSize)needed_max_vis * sizeof(VeinVisibleCluster),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &new_vis) != 0 ||
-            create_buffer(
-                dev, (VkDeviceSize)needed_max_vis * sizeof(VeinDrawIndexedIndirectArgs),
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &new_fb) != 0) {
-            destroy_buffer(dev->device, &new_vis);
-            destroy_buffer(dev->device, &new_fb);
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &new_vis) != 0) {
             destroy_scene_groundcover(dev->device, scene);
             return -1;
         }
         destroy_buffer(dev->device, &scene->visible_out);
-        destroy_buffer(dev->device, &scene->indexed_fallback_args);
         scene->visible_out = new_vis;
-        scene->indexed_fallback_args = new_fb;
         scene->max_visible_clusters = needed_max_vis;
     }
 
@@ -3029,24 +3041,26 @@ static void update_frame_descriptors(
     };
     vkUpdateDescriptorSets(dev->device, 10, cull_w, 0, NULL);
 
-    // 2. Visibility mesh pass descriptor set
-    VkDescriptorBufferInfo vis_bufs[6] = {
+    // 2. Visibility / shadow mesh pass descriptor set (bindings 0..6)
+    VkDescriptorBufferInfo vis_bufs[7] = {
         { dev->ubo_view.buffer, 0, sizeof(VeinViewUniforms) },
         { scene->instances.buffer, 0, VK_WHOLE_SIZE },
         { scene->clusters.buffer, 0, VK_WHOLE_SIZE },
         { scene->visible_out.buffer, 0, VK_WHOLE_SIZE },
         { scene->vertices.buffer, 0, VK_WHOLE_SIZE },
         { scene->triangles.buffer, 0, VK_WHOLE_SIZE },
+        { scene->raw_counter.buffer, 0, VK_WHOLE_SIZE },
     };
-    VkWriteDescriptorSet vis_w[6] = {
+    VkWriteDescriptorSet vis_w[7] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &vis_bufs[0] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[1] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[2] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[3] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[4] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[5] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dev->ds_vis, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &vis_bufs[6] },
     };
-    vkUpdateDescriptorSets(dev->device, 6, vis_w, 0, NULL);
+    vkUpdateDescriptorSets(dev->device, 7, vis_w, 0, NULL);
 
     // 3. Hi-Z reduction mip descriptor sets
     for (uint32_t m = 0; m < dev->hiz_mip_count; ++m) {
@@ -3338,8 +3352,8 @@ int32_t vein_gpu_render_headless(
     cull_u.disable_normal_cone = 0u;
 
     VeinViewUniforms view_u;
-    // Indirect mesh dispatch executes exactly gMeshDispatchArgs[0].x threadgroups;
-    // max_visible_clusters provides an upper safety bound without a CPU sync stall.
+    // Indirect 2D mesh dispatch executes gMeshDispatchArgs[0].x * y threadgroups;
+    // mesh shaders guard trailing partial-row lanes against min(gRawCounter[0], max_visible_clusters).
     vein_fill_view_uniforms(&view_u, camera, scene->max_visible_clusters);
     memcpy(view_u.view_proj, active_vp, sizeof(view_u.view_proj));
 
@@ -3478,8 +3492,10 @@ int32_t vein_gpu_render_headless(
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
-                    .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+                                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                    .dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
                 };
                 VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
                 vkCmdPipelineBarrier2(cmd, &dep);
@@ -4177,8 +4193,18 @@ int32_t vein_gpu_render_headless(
         }
     }
     {
-        VkBufferCopy stats_copy = { .srcOffset = 0, .dstOffset = 0, .size = sizeof(VeinDispatchIndirectArgs) };
-        vkCmdCopyBuffer(cmd, scene->mesh_dispatch_args.buffer, dev->readback_stats.buffer, 1, &stats_copy);
+        VkMemoryBarrier2 stats_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+        };
+        VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &stats_mb };
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        VkBufferCopy stats_copy = { .srcOffset = 0, .dstOffset = 0, .size = sizeof(uint32_t) };
+        vkCmdCopyBuffer(cmd, scene->raw_counter.buffer, dev->readback_stats.buffer, 1, &stats_copy);
     }
     {
         VkMemoryBarrier2 host_mb = {
@@ -4245,9 +4271,10 @@ int32_t vein_gpu_render_headless(
     if (out_timings) {
         memset(out_timings, 0, sizeof(*out_timings));
         void *stats_mapped = NULL;
-        if (vkMapMemory(dev->device, dev->readback_stats.memory, 0, sizeof(VeinDispatchIndirectArgs), 0, &stats_mapped) == VK_SUCCESS) {
-            const VeinDispatchIndirectArgs *args = (const VeinDispatchIndirectArgs *)stats_mapped;
-            out_timings->visible_clusters = args->x;
+        if (vkMapMemory(dev->device, dev->readback_stats.memory, 0, sizeof(uint32_t), 0, &stats_mapped) == VK_SUCCESS) {
+            const uint32_t raw_vis = *(const uint32_t *)stats_mapped;
+            out_timings->visible_clusters =
+                (raw_vis < scene->max_visible_clusters) ? raw_vis : scene->max_visible_clusters;
             vkUnmapMemory(dev->device, dev->readback_stats.memory);
         }
         if (dev->ts_pool != VK_NULL_HANDLE) {

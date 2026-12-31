@@ -28,6 +28,7 @@ struct MeshOutPrim {
 [[vk::binding(3, 0)]] StructuredBuffer<VisibleCluster> gVisibleClusters;
 [[vk::binding(4, 0)]] StructuredBuffer<ClusterVertex> gVertices;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> gTriangles; // 3 x U8 local indices packed per U32
+[[vk::binding(6, 0)]] StructuredBuffer<uint> gRawCounter;
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -39,8 +40,9 @@ void visMeshletMain(
     OutputIndices<uint3, MESHLET_MAX_TRIS> outIndices,
     OutputPrimitives<MeshOutPrim, MESHLET_MAX_TRIS> outPrims
 ) {
-    uint visIdx = gid.x;
-    if (visIdx >= uView.visibleClusterCount) {
+    uint visIdx = gid.y * MESH_GRID_STRIDE_X + gid.x;
+    uint visibleCount = min(gRawCounter[0], uView.visibleClusterCount);
+    if (visIdx >= visibleCount) {
         SetMeshOutputCounts(0, 0);
         return;
     }

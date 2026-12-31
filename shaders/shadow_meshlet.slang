@@ -1,6 +1,6 @@
 import abi;
 
-// Depth-only 3-cascade CSM meshlet rasterizer (reuses ViewUniforms 112B & bindings 0..5).
+// Depth-only 3-cascade CSM meshlet rasterizer (reuses ViewUniforms 112B & bindings 0..6).
 
 struct ViewUniforms {
     column_major float4x4 viewProj;
@@ -25,6 +25,7 @@ struct ShadowOutVertex {
 [[vk::binding(3, 0)]] StructuredBuffer<VisibleCluster> gVisibleClusters;
 [[vk::binding(4, 0)]] StructuredBuffer<ClusterVertex> gVertices;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> gTriangles; // 3 x U8 local indices packed per U32
+[[vk::binding(6, 0)]] StructuredBuffer<uint> gRawCounter;
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -35,8 +36,9 @@ void shadowMeshletMain(
     OutputVertices<ShadowOutVertex, MESHLET_MAX_VERTS> outVerts,
     OutputIndices<uint3, MESHLET_MAX_TRIS> outIndices
 ) {
-    uint visIdx = gid.x;
-    if (visIdx >= uView.visibleClusterCount) {
+    uint visIdx = gid.y * MESH_GRID_STRIDE_X + gid.x;
+    uint visibleCount = min(gRawCounter[0], uView.visibleClusterCount);
+    if (visIdx >= visibleCount) {
         SetMeshOutputCounts(0, 0);
         return;
     }

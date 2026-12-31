@@ -11,6 +11,9 @@ pub const GPU_ASSET_HERO_BLUE_SPRUCE: u32 = 12u32
 pub const GPU_ASSET_MOSSY_STUMP: u32 = 13u32
 pub const GPU_ASSET_NURSE_LOG: u32 = 14u32
 const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
+// Matches Metal 3 Apple9 2D indirect mesh grid safe capacity: floor(1048575 / 1024) * 1024,
+// well within Vulkan 1.3's 4,194,304 minimum.
+pub const GPU_FOREST_MAX_VISIBLE_CLUSTERS: u64 = 1047552u64
 
 @derive(Copy, Eq)
 pub enum GpuForestPreset {
@@ -1185,17 +1188,45 @@ pub fn gpu_forest_camera(
     }
 }
 
+/// Computes the visible-cluster buffer capacity for a packed forest upload, preserving the
+/// full static work + GPU groundcover budget up to `GPU_FOREST_MAX_VISIBLE_CLUSTERS`.
+pub fn compute_forest_max_visible_clusters(
+    static_work_count: u64,
+    groundcover_capacity: u32,
+) -> u32 {
+    if static_work_count >= GPU_FOREST_MAX_VISIBLE_CLUSTERS {
+        return GPU_FOREST_MAX_VISIBLE_CLUSTERS.to_u32()
+    }
+    let total_work = static_work_count + groundcover_capacity.to_u64()
+    if total_work < GPU_FOREST_MAX_VISIBLE_CLUSTERS {
+        total_work.to_u32()
+    } else {
+        GPU_FOREST_MAX_VISIBLE_CLUSTERS.to_u32()
+    }
+}
+
 /// Uploads a `PackedGpuForest` into a live GPU device (scene buffers + GPU groundcover
 /// scatter resources + 4^3 voxel GI bricks). Cleans up and returns `.None` on any error.
 pub fn upload_packed_forest(
     dev: Option<std.ffi.MutPtr<NativeGpuDevice>>,
     forest: PackedGpuForest,
 ) -> Option<std.ffi.MutPtr<NativeGpuScene>> needs { VeinGpuFfi } {
-    if forest.work_items.len() > 0x7FFF_FFFFu64 {
+    let inst_len = forest.instances.len()
+    let work_len = forest.work_items.len()
+    if inst_len > 0x7FFF_FFFFu64 ||
+        work_len > 0x7FFF_FFFFu64 ||
+        forest.static_instance_count.to_u64() != inst_len ||
+        forest.static_work_count.to_u64() != work_len {
         return .None
     }
-    let total_work = forest.work_items.len() + forest.groundcover_capacity.to_u64()
-    let max_vis = (if total_work < 262144u64 { total_work } else { 262144u64 }).to_u32()
+    let has_gc = forest.groundcover_capacity > 0u32 && forest.groundcover_species.len() > 0u64
+    let active_gc_cap = if has_gc { forest.groundcover_capacity } else { 0u32 }
+    let base_max = if work_len > inst_len { work_len } else { inst_len }
+    let total_cap_u64 = base_max + active_gc_cap.to_u64()
+    if has_gc && total_cap_u64 > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    let max_vis = compute_forest_max_visible_clusters(work_len, active_gc_cap)
     let .Some(scene) = VeinGpuFfi.upload_scene_flat(
         dev,
         forest.instances,
@@ -1208,13 +1239,7 @@ pub fn upload_packed_forest(
         return .None
     }
 
-    if forest.groundcover_capacity > 0u32 && forest.groundcover_species.len() > 0u64 {
-        let base_max = if forest.static_work_count > forest.static_instance_count {
-            forest.static_work_count
-        } else {
-            forest.static_instance_count
-        }
-        let total_cap = base_max + forest.groundcover_capacity
+    if has_gc {
         let gc_rc = VeinGpuFfi.configure_groundcover_flat(
             dev,
             .Some(scene),
@@ -1226,7 +1251,7 @@ pub fn upload_packed_forest(
             forest.groundcover_species,
             forest.static_instance_count,
             forest.static_work_count,
-            total_cap,
+            total_cap_u64.to_u32(),
             0x5EED_8801u32,
         )
         if gc_rc != 0i32 {

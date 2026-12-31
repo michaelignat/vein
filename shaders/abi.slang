@@ -6,6 +6,7 @@ module abi;
 public static const uint MESHLET_MAX_VERTS = 64;
 public static const uint MESHLET_MAX_TRIS = 124;
 public static const uint NORMAL_CONE_DISABLED = 0x7F000000u;
+public static const uint MESH_GRID_STRIDE_X = 1024u;
 
 // Material IDs packed into ClusterVertex.materialWind (bits 0..11).
 public static const uint MAT_TERRAIN = 0u;
