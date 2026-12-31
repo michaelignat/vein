@@ -1,0 +1,345 @@
+namespace geom
+
+priv fn flora_is_finite(x: f32) -> bool {
+    x == x && std.f32.abs(x) < 1.0e30
+}
+
+priv fn assert_valid_flora_mesh(mesh: RawMesh) {
+    let nv = mesh.positions.len()
+    let nt = mesh.indices.len() / 3u64
+    assert nv > 0u64
+    assert nt > 0u64
+    assert mesh.indices.len() == nt * 3u64
+    assert mesh.normals.len() == nv
+    assert mesh.tint_ao.len() == nv
+    assert mesh.material_wind.len() == nv
+
+    for i in 0u64..nv {
+        let p = mesh.positions[i]
+        let n = mesh.normals[i]
+        assert flora_is_finite(p.x) && flora_is_finite(p.y) && flora_is_finite(p.z)
+        assert flora_is_finite(n.x) && flora_is_finite(n.y) && flora_is_finite(n.z)
+        assert std.f32.abs(core.vec3_len(n) - 1.0) < 1.0e-3
+    }
+
+    for t in 0u64..nt {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        assert i0 < nv && i1 < nv && i2 < nv
+        assert i0 != i1 && i1 != i2 && i2 != i0
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let fn_vec = core.vec3_cross(core.vec3_sub(p1, p0), core.vec3_sub(p2, p0))
+        assert core.vec3_len_sq(fn_vec) > 1.0e-12
+        let avg_n = core.vec3_add(mesh.normals[i0], core.vec3_add(mesh.normals[i1], mesh.normals[i2]))
+        assert core.vec3_dot(fn_vec, avg_n) > 0.0
+    }
+}
+
+priv fn assert_flora_meshlets_and_clod(mesh: RawMesh) {
+    let tri_count = (mesh.indices.len() / 3u64).to_u32()
+    let cooked = meshlet_build(mesh, 0.01, 0.25, 0)
+    assert cooked.clusters.len() >= 2u64
+    let sum_tris: u32 = 0u32
+    for c in 0u64..cooked.clusters.len() {
+        let (vc, tc) = core.unpack_cluster_counts(cooked.clusters[c].counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        sum_tris += tc
+    }
+    assert sum_tris == tri_count
+
+    let dag = clod_build(mesh, 6)
+    assert dag.level_count >= 2u32
+    assert dag.groups.len() >= 2u64
+    for i in 0u64..dag.clusters.len() {
+        let ch = dag.clusters[i]
+        assert ch.lod_error < ch.parent_error
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+    }
+}
+
+priv fn assert_flora_voxels(mesh: RawMesh, voxel_size: f32) {
+    let vox = voxelize_mesh_to_bricks(mesh, voxel_size)
+    assert vox.bricks.len() > 0u64
+    assert vox.attrs.len() > 0u64
+    let occ_sum: u32 = 0u32
+    for i in 0u64..vox.bricks.len() {
+        let b = vox.bricks[i]
+        let occ = core.voxel_brick_occupied_count(b)
+        assert occ > 0u32
+        assert b.attribute_offset == occ_sum
+        occ_sum += occ
+    }
+    assert occ_sum.to_u64() == vox.attrs.len()
+    for i in 0u64..vox.attrs.len() {
+        let n = core.unpack_normal_snorm8x3(vox.attrs[i].packed_normal)
+        assert core.vec3_len(n) > 0.9
+    }
+}
+
+test "gen_western_red_cedar produces 4500-5800 tri giant with J-boughs, cedar palette, ground clearance, CLOD, and voxels" {
+    let cedar = gen_western_red_cedar(42u32)
+    let dup = gen_western_red_cedar(42u32)
+    assert cedar.positions.len() == dup.positions.len()
+    assert cedar.indices.len() == dup.indices.len()
+    assert cedar.two_sided
+    assert_valid_flora_mesh(cedar)
+
+    let tri_count = cedar.indices.len() / 3u64
+    assert tri_count >= 4500u64 && tri_count <= 5800u64
+
+    let (box_all, _) = core.bounds_from_points(cedar.positions)
+    assert box_all.max.y >= 14.2 && box_all.max.y <= 18.4
+
+    let bark_v: u64 = 0u64
+    let fol_v: u64 = 0u64
+    let min_fol_y: f32 = std.f32.INFINITY
+    let min_ao: u8 = 255u8
+    let max_ao: u8 = 0u8
+    let max_bend: u8 = 0u8
+    let max_flut: u8 = 0u8
+    for i in 0u64..cedar.positions.len() {
+        let (r, g, b, ao) = core.unpack_tint_ao(cedar.tint_ao[i])
+        let (mat, sub, bend, flut) = core.unpack_material_wind(cedar.material_wind[i])
+        if mat == core.MAT_BARK {
+            assert sub == 0u32 && flut == 0u8
+            assert r >= 92u8 && r <= 122u8 && g >= 62u8 && g <= 84u8 && b >= 46u8 && b <= 66u8
+            bark_v += 1u64
+        } else {
+            assert mat == core.MAT_FOLIAGE && sub == 0u32
+            assert r >= 40u8 && r <= 102u8 && g >= 70u8 && g <= 130u8 && b >= 26u8 && b <= 62u8
+            fol_v += 1u64
+            if cedar.positions[i].y < min_fol_y { min_fol_y = cedar.positions[i].y }
+            if ao < min_ao { min_ao = ao }
+            if ao > max_ao { max_ao = ao }
+        }
+        if bend > max_bend { max_bend = bend }
+        if flut > max_flut { max_flut = flut }
+    }
+    assert bark_v > 500u64 && fol_v > 3200u64
+    assert min_fol_y >= 0.25
+    assert min_ao >= 48u8 && min_ao <= 90u8 && max_ao >= 235u8
+    assert max_bend > 220u8 && max_flut > 240u8
+
+    assert_flora_meshlets_and_clod(cedar)
+    assert_flora_voxels(cedar, 0.35)
+
+    for s in 1u32..21u32 {
+        let c = gen_western_red_cedar(s * 29u32)
+        assert_valid_flora_mesh(c)
+        let tc = c.indices.len() / 3u64
+        assert tc >= 4500u64 && tc <= 5800u64
+        let c_min_fol_y: f32 = std.f32.INFINITY
+        for i in 0u64..c.positions.len() {
+            let (mat, _, _, _) = core.unpack_material_wind(c.material_wind[i])
+            if mat == core.MAT_FOLIAGE && c.positions[i].y < c_min_fol_y {
+                c_min_fol_y = c.positions[i].y
+            }
+        }
+        assert c_min_fol_y >= 0.25
+    }
+}
+
+test "gen_red_alder produces 5200-6800 tri +X leaning deciduous sapling with anchored flutter, CLOD, and voxels" {
+    let alder = gen_red_alder(77u32)
+    let dup = gen_red_alder(77u32)
+    assert alder.positions.len() == dup.positions.len()
+    assert alder.indices.len() == dup.indices.len()
+    assert alder.two_sided
+    assert_valid_flora_mesh(alder)
+
+    let tri_count = alder.indices.len() / 3u64
+    assert tri_count >= 5200u64 && tri_count <= 6800u64
+
+    let (box_all, _) = core.bounds_from_points(alder.positions)
+    assert box_all.max.y >= 6.4 && box_all.max.y <= 10.6
+
+    let sum_x: f32 = 0.0
+    let bark_v: u64 = 0u64
+    let leaf_v: u64 = 0u64
+    let max_bend: u8 = 0u8
+    let min_leaf_flut: u8 = 255u8
+    let max_flut: u8 = 0u8
+    for i in 0u64..alder.positions.len() {
+        sum_x += alder.positions[i].x
+        let (r, g, b, _) = core.unpack_tint_ao(alder.tint_ao[i])
+        let (mat, sub, bend, flut) = core.unpack_material_wind(alder.material_wind[i])
+        if mat == core.MAT_BARK {
+            assert sub == 0u32 && flut == 0u8
+            assert r >= 110u8 && r <= 162u8 && g >= 114u8 && g <= 158u8 && b >= 104u8 && b <= 144u8
+            bark_v += 1u64
+        } else {
+            assert mat == core.MAT_FERN && sub == 0u32
+            assert r >= 70u8 && r <= 142u8 && g >= 114u8 && g <= 180u8 && b >= 40u8 && b <= 80u8
+            leaf_v += 1u64
+            if flut < min_leaf_flut { min_leaf_flut = flut }
+        }
+        if bend > max_bend { max_bend = bend }
+        if flut > max_flut { max_flut = flut }
+    }
+    let avg_x = sum_x / alder.positions.len().to_f32()
+    assert avg_x > 0.3
+    assert bark_v > 600u64 && leaf_v > 5000u64
+    assert max_bend > 200u8 && min_leaf_flut <= 32u8 && max_flut > 220u8
+
+    assert_flora_meshlets_and_clod(alder)
+    assert_flora_voxels(alder, 0.25)
+
+    for s in 1u32..17u32 {
+        let a = gen_red_alder(s * 37u32)
+        assert_valid_flora_mesh(a)
+        let tc = a.indices.len() / 3u64
+        assert tc >= 5200u64 && tc <= 6800u64
+        let sx: f32 = 0.0
+        for i in 0u64..a.positions.len() { sx += a.positions[i].x }
+        assert (sx / a.positions.len().to_f32()) > 0.3
+    }
+}
+
+test "gen_salal_shrub produces 900-1400 tri evergreen understory bush with bark stems and dark waxy leaves" {
+    let salal = gen_salal_shrub(105u32)
+    let dup = gen_salal_shrub(105u32)
+    assert salal.positions.len() == dup.positions.len()
+    assert salal.indices.len() == dup.indices.len()
+    assert salal.two_sided
+    assert_valid_flora_mesh(salal)
+
+    let tri_count = salal.indices.len() / 3u64
+    assert tri_count >= 900u64 && tri_count <= 1400u64
+
+    let (box_all, _) = core.bounds_from_points(salal.positions)
+    assert box_all.max.y >= 0.62 && box_all.max.y <= 1.25
+    let span_x = box_all.max.x - box_all.min.x
+    assert span_x >= 0.95 && span_x <= 1.85
+
+    let bark_v: u64 = 0u64
+    let leaf_v: u64 = 0u64
+    let min_leaf_flut: u8 = 255u8
+    let max_flut: u8 = 0u8
+    for i in 0u64..salal.positions.len() {
+        let (r, g, b, _) = core.unpack_tint_ao(salal.tint_ao[i])
+        let (mat, sub, _, flut) = core.unpack_material_wind(salal.material_wind[i])
+        if mat == core.MAT_BARK {
+            assert sub == 0u32 && flut == 0u8
+            assert r >= 84u8 && r <= 110u8 && g >= 50u8 && g <= 70u8 && b >= 38u8 && b <= 56u8
+            bark_v += 1u64
+        } else {
+            assert mat == core.MAT_FERN && sub == 0u32
+            assert r >= 36u8 && r <= 82u8 && g >= 74u8 && g <= 130u8 && b >= 30u8 && b <= 62u8
+            leaf_v += 1u64
+            if flut < min_leaf_flut { min_leaf_flut = flut }
+        }
+        if flut > max_flut { max_flut = flut }
+    }
+    assert bark_v > 100u64 && leaf_v > 1200u64
+    assert min_leaf_flut <= 28u8 && max_flut >= 120u8 && max_flut <= 200u8
+
+    assert_flora_meshlets_and_clod(salal)
+
+    for s in 1u32..21u32 {
+        let sh = gen_salal_shrub(s * 43u32)
+        assert_valid_flora_mesh(sh)
+        let tc = sh.indices.len() / 3u64
+        assert tc >= 900u64 && tc <= 1400u64
+    }
+}
+
+test "gen_river_boulders produces 600-950 tri dark weathered stream cobbles with crown-hugging moss and CLOD" {
+    let boulders = gen_river_boulders(211u32)
+    let dup = gen_river_boulders(211u32)
+    assert boulders.positions.len() == dup.positions.len()
+    assert boulders.indices.len() == dup.indices.len()
+    assert !boulders.two_sided
+    assert_valid_flora_mesh(boulders)
+
+    let tri_count = boulders.indices.len() / 3u64
+    assert tri_count >= 600u64 && tri_count <= 950u64
+
+    let (box_all, _) = core.bounds_from_points(boulders.positions)
+    assert box_all.min.y <= -0.08
+
+    let rock_v: u64 = 0u64
+    let moss_v: u64 = 0u64
+    let moss_up: u64 = 0u64
+    let min_rock_r: u8 = 255u8
+    let max_rock_r: u8 = 0u8
+    for i in 0u64..boulders.positions.len() {
+        let (r, _, _, _) = core.unpack_tint_ao(boulders.tint_ao[i])
+        let (mat, sub, bend, flut) = core.unpack_material_wind(boulders.material_wind[i])
+        assert sub == 0u32 && bend == 0u8 && flut == 0u8
+        if mat == core.MAT_ROCK {
+            rock_v += 1u64
+            if r < min_rock_r { min_rock_r = r }
+            if r > max_rock_r { max_rock_r = r }
+        } else {
+            assert mat == core.MAT_MOSS
+            moss_v += 1u64
+            if boulders.normals[i].y > 0.0 {
+                moss_up += 1u64
+            }
+        }
+    }
+    assert rock_v >= 280u64 && moss_v >= 50u64
+    assert moss_up == moss_v
+    assert min_rock_r >= 34u8 && min_rock_r <= 54u8 && max_rock_r >= 60u8 && max_rock_r <= 82u8
+
+    assert_flora_meshlets_and_clod(boulders)
+
+    for s in 1u32..21u32 {
+        let rb = gen_river_boulders(s * 53u32)
+        assert_valid_flora_mesh(rb)
+        let tc = rb.indices.len() / 3u64
+        assert tc >= 600u64 && tc <= 950u64
+        for i in 0u64..rb.positions.len() {
+            let (mat, _, _, _) = core.unpack_material_wind(rb.material_wind[i])
+            if mat == core.MAT_MOSS {
+                assert rb.normals[i].y > 0.0
+            }
+        }
+    }
+}
+
+test "gen_chanterelles produces 700-1000 tri smooth rolled-lip golden funnel cluster with MAT_BARK sub=1 and CLOD" {
+    let ch = gen_chanterelles(307u32)
+    let dup = gen_chanterelles(307u32)
+    assert ch.positions.len() == dup.positions.len()
+    assert ch.indices.len() == dup.indices.len()
+    assert !ch.two_sided
+    assert_valid_flora_mesh(ch)
+
+    let tri_count = ch.indices.len() / 3u64
+    assert tri_count >= 700u64 && tri_count <= 1000u64
+
+    let (box_all, _) = core.bounds_from_points(ch.positions)
+    assert box_all.min.y <= -0.03
+    assert box_all.max.y >= 0.14 && box_all.max.y <= 0.28
+    let span_x = box_all.max.x - box_all.min.x
+    assert span_x >= 0.12 && span_x <= 0.42
+
+    let min_ao: u8 = 255u8
+    let max_ao: u8 = 0u8
+    for i in 0u64..ch.positions.len() {
+        let (r, g, b, ao) = core.unpack_tint_ao(ch.tint_ao[i])
+        let (mat, sub, bend, flut) = core.unpack_material_wind(ch.material_wind[i])
+        assert mat == core.MAT_BARK && sub == 1u32
+        assert bend == 0u8 && flut == 0u8
+        assert r >= 146u8 && r <= 224u8 && g >= 94u8 && g <= 160u8 && b >= 34u8 && b <= 66u8
+        if ao < min_ao { min_ao = ao }
+        if ao > max_ao { max_ao = ao }
+    }
+    assert min_ao >= 68u8 && min_ao <= 95u8 && max_ao == 255u8
+
+    assert_flora_meshlets_and_clod(ch)
+
+    for s in 1u32..21u32 {
+        let m = gen_chanterelles(s * 61u32)
+        assert_valid_flora_mesh(m)
+        let tc = m.indices.len() / 3u64
+        assert tc >= 700u64 && tc <= 1000u64
+    }
+}

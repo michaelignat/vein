@@ -13,6 +13,11 @@ pub const GPU_ASSET_HERO_BLUE_SPRUCE: u32 = 12u32
 pub const GPU_ASSET_MOSSY_STUMP: u32 = 13u32
 pub const GPU_ASSET_NURSE_LOG: u32 = 14u32
 pub const GPU_ASSET_CREEK_WATER: u32 = 15u32
+pub const GPU_ASSET_WESTERN_RED_CEDAR: u32 = 16u32
+pub const GPU_ASSET_RED_ALDER: u32 = 17u32
+pub const GPU_ASSET_SALAL_SHRUB: u32 = 18u32
+pub const GPU_ASSET_RIVER_BOULDERS: u32 = 19u32
+pub const GPU_ASSET_CHANTERELLES: u32 = 20u32
 const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
 // Matches Metal 3 Apple9 2D indirect mesh grid safe capacity: floor(1048575 / 1024) * 1024,
 // well within Vulkan 1.3's 4,194,304 minimum.
@@ -645,6 +650,55 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
         mut clusters, mut vertices, mut triangles,
     )
 
+    // 16..20: M17 PNW Biodiversity & Flora (Western Red Cedar + voxels, Red Alder + voxels,
+    // Salal understory shrub, water-worn River Boulders, Golden Chanterelles).
+    let cedar_raw = geom.gen_western_red_cedar(171u32)
+    let cedar_tris = cedar_raw.indices.len() / 3u64
+    let cedar_vox = geom.voxelize_mesh_to_bricks(cedar_raw, 0.65)
+    let cedar_dag = geom.clod_build(cedar_raw, 5u32)
+    let range_cedar = append_mesh_buffers(
+        GPU_ASSET_WESTERN_RED_CEDAR, core.MAT_FOLIAGE, cedar_tris,
+        cedar_dag.clusters, cedar_dag.vertices, cedar_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let alder_raw = geom.gen_red_alder(203u32)
+    let alder_tris = alder_raw.indices.len() / 3u64
+    let alder_vox = geom.voxelize_mesh_to_bricks(alder_raw, 0.65)
+    let alder_dag = geom.clod_build(alder_raw, 5u32)
+    let range_alder = append_mesh_buffers(
+        GPU_ASSET_RED_ALDER, core.MAT_FERN, alder_tris,
+        alder_dag.clusters, alder_dag.vertices, alder_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let salal_raw = geom.gen_salal_shrub(311u32)
+    let salal_tris = salal_raw.indices.len() / 3u64
+    let salal_dag = geom.clod_build(salal_raw, 4u32)
+    let range_salal = append_mesh_buffers(
+        GPU_ASSET_SALAL_SHRUB, core.MAT_FERN, salal_tris,
+        salal_dag.clusters, salal_dag.vertices, salal_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let river_boulders_raw = geom.gen_river_boulders(419u32)
+    let river_boulders_tris = river_boulders_raw.indices.len() / 3u64
+    let river_boulders_dag = geom.clod_build(river_boulders_raw, 4u32)
+    let range_river_boulders = append_mesh_buffers(
+        GPU_ASSET_RIVER_BOULDERS, core.MAT_ROCK, river_boulders_tris,
+        river_boulders_dag.clusters, river_boulders_dag.vertices, river_boulders_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
+    let chanterelles_raw = geom.gen_chanterelles(521u32)
+    let chanterelles_tris = chanterelles_raw.indices.len() / 3u64
+    let chanterelles_dag = geom.clod_build(chanterelles_raw, 3u32)
+    let range_chanterelles = append_mesh_buffers(
+        GPU_ASSET_CHANTERELLES, core.MAT_BARK, chanterelles_tris,
+        chanterelles_dag.clusters, chanterelles_dag.vertices, chanterelles_dag.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
     let groundcover_species: Vec<NativeGroundcoverSpecies> = [
         NativeGroundcoverSpecies {
             asset_id: range_gc_grass.asset_id,
@@ -679,12 +733,12 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     ]
 
     let est_static: u64 = match preset {
-        .Clearing => 200u64
-        .Dense => 2700u64
+        .Clearing => 240u64
+        .Dense => 2850u64
         .Aerial => 4800u64
     }
     let instances: Vec<NativeInstanceGpu> = Vec.with_capacity(est_static)
-    let work_items: Vec<NativeCullWorkItem> = Vec.with_capacity(est_static * 105u64)
+    let work_items: Vec<NativeCullWorkItem> = Vec.with_capacity(est_static * 220u64)
     let tree_voxels: Vec<TreeVoxelPlacement> = Vec.with_capacity(256u64)
     let total_raw_triangles: u64 = 0u64
 
@@ -754,7 +808,37 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 maybe_push_tree_voxel(mut tree_voxels, 3u32, pos, yaw, sxz, eye)
             }
 
-            // 116 surrounding Douglas Firs & Blue Spruces across the 150m x 150m hillside.
+            // 2 flanking Western Red Cedars framing the clearing with drooping lace boughs.
+            let cedar_coords: [(f32, f32, f32, f32, f32); 2] = [
+                (-9.2, -15.6, 1.05, 1.05, 1.08),
+                (8.8, -18.8, 4.15, 1.02, 1.10),
+            ]
+            for i in 0u64..2u64 {
+                let (x, z, yaw, sxz, sy) = cedar_coords[i]
+                let pos = place_on_terrain(
+                    range_cedar, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 160u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 4u32, pos, yaw, sxz, eye)
+            }
+
+            // 4 graceful creek-bank leaning Red Alder saplings arching over the stream.
+            let alder_coords: [(f32, f32, f32, f32, f32); 4] = [
+                (3.75, -6.8, 2.85, 0.90, 0.94),
+                (-0.55, -13.2, 0.25, 0.96, 1.02),
+                (1.55, -17.6, 3.35, 1.04, 1.08),
+                (-2.45, -22.8, 0.35, 1.08, 1.14),
+            ]
+            for i in 0u64..4u64 {
+                let (x, z, yaw, sxz, sy) = alder_coords[i]
+                let pos = place_on_terrain(
+                    range_alder, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.10, 180u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 5u32, pos, yaw, sxz, eye)
+            }
+
+            // 116 surrounding Douglas Firs, Blue Spruces & Western Red Cedars (25%) across the 150m x 150m hillside.
             let placed_trees: u32 = 0u32
             let attempt: u32 = 0u32
             while placed_trees < 116u32 && attempt < 800u32 {
@@ -786,9 +870,14 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 let yaw = core.hash_to_f32_01(h2) * std.f32.TAU
                 let sxz = 0.88 + core.hash_to_f32_01(h0 ^ 0x517Cu32) * 0.34
                 let sy = 0.90 + core.hash_to_f32_01(h1 ^ 0xA5A5u32) * 0.40
-                let is_spruce = (h2 & 7u32) >= 5u32
-                let range = if is_spruce { range_spruce } else { range_fir }
-                let sp_id = if is_spruce { 2u32 } else { 1u32 }
+                let sp_bucket = h2 & 7u32
+                let (range, sp_id): (PackedAssetRange, u32) = if sp_bucket >= 6u32 {
+                    (range_cedar, 4u32)
+                } else if sp_bucket >= 4u32 {
+                    (range_spruce, 2u32)
+                } else {
+                    (range_fir, 1u32)
+                }
                 let pos = place_on_terrain(
                     range, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h0,
                     mut instances, mut work_items, mut total_raw_triangles,
@@ -861,6 +950,59 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                     mut instances, mut work_items, mut total_raw_triangles,
                 )
             }
+            // 8 Salal understory shrubs tucked along the creek banks, boulders, and cedar bases.
+            let salal_coords: [(f32, f32, f32, f32); 8] = [
+                (-0.35, -5.4, 0.55, 1.02),
+                (3.45, -10.8, 2.10, 1.08),
+                (-6.4, -12.6, 3.85, 1.12),
+                (3.9, -13.8, 1.30, 0.98),
+                (-2.3, -15.8, 4.95, 1.06),
+                (-8.4, -14.2, 0.25, 1.16),
+                (8.0, -16.8, 2.80, 1.14),
+                (1.45, -22.4, 5.40, 1.04),
+            ]
+            for i in 0u64..8u64 {
+                let (x, z, yaw, s) = salal_coords[i]
+                let _ = place_on_terrain(
+                    range_salal, terrain_field, terrain_meta, x, z, yaw, s, s * 0.98, -0.04, 640u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
+            // 10 water-worn River Boulder clusters hugging both shorelines of the winding creek.
+            let river_boulders: [(f32, f32, f32, f32); 10] = [
+                (0.65, -1.6, 0.45, 0.96),
+                (2.68, -3.8, 1.95, 1.04),
+                (0.42, -6.8, 3.40, 1.08),
+                (2.48, -9.4, 5.10, 0.98),
+                (0.82, -11.4, 1.15, 1.12),
+                (1.66, -13.8, 2.75, 1.02),
+                (-1.38, -16.0, 4.30, 1.10),
+                (0.74, -18.2, 0.85, 0.94),
+                (-1.24, -21.2, 3.90, 1.14),
+                (0.55, -24.6, 2.20, 1.06),
+            ]
+            for i in 0u64..10u64 {
+                let (x, z, yaw, s) = river_boulders[i]
+                let _ = place_on_terrain(
+                    range_river_boulders, terrain_field, terrain_meta, x, z, yaw, s, s * 0.94, -0.18, 660u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
+            // 5 Golden Chanterelle mushroom clusters tucked beside the foreground logs & stumps.
+            let chanterelles: [(f32, f32, f32, f32); 5] = [
+                (-1.25, -10.55, 0.70, 1.08),
+                (-2.75, -11.95, 2.45, 1.02),
+                (2.35, -14.55, 4.10, 1.12),
+                (-6.25, -14.35, 1.55, 1.06),
+                (2.55, -8.15, 5.20, 1.04),
+            ]
+            for i in 0u64..5u64 {
+                let (x, z, yaw, s) = chanterelles[i]
+                let _ = place_on_terrain(
+                    range_chanterelles, terrain_field, terrain_meta, x, z, yaw, s, s, -0.01, 680u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+            }
             // Extra woodland floor scatter (8 boulders, 2 logs, 16 ferns, 4 stumps, 3 nurse logs).
             scatter_floor_props(
                 terrain_field, terrain_meta,
@@ -900,20 +1042,77 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 )
                 maybe_push_tree_voxel(mut tree_voxels, 3u32, pos, yaw, sxz, eye)
             }
+            // 2 trail-flanking Western Red Cedars framing the dense forest corridor.
+            let dense_cedar_coords: [(f32, f32, f32, f32, f32); 2] = [
+                (-7.8, -14.2, 0.95, 1.04, 1.08),
+                (7.6, -15.0, 4.05, 1.02, 1.10),
+            ]
+            for i in 0u64..2u64 {
+                let (x, z, yaw, sxz, sy) = dense_cedar_coords[i]
+                let pos = place_on_terrain(
+                    range_cedar, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, 260u32 + i.to_u32(),
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 4u32, pos, yaw, sxz, eye)
+            }
 
-            // ~2,400 dense conifers across 320m x 320m hillside (uniformly stratified 50x50 jittered grid).
+            // ~2,400 dense conifers (50% Douglas Fir, 25% Blue Spruce, 25% Western Red Cedar) across 320m x 320m hillside.
             scatter_conifer_grid(
                 terrain_field, terrain_meta,
                 origin_x + 4.0, origin_z + 4.0, patch_size - 8.0,
                 50u32, 0.965, eye.x, eye.z, 9.0, 5.5, -24.0, 0.70, 0xDE15_E001u32,
-                eye, range_fir, range_spruce,
+                eye, range_fir, range_spruce, range_cedar,
                 mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
             )
+            // ~36 deciduous Red Alders scattered across forest gaps (clear of camera eye and central trail corridor).
+            let placed_alders: u32 = 0u32
+            let alder_attempt: u32 = 0u32
+            while placed_alders < 36u32 && alder_attempt < 288u32 {
+                let h0 = core.hash_u32(0xDE15_A001u32 ^ alder_attempt.wrapping_mul(374761393u32))
+                let h1 = core.hash_u32(h0 ^ 0x9E37_79B9u32)
+                let x = -90.0 + core.hash_to_f32_01(h0) * 180.0
+                let z = -140.0 + core.hash_to_f32_01(h1) * 180.0
+                alder_attempt += 1u32
+                let dx = x - eye.x
+                let dz = z - eye.z
+                if dx * dx + dz * dz < 9.0 * 9.0 {
+                    continue
+                }
+                if z <= eye.z && z >= -24.0 && std.f32.abs(x - eye.x) < 5.0 {
+                    continue
+                }
+                let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
+                if n.y < 0.72 {
+                    continue
+                }
+                let yaw = core.hash_to_f32_01(h0 ^ 0x2468u32) * std.f32.TAU
+                let sxz = 0.88 + core.hash_to_f32_01(h1 ^ 0x1357u32) * 0.28
+                let sy = sxz * (0.94 + core.hash_to_f32_01(h0 ^ 0x9ABCu32) * 0.14)
+                let pos = place_on_terrain(
+                    range_alder, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.10, h0,
+                    mut instances, mut work_items, mut total_raw_triangles,
+                )
+                maybe_push_tree_voxel(mut tree_voxels, 5u32, pos, yaw, sxz, eye)
+                placed_alders += 1u32
+            }
             scatter_floor_props(
                 terrain_field, terrain_meta,
                 -90.0, -140.0, 180.0,
                 48u32, 16u32, 120u32, 24u32, 14u32, 0xDE15_7000u32, 0.0,
                 range_boulder, range_log, range_fern, range_stump, range_nurse_log,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            // ~64 Salal understory shrubs and ~24 Golden Chanterelle clusters on the dense forest floor.
+            scatter_prop_kind(
+                terrain_field, terrain_meta, -90.0, -140.0, 180.0,
+                64u32, 0xDE15_C000u32, 668265263u32, 0xB529_7A4Du32, 0x3141u32, 0x5926u32,
+                0.86, 0.36, 0.96, -0.04, 0.0, range_salal,
+                mut instances, mut work_items, mut total_raw_triangles,
+            )
+            scatter_prop_kind(
+                terrain_field, terrain_meta, -90.0, -140.0, 180.0,
+                24u32, 0xDE15_D000u32, 2246822519u32, 0x68E3_1DA4u32, 0x2718u32, 0x2818u32,
+                0.90, 0.32, 1.0, -0.01, 0.0, range_chanterelles,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
         }
@@ -936,12 +1135,12 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 maybe_push_tree_voxel(mut tree_voxels, h_sp, pos, yaw, sxz, eye)
             }
 
-            // ~4,500 conifers across 480m x 480m alpine valley (uniformly stratified 68x68 jittered grid).
+            // ~3,750 conifers (50% Douglas Fir, 25% Blue Spruce, 25% Western Red Cedar) across 480m x 480m alpine valley.
             scatter_conifer_grid(
                 terrain_field, terrain_meta,
                 origin_x + 6.0, origin_z + 6.0, patch_size - 12.0,
-                68u32, 0.975, eye.x, eye.z, 6.0, 0.0, 0.0, 0.66, 0xAE12_F001u32,
-                eye, range_fir, range_spruce,
+                62u32, 0.975, eye.x, eye.z, 6.0, 0.0, 0.0, 0.66, 0xAE12_F001u32,
+                eye, range_fir, range_spruce, range_cedar,
                 mut instances, mut work_items, mut tree_voxels, mut total_raw_triangles,
             )
             scatter_floor_props(
@@ -974,11 +1173,15 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             try_emit_tree_voxels(fir_vox, tv, mut voxel_bricks, mut voxel_attrs)
         } else if tv.species == 2u32 {
             try_emit_tree_voxels(spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
-        } else {
+        } else if tv.species == 3u32 {
             try_emit_tree_voxels(hero_spruce_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        } else if tv.species == 4u32 {
+            try_emit_tree_voxels(cedar_vox, tv, mut voxel_bricks, mut voxel_attrs)
+        } else {
+            try_emit_tree_voxels(alder_vox, tv, mut voxel_bricks, mut voxel_attrs)
         }
         if !emitted {
-            break
+            continue
         }
     }
 
@@ -1021,6 +1224,7 @@ priv fn scatter_conifer_grid(
     eye: core.Vec3,
     range_fir: PackedAssetRange,
     range_spruce: PackedAssetRange,
+    range_cedar: PackedAssetRange,
     mut instances: Vec<NativeInstanceGpu>,
     mut work_items: Vec<NativeCullWorkItem>,
     mut tree_voxels: Vec<TreeVoxelPlacement>,
@@ -1059,9 +1263,14 @@ priv fn scatter_conifer_grid(
             let yaw = core.hash_to_f32_01(h2) * std.f32.TAU
             let sxz = 0.84 + core.hash_to_f32_01(h0 ^ 0x517Cu32) * 0.42
             let sy = 0.86 + core.hash_to_f32_01(h1 ^ 0xA5A5u32) * 0.48
-            let is_spruce = (h2 & 7u32) >= 5u32
-            let range = if is_spruce { range_spruce } else { range_fir }
-            let sp_id = if is_spruce { 2u32 } else { 1u32 }
+            let sp_bucket = h2 & 7u32
+            let (range, sp_id): (PackedAssetRange, u32) = if sp_bucket >= 6u32 {
+                (range_cedar, 4u32)
+            } else if sp_bucket >= 4u32 {
+                (range_spruce, 2u32)
+            } else {
+                (range_fir, 1u32)
+            }
             let pos = place_on_terrain(
                 range, terrain_field, terrain_meta, x, z, yaw, sxz, sy, -0.22, h0,
                 mut instances, mut work_items, mut total_raw_triangles,
@@ -1118,6 +1327,10 @@ priv fn scatter_prop_kind(
         if creek_exclude_margin > 0.0
             && std.f32.abs(x - geom.creek_center_x(z)) < geom.creek_half_width(z) + creek_exclude_margin
         {
+            continue
+        }
+        let n = geom.terrain_normal(x, z, GPU_FOREST_TERRAIN_SEED)
+        if n.y < 0.78 {
             continue
         }
         let yaw = core.hash_to_f32_01(h0 ^ xor_yaw) * std.f32.TAU

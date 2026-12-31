@@ -5,36 +5,36 @@ namespace geom
 
 @inline(always)
 @overflow(wrap)
-priv fn asset_mix_seed(seed: u32, salt: u32) -> u32 {
+pub fn asset_mix_seed(seed: u32, salt: u32) -> u32 {
     core.hash_u32(seed ^ (salt * 0x9E37_79B9u32 + 0x7F4A_7C15u32))
 }
 
 @inline(always)
-priv fn asset_rand01(seed: u32, salt: u32) -> f32 {
+pub fn asset_rand01(seed: u32, salt: u32) -> f32 {
     core.hash_to_f32_01(asset_mix_seed(seed, salt))
 }
 
 @inline(always)
-priv fn asset_rand_range(seed: u32, salt: u32, lo: f32, hi: f32) -> f32 {
+pub fn asset_rand_range(seed: u32, salt: u32, lo: f32, hi: f32) -> f32 {
     std.f32.lerp(lo, hi, asset_rand01(seed, salt))
 }
 
 @inline(always)
-priv fn asset_f32_to_u8(v: f32) -> u8 {
+pub fn asset_f32_to_u8(v: f32) -> u8 {
     std.f32.round(std.f32.clamp(v, 0.0, 255.0)).to_u32().to_u8()
 }
 
 @inline(always)
-priv fn asset_frac_to_u8(t: f32) -> u8 {
+pub fn asset_frac_to_u8(t: f32) -> u8 {
     std.f32.round(std.f32.clamp(t, 0.0, 1.0) * 255.0).to_u32().to_u8()
 }
 
 @inline(always)
-priv fn pack_scaled_tint(r: f32, g: f32, b: f32, sr: f32, sg: f32, sb: f32, ao: f32) -> u32 {
+pub fn pack_scaled_tint(r: f32, g: f32, b: f32, sr: f32, sg: f32, sb: f32, ao: f32) -> u32 {
     core.pack_tint_ao(asset_f32_to_u8(r * sr), asset_f32_to_u8(g * sg), asset_f32_to_u8(b * sb), asset_frac_to_u8(ao))
 }
 
-priv fn raw_mesh_new(v_cap: u64, i_cap: u64, two_sided: bool) -> RawMesh {
+pub fn raw_mesh_new(v_cap: u64, i_cap: u64, two_sided: bool) -> RawMesh {
     RawMesh {
         positions: Vec.with_capacity(v_cap),
         normals: Vec.with_capacity(v_cap),
@@ -46,7 +46,7 @@ priv fn raw_mesh_new(v_cap: u64, i_cap: u64, two_sided: bool) -> RawMesh {
 }
 
 @inline(always)
-priv fn push_vert(mut out: RawMesh, p: core.Vec3, n: core.Vec3, tint: u32, mw: u32) {
+pub fn push_vert(mut out: RawMesh, p: core.Vec3, n: core.Vec3, tint: u32, mw: u32) {
     out.positions.push(p)
     out.normals.push(n)
     out.tint_ao.push(tint)
@@ -54,14 +54,14 @@ priv fn push_vert(mut out: RawMesh, p: core.Vec3, n: core.Vec3, tint: u32, mw: u
 }
 
 @inline(always)
-priv fn push_tri(mut out: RawMesh, a: u32, b: u32, c: u32) {
+pub fn push_tri(mut out: RawMesh, a: u32, b: u32, c: u32) {
     out.indices.push(a)
     out.indices.push(b)
     out.indices.push(c)
 }
 
 /// Builds an orthonormal right-handed frame `(right, up_f, fwd)` where `right x up_f == fwd`.
-priv fn frame_from_forward(fwd_raw: core.Vec3) -> (core.Vec3, core.Vec3, core.Vec3) {
+pub fn frame_from_forward(fwd_raw: core.Vec3) -> (core.Vec3, core.Vec3, core.Vec3) {
     let fwd = safe_normalize_up(fwd_raw)
     let ref_up = if std.f32.abs(fwd.y) < 0.96 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
     let right = core.vec3_normalize(core.vec3_cross(ref_up, fwd))
@@ -70,7 +70,7 @@ priv fn frame_from_forward(fwd_raw: core.Vec3) -> (core.Vec3, core.Vec3, core.Ve
 }
 
 /// Builds an orthonormal right-handed frame `(right, up, fwd)` rolled by `roll_rad` around `fwd`.
-priv fn rolled_frame(fwd_raw: core.Vec3, roll_rad: f32) -> (core.Vec3, core.Vec3, core.Vec3) {
+pub fn rolled_frame(fwd_raw: core.Vec3, roll_rad: f32) -> (core.Vec3, core.Vec3, core.Vec3) {
     let (right0, up0, fwd) = frame_from_forward(fwd_raw)
     let (sr, cr) = std.f32.sin_cos(roll_rad)
     let right = core.vec3_add(core.vec3_scale(right0, cr), core.vec3_scale(up0, sr))
@@ -80,7 +80,7 @@ priv fn rolled_frame(fwd_raw: core.Vec3, roll_rad: f32) -> (core.Vec3, core.Vec3
 
 /// Accumulates area-weighted triangle face normals over `[vert_start..vert_end)` from
 /// indices `[idx_start..idx_end)` and normalizes each vertex normal in place.
-priv fn recompute_smooth_normals(
+pub fn recompute_smooth_normals(
     mut out: RawMesh,
     vert_start: u64,
     vert_end: u64,
@@ -110,7 +110,7 @@ priv fn recompute_smooth_normals(
 }
 
 /// Evaluates curved conifer trunk centerline at normalized height `h_frac` in [0, 1].
-priv fn trunk_centerline(h_frac: f32, total_h: f32, lean_x: f32, lean_z: f32, sway_x: f32, sway_z: f32) -> core.Vec3 {
+pub fn trunk_centerline(h_frac: f32, total_h: f32, lean_x: f32, lean_z: f32, sway_x: f32, sway_z: f32) -> core.Vec3 {
     let curve = h_frac * h_frac
     let wave = std.f32.sin(h_frac * std.f32.PI)
     core.vec3(lean_x * curve + sway_x * wave, h_frac * total_h, lean_z * curve + sway_z * wave)
@@ -126,7 +126,7 @@ priv fn emit_tri_ring(mut out: RawMesh, center: core.Vec3, r_axis: core.Vec3, u_
 }
 
 /// Emits a 3-sided tapered woody branch (2 segments when `two_seg`, 1 segment shoot otherwise) with outward CCW winding.
-priv fn emit_woody_limb(
+pub fn emit_woody_limb(
     mut out: RawMesh,
     base_pos: core.Vec3,
     mid_pos: core.Vec3,
@@ -178,7 +178,7 @@ priv fn emit_woody_limb(
 
 /// Emits a continuous 3-segment, 4-station tapered woody bough (`p0 -> p1 -> p2 -> p3`)
 /// with radii `r0 -> r1 -> r2 -> tip`, outward CCW winding, and zero pinch discontinuity.
-priv fn emit_tapered_bough_3seg(
+pub fn emit_tapered_bough_3seg(
     mut out: RawMesh,
     p0: core.Vec3,
     p1: core.Vec3,
@@ -235,7 +235,7 @@ priv fn emit_tapered_bough_3seg(
 /// Emits an 8-triangle (8-vertex) 3D folded V-shaped needle-cluster spray with roll around its
 /// forward axis, two sculpted longitudinal stations (mid-droop + outer taper), tip upsweep, and
 /// angled wing normals so dense overlapping boughs show lush 3D volume and pack tightly into meshlets.
-priv fn emit_folded_spray(
+pub fn emit_folded_spray(
     mut out: RawMesh,
     origin: core.Vec3,
     fwd_raw: core.Vec3,
@@ -316,7 +316,7 @@ priv fn emit_folded_spray(
 }
 
 /// Shared furrowed, root-flared conifer trunk generator (10 radial segments x 8 height rings + top cap).
-priv fn emit_conifer_trunk(
+pub fn emit_conifer_trunk(
     mut out: RawMesh,
     seed: u32,
     total_h: f32,
@@ -409,7 +409,7 @@ priv fn emit_conifer_trunk(
 
 /// Rotates a horizontal radial direction around +Y by `yaw_rad` and adds vertical `pitch_y`.
 @inline(always)
-priv fn spray_dir_from_branch(rad_dir: core.Vec3, yaw_rad: f32, pitch_y: f32) -> core.Vec3 {
+pub fn spray_dir_from_branch(rad_dir: core.Vec3, yaw_rad: f32, pitch_y: f32) -> core.Vec3 {
     let (sy, cy) = std.f32.sin_cos(yaw_rad)
     core.vec3_normalize(core.vec3(rad_dir.x * cy - rad_dir.z * sy, pitch_y, rad_dir.x * sy + rad_dir.z * cy))
 }
@@ -2649,7 +2649,7 @@ priv fn emit_hero_conifer_trunk(
 
 /// Evaluates a point along a 3-segment piecewise-linear catenary bough `p0 -> p1 -> p2 -> p3`.
 @inline(always)
-priv fn bough_spline_point(p0: core.Vec3, p1: core.Vec3, p2: core.Vec3, p3: core.Vec3, u: f32) -> core.Vec3 {
+pub fn bough_spline_point(p0: core.Vec3, p1: core.Vec3, p2: core.Vec3, p3: core.Vec3, u: f32) -> core.Vec3 {
     let cu = std.f32.clamp(u, 0.0, 1.0)
     if cu < 0.36 {
         let t = cu / 0.36
@@ -3145,7 +3145,7 @@ pub fn gen_hero_spruce_tree(seed: u32) -> RawMesh {
 
 /// Emits a sculpted bumpy woodland moss pillow nestled inside a stump root crevice
 /// (8 radial segs x 3 rings + apex = 40 tris, `MAT_MOSS`, `sub = 0`, zero wind, outward CCW).
-priv fn emit_stump_moss_cushion(
+pub fn emit_stump_moss_cushion(
     mut out: RawMesh,
     seed: u32,
     salt: u32,

@@ -49,6 +49,7 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                         || aid == GPU_ASSET_DOUGLAS_FIR
                         || aid == GPU_ASSET_BLUE_SPRUCE
                         || aid == GPU_ASSET_HERO_BLUE_SPRUCE
+                        || aid == GPU_ASSET_WESTERN_RED_CEDAR
                     if is_conifer {
                         let dx = inst.pos_x - dense_eye.x
                         let dz = inst.pos_z - dense_eye.z
@@ -67,6 +68,7 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 assert forest.voxel_bricks.len() == 0u64
                 assert forest.voxel_attrs.len() == 0u64
                 assert forest.work_items.len() > 262144u64
+                assert forest.work_items.len() <= 920000u64
                 assert forest.work_items.len() <= GPU_FOREST_MAX_VISIBLE_CLUSTERS
                 assert max_vis.to_u64() == forest.work_items.len()
             }
@@ -93,11 +95,16 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
             }
         }
 
-        // Verify M11 Hero Blue Spruce, Mossy Stump, and Nurse Log are placed in every preset.
+        // Verify M11 Hero Blue Spruce, Mossy Stump, Nurse Log, and M17 PNW Biodiversity flora counts.
         let hero_fir_cnt: u32 = 0u32
         let hero_spruce_cnt: u32 = 0u32
         let stump_cnt: u32 = 0u32
         let nurse_log_cnt: u32 = 0u32
+        let cedar_cnt: u32 = 0u32
+        let alder_cnt: u32 = 0u32
+        let salal_cnt: u32 = 0u32
+        let river_boulder_cnt: u32 = 0u32
+        let chanterelle_cnt: u32 = 0u32
         for i in 0u64..forest.instances.len() {
             let aid = forest.instances[i].asset_id
             if aid == GPU_ASSET_HERO_DOUGLAS_FIR {
@@ -108,12 +115,40 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
                 stump_cnt += 1u32
             } else if aid == GPU_ASSET_NURSE_LOG {
                 nurse_log_cnt += 1u32
+            } else if aid == GPU_ASSET_WESTERN_RED_CEDAR {
+                cedar_cnt += 1u32
+            } else if aid == GPU_ASSET_RED_ALDER {
+                alder_cnt += 1u32
+            } else if aid == GPU_ASSET_SALAL_SHRUB {
+                salal_cnt += 1u32
+            } else if aid == GPU_ASSET_RIVER_BOULDERS {
+                river_boulder_cnt += 1u32
+            } else if aid == GPU_ASSET_CHANTERELLES {
+                chanterelle_cnt += 1u32
             }
         }
         assert hero_fir_cnt >= 4u32
         assert hero_spruce_cnt >= 4u32
         assert stump_cnt >= 5u32
         assert nurse_log_cnt >= 5u32
+        match preset {
+            .Clearing => {
+                assert cedar_cnt >= 2u32
+                assert alder_cnt == 4u32
+                assert salal_cnt == 8u32
+                assert river_boulder_cnt == 10u32
+                assert chanterelle_cnt == 5u32
+            }
+            .Dense => {
+                assert cedar_cnt >= 100u32
+                assert alder_cnt >= 20u32
+                assert salal_cnt == 64u32
+                assert chanterelle_cnt == 24u32
+            }
+            .Aerial => {
+                assert cedar_cnt >= 500u32
+            }
+        }
 
         // Every work item points to a valid static instance and valid cluster.
         for i in 0u64..forest.work_items.len() {
@@ -283,32 +318,39 @@ test "emit_transformed_voxels rotates sub-voxels, brick origin, and normals accu
     assert core.vec3_dot(got_nb, core.vec3(0.0, 0.0, -1.0)) > 0.99
     assert core.vec3_dot(got_na, core.vec3(-1.0, 0.0, 0.0)) > 0.99
 
-    // Also verify real Hero Blue Spruce 4^3 voxel bricks transform cleanly across all 4 90-deg turns.
-    let spruce_vox = geom.voxelize_mesh_to_bricks(geom.gen_hero_spruce_tree(77u32), 0.65)
-    assert spruce_vox.bricks.len() > 0u64 && spruce_vox.attrs.len() > 0u64
-    for q in 0u32..4u32 {
-        let out_b: Vec<NativeVoxelBrickHeader> = []
-        let out_a: Vec<u64> = []
-        emit_transformed_voxels(
-            spruce_vox,
-            TreeVoxelPlacement {
-                species: 3u32,
-                pos: core.vec3(-14.6, 2.0, -16.8),
-                yaw_rad: q.to_f32() * std.f32.HALF_PI,
-                scale_xz: 1.04,
-                dist_key: 0u32,
-            },
-            mut out_b,
-            mut out_a,
-        )
-        assert out_b.len() == spruce_vox.bricks.len()
-        assert out_a.len() == spruce_vox.attrs.len()
-        for bi in 0u64..out_b.len() {
-            let b = out_b[bi]
-            let occ = std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi)
-            assert occ > 0u32
-            assert b.voxel_size > 0.0
-            assert b.attribute_offset.to_u64() + occ.to_u64() <= out_a.len()
+    // Also verify real Hero Blue Spruce, Western Red Cedar, and Red Alder 4^3 voxel bricks transform cleanly across all 4 90-deg turns.
+    let vox_checks: [(geom.CookedVoxels, u32, core.Vec3); 3] = [
+        (geom.voxelize_mesh_to_bricks(geom.gen_hero_spruce_tree(77u32), 0.65), 3u32, core.vec3(-14.6, 2.0, -16.8)),
+        (geom.voxelize_mesh_to_bricks(geom.gen_western_red_cedar(171u32), 0.65), 4u32, core.vec3(-9.2, 2.0, -15.6)),
+        (geom.voxelize_mesh_to_bricks(geom.gen_red_alder(203u32), 0.65), 5u32, core.vec3(2.95, 2.0, -6.2)),
+    ]
+    for vc in 0u64..3u64 {
+        let (tree_vox, sp_id, tree_pos) = vox_checks[vc]
+        assert tree_vox.bricks.len() > 0u64 && tree_vox.attrs.len() > 0u64
+        for q in 0u32..4u32 {
+            let out_b: Vec<NativeVoxelBrickHeader> = []
+            let out_a: Vec<u64> = []
+            emit_transformed_voxels(
+                tree_vox,
+                TreeVoxelPlacement {
+                    species: sp_id,
+                    pos: tree_pos,
+                    yaw_rad: q.to_f32() * std.f32.HALF_PI,
+                    scale_xz: 1.04,
+                    dist_key: 0u32,
+                },
+                mut out_b,
+                mut out_a,
+            )
+            assert out_b.len() == tree_vox.bricks.len()
+            assert out_a.len() == tree_vox.attrs.len()
+            for bi in 0u64..out_b.len() {
+                let b = out_b[bi]
+                let occ = std.u32.popcount(b.occupancy_lo) + std.u32.popcount(b.occupancy_hi)
+                assert occ > 0u32
+                assert b.voxel_size > 0.0
+                assert b.attribute_offset.to_u64() + occ.to_u64() <= out_a.len()
+            }
         }
     }
 }
@@ -433,6 +475,7 @@ test "M16 Clearing packs MAT_WATER ribbon, encodes creek wetness in terrain_rgba
             || aid == GPU_ASSET_DOUGLAS_FIR
             || aid == GPU_ASSET_BLUE_SPRUCE
             || aid == GPU_ASSET_HERO_BLUE_SPRUCE
+            || aid == GPU_ASSET_WESTERN_RED_CEDAR
         if is_conifer {
             let cx = geom.creek_center_x(inst.pos_z)
             let hw = geom.creek_half_width(inst.pos_z)

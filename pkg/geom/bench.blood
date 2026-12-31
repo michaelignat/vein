@@ -81,3 +81,25 @@ pub fn bench_gen_hero_spruce_tree(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_gen_western_red_cedar(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let seed: u32 = 100
+    while b.step() {
+        let cedar = gen_western_red_cedar(seed)
+        acc = acc.wrapping_add(cedar.indices.len())
+        seed = seed.wrapping_add(1u32)
+    }
+    acc
+}
+
+pub fn bench_gen_red_alder(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let seed: u32 = 100
+    while b.step() {
+        let alder = gen_red_alder(seed)
+        acc = acc.wrapping_add(alder.indices.len())
+        seed = seed.wrapping_add(1u32)
+    }
+    acc
+}

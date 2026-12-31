@@ -467,6 +467,65 @@ priv fn run_preview_assets(path: str) -> str needs { std.sys.Fs } fails { std.sy
     })
 }
 
+priv fn run_preview_flora(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tw: u32 = 256u32
+    let th: u32 = 256u32
+    let sheet_w: u32 = tw * 4u32
+    let sheet_h: u32 = th * 2u32
+    let sheet: Vec<u8> = Vec.filled(sheet_w.to_u64() * sheet_h.to_u64() * 4u64, 0u8)
+
+    let light = preview_default_light()
+    let fov: f32 = 0.72
+
+    // Row 0: Western Red Cedar, Red Alder Sapling, Salal Shrub, River Boulder Cluster.
+    let cedar = geom.gen_western_red_cedar(171u32)
+    let cedar_cam = geom.PreviewCamera { eye: core.vec3(16.6, 10.4, 20.2), target: core.vec3(0.0, 8.1, 0.0), fov_y_rad: fov }
+    let t0 = geom.render_raw_mesh_preview(cedar, cedar_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t0, tw, th, 0u32, 0u32)
+
+    let alder = geom.gen_red_alder(203u32)
+    let alder_cam = geom.PreviewCamera { eye: core.vec3(5.2, 5.6, 12.2), target: core.vec3(0.85, 4.3, 0.0), fov_y_rad: fov }
+    let t1 = geom.render_raw_mesh_preview(alder, alder_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t1, tw, th, tw, 0u32)
+
+    let salal = geom.gen_salal_shrub(311u32)
+    let salal_cam = geom.PreviewCamera { eye: core.vec3(1.55, 1.15, 1.75), target: core.vec3(0.0, 0.42, 0.0), fov_y_rad: fov }
+    let t2 = geom.render_raw_mesh_preview(salal, salal_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t2, tw, th, tw * 2u32, 0u32)
+
+    let river_boulders = geom.gen_river_boulders(419u32)
+    let rb_cam = geom.PreviewCamera { eye: core.vec3(1.75, 1.25, 1.95), target: core.vec3(0.0, 0.30, 0.0), fov_y_rad: fov }
+    let t3 = geom.render_raw_mesh_preview(river_boulders, rb_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t3, tw, th, tw * 3u32, 0u32)
+
+    // Row 1: Golden Chanterelles, Cedar Meshlets, Cedar 4^3 Voxels, Alder Meshlets.
+    let chanterelles = geom.gen_chanterelles(521u32)
+    let ch_cam = geom.PreviewCamera { eye: core.vec3(0.34, 0.28, 0.38), target: core.vec3(0.0, 0.09, 0.0), fov_y_rad: fov }
+    let t4 = geom.render_raw_mesh_preview(chanterelles, ch_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t4, tw, th, 0u32, th)
+
+    let cedar_cooked = geom.meshlet_build(cedar, 0.0, std.f32.MAX, 0u32)
+    let t5 = geom.render_cooked_mesh_preview(cedar_cooked, cedar_cam, light, tw, th, true)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t5, tw, th, tw, th)
+
+    let cedar_vox = geom.voxelize_mesh_to_bricks(cedar, 0.35)
+    let t6 = geom.render_voxels_preview(cedar_vox, cedar_cam, light, tw, th)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t6, tw, th, tw * 2u32, th)
+
+    let alder_cooked = geom.meshlet_build(alder, 0.0, std.f32.MAX, 0u32)
+    let t7 = geom.render_cooked_mesh_preview(alder_cooked, alder_cam, light, tw, th, true)
+    geom.blit_tile_rgba(mut sheet, sheet_w, sheet_h, t7, tw, th, tw * 3u32, th)
+
+    let png = core.png_encode_rgba8(sheet_w, sheet_h, sheet)
+    std.sys.Fs.write(path, png)?
+    std.json.encode(PngWriteReport {
+        path: path.clone(),
+        width: sheet_w,
+        height: sheet_h,
+        bytes: png.len(),
+    })
+}
+
 @derive(Copy)
 priv struct PreviewTerrainSpec {
     origin_x: f32
@@ -662,7 +721,8 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
 
     // Mesh catalogue: creek-carved terrain hillside, 3 Douglas Firs (+ 2 Hero 28k-tri foreground firs),
     // 2 Norway Spruces (+ 2 Hero 26k-tri Blue Spruces), 2 Boulders, 2 Ferns, 2 Logs,
-    // 5 M8 micro-groundcover species, M11 mossy stump and nurse log, plus M16 creek water ribbon.
+    // 5 M8 micro-groundcover species, M11 mossy stump and nurse log, M16 creek water ribbon,
+    // plus 8 M17 PNW flora meshes (24..31: 2 Cedars, 2 Alders, 2 Salal, 1 River Boulders, 1 Chanterelles).
     let meshes: Vec<geom.RawMesh> = [
         geom.gen_terrain_patch_with_creek(terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed),
         geom.gen_douglas_fir(42u32),
@@ -688,6 +748,14 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         geom.gen_mossy_stump(88u32),
         geom.gen_nurse_log(66u32, 4.4),
         geom.gen_creek_water_mesh(-31.0, 14.0, 120u32, 14u32, t_seed),
+        geom.gen_western_red_cedar(171u32),
+        geom.gen_western_red_cedar(277u32),
+        geom.gen_red_alder(203u32),
+        geom.gen_red_alder(349u32),
+        geom.gen_salal_shrub(311u32),
+        geom.gen_salal_shrub(463u32),
+        geom.gen_river_boulders(419u32),
+        geom.gen_chanterelles(521u32),
     ]
 
     let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(1024u64)
@@ -760,6 +828,42 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     instances.push(forest_place(meshes[0u64], t_spec, 8u32,  4.8, -15.2, 0.95, 1.14, 1.10, -0.04))
     instances.push(forest_place(meshes[0u64], t_spec, 8u32,  8.2, -14.2, 4.05, 1.24, 1.16, -0.04))
     instances.push(forest_place(meshes[0u64], t_spec, 9u32, -1.5, -20.2, 3.70, 1.18, 1.12, -0.04))
+
+    // M17 PNW Biodiversity flora: 2 flanking Western Red Cedars, 4 arching creek-bank Red Alders,
+    // 8 Salal shrubs, 10 shoreline River Boulder clusters, and 5 Golden Chanterelle clusters.
+    instances.push(forest_place(meshes[0u64], t_spec, 24u32, -9.2, -15.6, 1.05, 1.05, 1.08, -0.22))
+    instances.push(forest_place(meshes[0u64], t_spec, 25u32,  8.8, -18.8, 4.15, 1.02, 1.10, -0.22))
+
+    instances.push(forest_place(meshes[0u64], t_spec, 26u32,  3.75,  -6.8, 2.85, 0.90, 0.94, -0.10))
+    instances.push(forest_place(meshes[0u64], t_spec, 27u32, -0.55, -13.2, 0.25, 0.96, 1.02, -0.10))
+    instances.push(forest_place(meshes[0u64], t_spec, 26u32,  1.55, -17.6, 3.35, 1.04, 1.08, -0.10))
+    instances.push(forest_place(meshes[0u64], t_spec, 27u32, -2.45, -22.8, 0.35, 1.08, 1.14, -0.10))
+
+    instances.push(forest_place(meshes[0u64], t_spec, 28u32, -0.35,  -5.4, 0.55, 1.02, 1.00, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 29u32,  3.45, -10.8, 2.10, 1.08, 1.06, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 28u32, -6.40, -12.6, 3.85, 1.12, 1.10, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 29u32,  3.90, -13.8, 1.30, 0.98, 0.96, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 28u32, -2.30, -15.8, 4.95, 1.06, 1.04, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 29u32, -8.40, -14.2, 0.25, 1.16, 1.14, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 28u32,  8.00, -16.8, 2.80, 1.14, 1.12, -0.04))
+    instances.push(forest_place(meshes[0u64], t_spec, 29u32,  1.45, -22.4, 5.40, 1.04, 1.02, -0.04))
+
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  0.65,  -1.6, 0.45, 0.96, 0.90, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  2.68,  -3.8, 1.95, 1.04, 0.98, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  0.42,  -6.8, 3.40, 1.08, 1.02, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  2.48,  -9.4, 5.10, 0.98, 0.92, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  0.82, -11.4, 1.15, 1.12, 1.05, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  1.66, -13.8, 2.75, 1.02, 0.96, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32, -1.38, -16.0, 4.30, 1.10, 1.03, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  0.74, -18.2, 0.85, 0.94, 0.88, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32, -1.24, -21.2, 3.90, 1.14, 1.07, -0.18))
+    instances.push(forest_place(meshes[0u64], t_spec, 30u32,  0.55, -24.6, 2.20, 1.06, 1.00, -0.18))
+
+    instances.push(forest_place(meshes[0u64], t_spec, 31u32, -1.25, -10.55, 0.70, 1.08, 1.08, -0.01))
+    instances.push(forest_place(meshes[0u64], t_spec, 31u32, -2.75, -11.95, 2.45, 1.02, 1.02, -0.01))
+    instances.push(forest_place(meshes[0u64], t_spec, 31u32,  2.35, -14.55, 4.10, 1.12, 1.12, -0.01))
+    instances.push(forest_place(meshes[0u64], t_spec, 31u32, -6.25, -14.35, 1.55, 1.06, 1.06, -0.01))
+    instances.push(forest_place(meshes[0u64], t_spec, 31u32,  6.75, -12.25, 5.20, 1.04, 1.04, -0.01))
 
     // Dense M8 micro-groundcover scatter across the foreground clearing (grass, pine needles, clover-moss, twigs, pebbles).
     forest_scatter_groundcover(
@@ -885,6 +989,16 @@ priv fn build_export_asset(asset_name: str) -> Option<geom.RawMesh> {
         .Some(geom.gen_twig_cluster(317u32))
     } else if asset_name == "pebbles" {
         .Some(geom.gen_pebble_cluster(331u32))
+    } else if asset_name == "cedar" {
+        .Some(geom.gen_western_red_cedar(171u32))
+    } else if asset_name == "alder" {
+        .Some(geom.gen_red_alder(203u32))
+    } else if asset_name == "salal" {
+        .Some(geom.gen_salal_shrub(311u32))
+    } else if asset_name == "mushrooms" {
+        .Some(geom.gen_chanterelles(521u32))
+    } else if asset_name == "river-boulders" {
+        .Some(geom.gen_river_boulders(419u32))
     } else {
         .None
     }
@@ -1366,7 +1480,7 @@ priv fn run_gpu_forest(cfg: GpuRunConfig) -> (u8, str) needs { gpu_native.VeinGp
 }
 
 priv fn cli_usage() -> str {
-    "vein 0.1.0 (commands: gpu-info | view [--width W] [--height H] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
+    "vein 0.1.0 (commands: gpu-info | view [--width W] [--height H] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | render-gpu <out.png> [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] [--view shaded|clusters|lod|depth|normals|ao] | bench-gpu [--width W] [--height H] [--frames N] [--shaders DIR] [--pbr-dir DIR] [--preset clearing|dense|aerial] | sim-forest | bake-forest | sim-frame | agent-scene | bench-parallel [1m] | import-glb <in.glb> [out.png] | export-glb <douglas-fir|hero-fir|hero-spruce|spruce|cedar|alder|salal|mushrooms|river-boulders|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb> | preview-assets <path> | preview-flora <path> | preview-forest <path> | preview-pbr <path> [--size N] | write-test-png <path>)"
 }
 
 priv fn png_error_message(e: asset.PngDecodeError) -> str {
@@ -1552,11 +1666,11 @@ pub fn main() -> u8 {
             }
         } else if cmd == "export-glb" {
             if args.len() < 3u64 {
-                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|hero-fir|hero-spruce|spruce|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb>")
+                std.sys.Stdio.eprintln("error: export-glb requires <douglas-fir|hero-fir|hero-spruce|spruce|cedar|alder|salal|mushrooms|river-boulders|boulder|stump|fern|log|nurse-log|grass|needles|clover|twigs|pebbles> <out.glb>")
                 return 1u8
             }
             let .Some(mesh) = build_export_asset(args[1]) else {
-                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | hero-fir | hero-spruce | spruce | boulder | stump | fern | log | nurse-log | grass | needles | clover | twigs | pebbles)")
+                std.sys.Stdio.eprintln("error: unknown asset '${args[1]}' (valid: douglas-fir | hero-fir | hero-spruce | spruce | cedar | alder | salal | mushrooms | river-boulders | boulder | stump | fern | log | nurse-log | grass | needles | clover | twigs | pebbles)")
                 return 1u8
             }
             try {
@@ -1574,6 +1688,19 @@ pub fn main() -> u8 {
             }
             try {
                 "${run_preview_assets(args[1])?}\n"
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
+                    return 2u8
+                }
+            }
+        } else if cmd == "preview-flora" {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("error: preview-flora requires <path>")
+                return 1u8
+            }
+            try {
+                "${run_preview_flora(args[1])?}\n"
             } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: I/O failure writing '${args[1]}'")
