@@ -1,0 +1,750 @@
+namespace geom
+
+// M18 Endless Alpine Mountain Horizon Ring (pure Blood, zero unsafe).
+// Generates a watertight annular terrain-to-mountain-range skirt stitched bitwise to the
+// local terrain patch perimeter, morphing smoothly from a square perimeter to a circular
+// 1,840 m horizon featuring three depth-layered PNW Cascade/Olympic mountain ranges.
+
+const HORIZON_TRANSITION_RINGS: u32 = 10u32
+const HORIZON_OUTER_RINGS: u32 = 56u32
+const HORIZON_TOTAL_RINGS: u32 = 66u32
+const HORIZON_REFINE_RING: u32 = 6u32
+const HORIZON_OUTER_RADIUS_M: f32 = 1840.0
+
+@inline(always)
+@overflow(wrap)
+priv fn horizon_seed(seed: u32, salt: u32) -> u32 {
+    seed + salt
+}
+
+@inline(always)
+priv fn horizon_sat(v: f32) -> f32 {
+    std.f32.clamp(v, 0.0, 1.0)
+}
+
+/// 2D cubic-Hermite value noise in `[0, 1]` matching `terrain.blood` lattice hashing.
+priv fn horizon_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+
+    let v00 = core.hash_to_f32_01(core.hash_2d(ix, iz, seed))
+    let v10 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz, seed))
+    let v01 = core.hash_to_f32_01(core.hash_2d(ix, iz + 1, seed))
+    let v11 = core.hash_to_f32_01(core.hash_2d(ix + 1, iz + 1, seed))
+
+    let nx0 = std.f32.lerp(v00, v10, ux)
+    let nx1 = std.f32.lerp(v01, v11, ux)
+    std.f32.lerp(nx0, nx1, uz)
+}
+
+/// Signed 2D value noise in `[-1, 1]`.
+@inline(always)
+priv fn horizon_snoise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    horizon_noise_2d(x, z, seed) * 2.0 - 1.0
+}
+
+/// Seamless unit-circle directional noise in `[-1, 1]` without `atan2` wrap discontinuities.
+@inline(always)
+priv fn horizon_dir_snoise(dx: f32, dz: f32, freq: f32, ox: f32, oz: f32, seed: u32) -> f32 {
+    horizon_snoise_2d(dx * freq + ox, dz * freq + oz, seed)
+}
+
+/// C1 smooth maximum for non-negative ridge heights; vanishes smoothly when either input is 0.
+@inline(always)
+priv fn horizon_smax_nonneg(a: f32, b: f32, k: f32) -> f32 {
+    let hi = std.f32.max(a, b)
+    let lo = std.f32.min(a, b)
+    if lo <= 0.0 || k <= 0.0 {
+        return hi
+    }
+    let h = std.f32.max(k - (hi - lo), 0.0) / k
+    let active = geom_smoothstep(0.0, k, lo)
+    hi + h * h * k * 0.25 * active
+}
+
+/// C1 mountain range cross-section peaking at `r == center_r` with finite support `half_w`.
+@inline(always)
+priv fn horizon_ridge_profile(r: f32, center_r: f32, half_w: f32) -> f32 {
+    let q = (r - center_r) / half_w
+    let q2 = q * q
+    if q2 >= 1.0 {
+        return 0.0
+    }
+    let t = 1.0 - q2
+    std.f32.lerp(t * t, t * std.f32.sqrt(t), 0.35)
+}
+
+@inline(always)
+priv fn horizon_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c * (1.0 / 12.92)
+    } else {
+        std.f32.pow((c + 0.055) * (1.0 / 1.055), 2.4)
+    }
+}
+
+/// Fast IEC 61966-2-1 linear -> sRGB8 transfer (< 0.25 LSB error).
+@inline(always)
+priv fn horizon_linear_to_srgb_u8(x: f32) -> u8 {
+    let c = horizon_sat(x)
+    let srgb = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        let s1 = std.f32.sqrt(c)
+        let s2 = std.f32.sqrt(s1)
+        let s3 = std.f32.sqrt(s2)
+        horizon_sat(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3)
+    }
+    let q = std.f32.round(srgb * 255.0).to_i32()
+    if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+@inline(always)
+priv fn horizon_ao_to_u8(ao: f32) -> u8 {
+    let q = std.f32.round(horizon_sat(ao) * 255.0).to_i32()
+    if q <= 0 { 0u8 } else if q >= 255 { 255u8 } else { q.to_u8() }
+}
+
+/// Maps perimeter vertex index `pi in 0..(4 * grid_cells)` to its source index in a
+/// `(grid_cells + 1)^2` terrain heightfield (side 0: `-Z`, side 1: `+X`, side 2: `+Z`, side 3: `-X`).
+@inline(always)
+priv fn horizon_perimeter_src_index(pi: u32, grid_cells: u32) -> u64 {
+    let n = grid_cells
+    let vps = (n + 1u32).to_u64()
+    let side = pi / n
+    let k = pi - side * n
+    let (gx, gz): (u32, u32) = if side == 0u32 {
+        (k, 0u32)
+    } else if side == 1u32 {
+        (n, k)
+    } else if side == 2u32 {
+        (n - k, n)
+    } else {
+        (0u32, n - k)
+    }
+    gz.to_u64() * vps + gx.to_u64()
+}
+
+/// Evaluates the seamless 3-range alpine horizon elevation and mountain-band elevation
+/// above the local base terrain (`mtn_elev`) at world `(x, z)` around patch center
+/// `(center_x, center_z)` with square half-extent `half`.
+priv fn alpine_horizon_height_and_base(
+    x: f32,
+    z: f32,
+    center_x: f32,
+    center_z: f32,
+    half: f32,
+    seed: u32,
+) -> (f32, f32) {
+    let dx = x - center_x
+    let dz = z - center_z
+    let r = std.f32.sqrt(dx * dx + dz * dz)
+    let base_h = terrain_height(x, z, seed)
+    if r <= 1.0e-4 {
+        return (base_h, 0.0)
+    }
+    let inv_r = 1.0 / r
+    let ux = dx * inv_r
+    let uz = dz * inv_r
+    let cheb = std.f32.max(std.f32.abs(ux), std.f32.abs(uz))
+    let r0 = half / std.f32.max(cheb, 1.0e-4)
+    let u = std.f32.max(r - r0, 0.0)
+    let w_mtn = geom_smoothstep(14.0, 145.0, u)
+    if w_mtn <= 0.0 {
+        return (base_h, 0.0)
+    }
+
+    // 1. Forested Foothills (R1 ~ 470 m +/- 65 m, half_w = 125 m, 45..85 m around 360 deg,
+    //    carved into a 26 +/- 6 m valley saddle along -Z flanked by forested shoulders).
+    let r1_center = 470.0 + 65.0 * (
+        0.68 * horizon_dir_snoise(ux, uz, 2.2, 1.3, 2.7, horizon_seed(seed, 11u32)) +
+        0.32 * horizon_dir_snoise(ux, uz, 4.7, -3.1, 1.9, horizon_seed(seed, 17u32))
+    )
+    let h1_raw = 68.0 +
+        20.0 * horizon_dir_snoise(ux, uz, 2.6, 4.1, -2.3, horizon_seed(seed, 23u32)) +
+        9.0 * horizon_dir_snoise(ux, uz, 6.2, -1.7, 5.4, horizon_seed(seed, 29u32))
+    let z_mask1 = geom_smoothstep(0.68, 0.92, -uz)
+    let valley_dip = z_mask1 * (1.0 - geom_smoothstep(0.06, 0.34, std.f32.abs(ux)))
+    let sl_d = (ux + 0.42) / 0.17
+    let sr_d = (ux - 0.44) / 0.18
+    let shoulder_boost = z_mask1 * (std.f32.exp(-(sl_d * sl_d)) + std.f32.exp(-(sr_d * sr_d))) * 26.0
+    let h1_shoulder = std.f32.clamp(h1_raw + shoulder_boost, 45.0, 85.0)
+    let h1_saddle = 26.0 + 6.0 * horizon_dir_snoise(ux, uz, 5.0, 0.5, 1.2, horizon_seed(seed, 31u32))
+    let h1_peak = std.f32.lerp(h1_shoulder, h1_saddle, valley_dip)
+    let m1 = h1_peak * horizon_ridge_profile(r, r1_center, 125.0)
+
+    // 2. Olympic Middle Range (R2 ~ 920 m +/- 110 m, half_w = 235 m, deepened central saddle
+    //    along -Z with crisp granite-shouldered flanking peaks reaching 130..205 m).
+    let r2_center = 920.0 + 110.0 * (
+        0.65 * horizon_dir_snoise(ux, uz, 2.0, -4.3, 3.1, horizon_seed(seed, 41u32)) +
+        0.35 * horizon_dir_snoise(ux, uz, 4.9, 2.8, -5.2, horizon_seed(seed, 47u32))
+    )
+    let h2_raw = 152.0 +
+        28.0 * horizon_dir_snoise(ux, uz, 2.8, -2.5, 4.6, horizon_seed(seed, 53u32)) +
+        15.0 * horizon_dir_snoise(ux, uz, 6.4, 5.1, -1.9, horizon_seed(seed, 59u32))
+    let z_mask2 = geom_smoothstep(0.60, 0.90, -uz)
+    let ms_d = (ux - 0.03) / 0.13
+    let mpl_d = (ux + 0.24) / 0.12
+    let mpr_d = (ux - 0.28) / 0.13
+    let mid_saddle = z_mask2 * std.f32.exp(-(ms_d * ms_d))
+    let mid_peak_l = z_mask2 * std.f32.exp(-(mpl_d * mpl_d))
+    let mid_peak_r = z_mask2 * std.f32.exp(-(mpr_d * mpr_d))
+    let h2_peak = std.f32.clamp(
+        h2_raw + mid_peak_l * 44.0 + mid_peak_r * 38.0 - mid_saddle * 52.0,
+        105.0,
+        205.0,
+    )
+    let m2 = h2_peak * horizon_ridge_profile(r, r2_center, 235.0)
+
+    // 3. Cascade High Alpine Range (R3 ~ 1470 m +/- 135 m, half_w = 285 m, 235..410 m with a
+    //    snow-streaked Cascade massif rising prominently through the clearing valley saddle).
+    let r3_raw = 1470.0 + 135.0 * (
+        0.64 * horizon_dir_snoise(ux, uz, 1.9, 6.2, -3.7, horizon_seed(seed, 71u32)) +
+        0.36 * horizon_dir_snoise(ux, uz, 4.5, -5.8, -2.1, horizon_seed(seed, 79u32))
+    )
+    let r3_center = std.f32.clamp(r3_raw, 1335.0, 1555.0)
+    let h3_raw = 295.0 +
+        34.0 * horizon_dir_snoise(ux, uz, 2.5, 3.3, 6.1, horizon_seed(seed, 83u32)) +
+        20.0 * horizon_dir_snoise(ux, uz, 5.8, -4.4, 2.9, horizon_seed(seed, 89u32))
+    let z_mask3 = geom_smoothstep(0.65, 0.94, -uz)
+    let cm_d = (ux + 0.04) / 0.14
+    let cs_d = (ux - 0.16) / 0.09
+    let main_massif = z_mask3 * std.f32.exp(-(cm_d * cm_d))
+    let sub_peak = z_mask3 * std.f32.exp(-(cs_d * cs_d))
+    let h3_peak = std.f32.clamp(h3_raw + main_massif * 95.0 + sub_peak * 44.0, 235.0, 410.0)
+    let m3 = h3_peak * horizon_ridge_profile(r, r3_center, 285.0)
+
+    let m12 = horizon_smax_nonneg(m1, m2, 14.0)
+    let mtn_base = horizon_smax_nonneg(m12, m3, 14.0)
+
+    // Geological granite spurs/buttresses above treeline + jagged conifer canopy envelope below.
+    let treeline = 135.0 + 22.0 * horizon_snoise_2d(x / 95.0, z / 95.0, horizon_seed(seed, 101u32))
+    let wx = x + 32.0 * horizon_snoise_2d(x / 180.0, z / 180.0, horizon_seed(seed, 113u32))
+    let wz = z + 32.0 * horizon_snoise_2d(x / 180.0 + 19.3, z / 180.0 - 11.7, horizon_seed(seed, 127u32))
+    let r_coarse = 1.0 - std.f32.abs(horizon_snoise_2d(wx / 110.0, wz / 110.0, horizon_seed(seed, 131u32)))
+    let r_fine = 1.0 - std.f32.abs(horizon_snoise_2d(wx / 48.0, wz / 48.0, horizon_seed(seed, 137u32)))
+    let ridged = (r_coarse * r_coarse * 0.65 + r_fine * r_fine * r_coarse * 0.35) - 0.32
+    let spur_w = geom_smoothstep(treeline - 35.0, treeline + 35.0, mtn_base) * geom_smoothstep(45.0, 120.0, mtn_base)
+    let spur_disp = ridged * 42.0 * spur_w
+
+    let canopy_n = 0.58 * horizon_snoise_2d(x / 25.0, z / 25.0, horizon_seed(seed, 149u32)) +
+        0.42 * horizon_snoise_2d(x / 13.0, z / 13.0, horizon_seed(seed, 157u32))
+    let canopy_mask = geom_smoothstep(45.0, 105.0, u) *
+        (1.0 - geom_smoothstep(treeline - 15.0, treeline + 18.0, mtn_base))
+    let canopy_disp = (2.0 + 7.0 * (canopy_n * 0.5 + 0.5)) * canopy_mask
+
+    // Outer reverse slope: taper ridges smoothly down toward terrain_height * 0.25 + 18.0 by 1840 m
+    // so the outer rim stays occluded behind the Cascade crest from all supported cameras.
+    let outer_blend = geom_smoothstep(1560.0, 1835.0, r)
+    let outer_taper = 1.0 - outer_blend
+    let floor_h = std.f32.lerp(base_h, base_h * 0.25 + 18.0, outer_blend)
+    let scale = w_mtn * outer_taper
+
+    (floor_h + (mtn_base + spur_disp + canopy_disp) * scale, mtn_base * scale)
+}
+
+/// Evaluates the seamless 3-range alpine horizon elevation at world `(x, z)` around
+/// patch center `(center_x, center_z)` with square half-extent `half`.
+pub fn alpine_horizon_height(
+    x: f32,
+    z: f32,
+    center_x: f32,
+    center_z: f32,
+    half: f32,
+    seed: u32,
+) -> f32 {
+    let (h, _) = alpine_horizon_height_and_base(x, z, center_x, center_z, half, seed)
+    h
+}
+
+priv fn compute_horizon_ring_radius(
+    j: u32,
+    r0: f32,
+    r_trans_end: f32,
+    r_outer_end: f32,
+) -> f32 {
+    if j <= HORIZON_TRANSITION_RINGS {
+        let t = j.to_f32() / HORIZON_TRANSITION_RINGS.to_f32()
+        let m = t * t * (3.0 - 2.0 * t)
+        r0 + 20.0 * t + (r_trans_end - r0 - 20.0) * m
+    } else {
+        let s = (j - HORIZON_TRANSITION_RINGS).to_f32() / HORIZON_OUTER_RINGS.to_f32()
+        // Smooth strictly-increasing cubic putting denser radial sampling across the 3 ridge
+        // bands (~400..1620 m) and wider spacing on the occluded outer reverse slope (1620..1840 m).
+        let s_curve = 0.78 * s + 0.04 * s * s + 0.18 * s * s * s
+        std.f32.lerp(r_trans_end, r_outer_end, s_curve)
+    }
+}
+
+/// Evaluates position, analytical central-difference normal, baked PNW biome sRGB8 albedo +
+/// macro AO, and `MAT_HORIZON` material-blend word for an outer horizon vertex (`j >= 1`).
+priv fn eval_horizon_vertex(
+    x: f32,
+    z: f32,
+    u: f32,
+    center_x: f32,
+    center_z: f32,
+    half: f32,
+    seed: u32,
+    perim_lin: core.Vec3,
+    perim_ao: f32,
+) -> (core.Vec3, core.Vec3, u32, u32) {
+    let (h, mtn_elev) = alpine_horizon_height_and_base(x, z, center_x, center_z, half, seed)
+
+    let eps = std.f32.lerp(2.0, 6.0, geom_smoothstep(0.0, 200.0, u))
+    let hx0 = alpine_horizon_height(x - eps, z, center_x, center_z, half, seed)
+    let hx1 = alpine_horizon_height(x + eps, z, center_x, center_z, half, seed)
+    let hz0 = alpine_horizon_height(x, z - eps, center_x, center_z, half, seed)
+    let hz1 = alpine_horizon_height(x, z + eps, center_x, center_z, half, seed)
+    let normal = safe_normalize_up(core.vec3(hx0 - hx1, 2.0 * eps, hz0 - hz1))
+
+    // Concavity K > 0 in valleys/gullies, K < 0 on exposed ridge crests.
+    let d_c: f32 = 12.0
+    let h_avg = 0.25 * (
+        alpine_horizon_height(x + d_c, z, center_x, center_z, half, seed) +
+        alpine_horizon_height(x - d_c, z, center_x, center_z, half, seed) +
+        alpine_horizon_height(x, z + d_c, center_x, center_z, half, seed) +
+        alpine_horizon_height(x, z - d_c, center_x, center_z, half, seed)
+    )
+    let concavity = h_avg - h
+
+    let treeline = 135.0 + 22.0 * horizon_snoise_2d(x / 95.0, z / 95.0, horizon_seed(seed, 101u32))
+    let patch_n = horizon_snoise_2d(x / 75.0, z / 75.0, horizon_seed(seed, 163u32))
+    let alpine = geom_smoothstep(treeline - 20.0, treeline + 25.0, mtn_elev)
+    let cliff_below = 1.0 - geom_smoothstep(0.45, 0.68, normal.y)
+    let cliff_above = 1.0 - geom_smoothstep(0.50, 0.78, normal.y)
+    let cliff = std.f32.lerp(cliff_below, cliff_above, alpine)
+    let forest = (1.0 - alpine) * (1.0 - cliff)
+    let snow_gully = std.f32.lerp(0.28, 1.0, geom_smoothstep(0.3, 4.5, concavity))
+    let snow = geom_smoothstep(175.0, 230.0, mtn_elev + patch_n * 20.0) *
+        geom_smoothstep(0.52, 0.84, normal.y) *
+        snow_gully
+
+    // Calibrated PNW linear albedo: deep cool conifer carpet, weathered Cascade granite, alpine snow.
+    let t_forest = horizon_sat(
+        0.5 +
+        0.35 * horizon_snoise_2d(x / 85.0, z / 85.0, horizon_seed(seed, 173u32)) +
+        0.20 * horizon_snoise_2d(x / 28.0, z / 28.0, horizon_seed(seed, 179u32)),
+    )
+    let forest_r = std.f32.lerp(0.010, 0.025, t_forest)
+    let forest_g = std.f32.lerp(0.032, 0.060, t_forest)
+    let forest_b = std.f32.lerp(0.020, 0.038, t_forest)
+
+    let t_rock = horizon_sat(0.5 + 0.5 * horizon_snoise_2d(x / 60.0, z / 60.0, horizon_seed(seed, 191u32)))
+    let rock_r = std.f32.lerp(0.17, 0.24, t_rock)
+    let rock_g = std.f32.lerp(0.175, 0.245, t_rock)
+    let rock_b = std.f32.lerp(0.165, 0.235, t_rock)
+
+    let base_r = std.f32.lerp(rock_r, forest_r, forest)
+    let base_g = std.f32.lerp(rock_g, forest_g, forest)
+    let base_b = std.f32.lerp(rock_b, forest_b, forest)
+
+    let alb_r = std.f32.lerp(base_r, 0.74, snow)
+    let alb_g = std.f32.lerp(base_g, 0.78, snow)
+    let alb_b = std.f32.lerp(base_b, 0.83, snow)
+
+    // Macro AO darkening concave gullies/valleys, lifting exposed alpine crests, and adding
+    // deep canopy self-shadowing (0.60..0.78 baseline) on forested slopes.
+    let elev_lift = geom_smoothstep(0.0, 220.0, mtn_elev) * 0.08 - 0.04
+    let ao_open = std.f32.clamp(
+        0.78 + 0.14 * normal.y - std.f32.clamp(concavity * 0.045, -0.18, 0.36) + elev_lift,
+        0.38,
+        1.0,
+    )
+    let ao_forest = std.f32.clamp(
+        0.60 + 0.18 * normal.y - std.f32.clamp(concavity * 0.045, -0.14, 0.28) + elev_lift * 0.5,
+        0.34,
+        0.78,
+    )
+    let ao_horizon = std.f32.lerp(ao_open, ao_forest, forest)
+
+    // Smoothly blend inner 35 m from perimeter terrain tint/AO into horizon biome albedo/AO.
+    let tint_blend = geom_smoothstep(0.0, 35.0, u)
+    let final_r = std.f32.lerp(perim_lin.x, alb_r, tint_blend)
+    let final_g = std.f32.lerp(perim_lin.y, alb_g, tint_blend)
+    let final_b = std.f32.lerp(perim_lin.z, alb_b, tint_blend)
+    let final_ao = std.f32.lerp(perim_ao, ao_horizon, tint_blend)
+
+    let tint = core.pack_tint_ao(
+        horizon_linear_to_srgb_u8(final_r),
+        horizon_linear_to_srgb_u8(final_g),
+        horizon_linear_to_srgb_u8(final_b),
+        horizon_ao_to_u8(final_ao),
+    )
+
+    let sub_q = std.f32.round(geom_smoothstep(6.0, 65.0, u) * 15.0).to_i32()
+    let sub_blend: u32 = if sub_q <= 0 { 0u32 } else if sub_q >= 15 { 15u32 } else { sub_q.to_u32() }
+    let mw = core.pack_material_wind(core.MAT_HORIZON, sub_blend, 0u8, 0u8)
+
+    (core.vec3(x, h, z), normal, tint, mw)
+}
+
+/// Generates a watertight endless alpine mountain horizon ring stitched bitwise to the
+/// outer perimeter of `terrain`, morphing from a square patch perimeter to a circular
+/// 1,840 m multi-range Cascade/Olympic mountain ring with upward CCW winding.
+pub fn gen_alpine_horizon_ring(
+    terrain: RawMesh,
+    origin_x: f32,
+    origin_z: f32,
+    patch_size: f32,
+    grid_cells: u32,
+    seed: u32,
+) -> RawMesh {
+    let empty = raw_mesh_new(0u64, 0u64, false)
+    if grid_cells < 2u32 || !(patch_size > 0.0) ||
+        !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_z) || !std.f32.is_finite(patch_size) {
+        return empty
+    }
+    let vps = grid_cells.to_u64() + 1u64
+    let min_verts = vps * vps
+    if terrain.positions.len() < min_verts ||
+        terrain.normals.len() < min_verts ||
+        terrain.tint_ao.len() < min_verts {
+        return empty
+    }
+
+    let half = patch_size * 0.5
+    let center_x = origin_x + half
+    let center_z = origin_z + half
+    let r_trans_end = std.f32.max(half * 1.45 + 35.0, 380.0)
+    let r_outer_end = std.f32.max(HORIZON_OUTER_RADIUS_M, r_trans_end + 1460.0)
+
+    let perim_cols = 4u32 * grid_cells
+    let do_refine = perim_cols <= 400u32
+    let outer_cols = if do_refine { perim_cols * 2u32 } else { perim_cols }
+
+    let est_verts = (HORIZON_TOTAL_RINGS + 1u32).to_u64() * outer_cols.to_u64()
+    let est_indices = HORIZON_TOTAL_RINGS.to_u64() * outer_cols.to_u64() * 6u64
+    let out = raw_mesh_new(est_verts, est_indices, false)
+
+    // Precompute perimeter directions, Chebyshev inner radii, and linearized perimeter tints.
+    let p_len = perim_cols.to_u64()
+    let dir_x0: Vec<f32> = Vec.with_capacity(p_len)
+    let dir_z0: Vec<f32> = Vec.with_capacity(p_len)
+    let r0_base: Vec<f32> = Vec.with_capacity(p_len)
+    let perim_lin0: Vec<core.Vec3> = Vec.with_capacity(p_len)
+    let perim_ao0: Vec<f32> = Vec.with_capacity(p_len)
+
+    let ring0_mw = core.pack_material_wind(core.MAT_HORIZON, 0u32, 0u8, 0u8)
+    let inv255: f32 = 1.0 / 255.0
+
+    // Ring 0: bitwise copy of terrain perimeter positions, normals, and tint_ao.
+    for pi in 0u32..perim_cols {
+        let src_i = horizon_perimeter_src_index(pi, grid_cells)
+        let bp = terrain.positions[src_i]
+        let bn = terrain.normals[src_i]
+        let bt = terrain.tint_ao[src_i]
+        push_vert(mut out, bp, bn, bt, ring0_mw)
+
+        let dx = bp.x - center_x
+        let dz = bp.z - center_z
+        let len = std.f32.sqrt(dx * dx + dz * dz)
+        let inv_l = if len > 1.0e-5 { 1.0 / len } else { 0.0 }
+        let ux = dx * inv_l
+        let uz = dz * inv_l
+        let cheb = std.f32.max(std.f32.abs(ux), std.f32.abs(uz))
+        let r0 = half / std.f32.max(cheb, 1.0e-4)
+        dir_x0.push(ux)
+        dir_z0.push(uz)
+        r0_base.push(r0)
+
+        let (tr, tg, tb, tao) = core.unpack_tint_ao(bt)
+        perim_lin0.push(core.vec3(
+            horizon_srgb_to_linear(tr.to_f32() * inv255),
+            horizon_srgb_to_linear(tg.to_f32() * inv255),
+            horizon_srgb_to_linear(tb.to_f32() * inv255),
+        ))
+        perim_ao0.push(tao.to_f32() * inv255)
+    }
+
+    // Build refined 2x column arrays if 2:1 angular refinement is active.
+    let dir_x1: Vec<f32> = Vec.with_capacity(if do_refine { outer_cols.to_u64() } else { 0u64 })
+    let dir_z1: Vec<f32> = Vec.with_capacity(if do_refine { outer_cols.to_u64() } else { 0u64 })
+    let r0_ref: Vec<f32> = Vec.with_capacity(if do_refine { outer_cols.to_u64() } else { 0u64 })
+    let perim_lin1: Vec<core.Vec3> = Vec.with_capacity(if do_refine { outer_cols.to_u64() } else { 0u64 })
+    let perim_ao1: Vec<f32> = Vec.with_capacity(if do_refine { outer_cols.to_u64() } else { 0u64 })
+
+    if do_refine {
+        for i in 0u64..p_len {
+            let i_next = if i + 1u64 < p_len { i + 1u64 } else { 0u64 }
+            dir_x1.push(dir_x0[i])
+            dir_z1.push(dir_z0[i])
+            r0_ref.push(r0_base[i])
+            perim_lin1.push(perim_lin0[i])
+            perim_ao1.push(perim_ao0[i])
+
+            let mx_raw = dir_x0[i] + dir_x0[i_next]
+            let mz_raw = dir_z0[i] + dir_z0[i_next]
+            let mlen = std.f32.sqrt(mx_raw * mx_raw + mz_raw * mz_raw)
+            let inv_m = if mlen > 1.0e-5 { 1.0 / mlen } else { 1.0 }
+            let mx = mx_raw * inv_m
+            let mz = mz_raw * inv_m
+            let m_cheb = std.f32.max(std.f32.abs(mx), std.f32.abs(mz))
+            dir_x1.push(mx)
+            dir_z1.push(mz)
+            r0_ref.push(half / std.f32.max(m_cheb, 1.0e-4))
+            perim_lin1.push(core.vec3_scale(core.vec3_add(perim_lin0[i], perim_lin0[i_next]), 0.5))
+            perim_ao1.push(0.5 * (perim_ao0[i] + perim_ao0[i_next]))
+        }
+    }
+
+    let ring_starts: Vec<u32> = Vec.with_capacity((HORIZON_TOTAL_RINGS + 1u32).to_u64())
+    let ring_counts: Vec<u32> = Vec.with_capacity((HORIZON_TOTAL_RINGS + 1u32).to_u64())
+    ring_starts.push(0u32)
+    ring_counts.push(perim_cols)
+
+    // Rings 1..66: transition morph (j = 1..10) + 3-range alpine massif (j = 11..66).
+    for j in 1u32..(HORIZON_TOTAL_RINGS + 1u32) {
+        let use_ref = do_refine && j >= HORIZON_REFINE_RING
+        let cols = if use_ref { outer_cols } else { perim_cols }
+        ring_starts.push(out.positions.len().to_u32())
+        ring_counts.push(cols)
+
+        for i in 0u64..cols.to_u64() {
+            let ux = if use_ref { dir_x1[i] } else { dir_x0[i] }
+            let uz = if use_ref { dir_z1[i] } else { dir_z0[i] }
+            let r0 = if use_ref { r0_ref[i] } else { r0_base[i] }
+            let pl = if use_ref { perim_lin1[i] } else { perim_lin0[i] }
+            let pao = if use_ref { perim_ao1[i] } else { perim_ao0[i] }
+
+            let r = compute_horizon_ring_radius(j, r0, r_trans_end, r_outer_end)
+            let x = center_x + ux * r
+            let z = center_z + uz * r
+            let u = std.f32.max(r - r0, 0.0)
+            let (vp, vn, vt, vmw) = eval_horizon_vertex(x, z, u, center_x, center_z, half, seed, pl, pao)
+            push_vert(mut out, vp, vn, vt, vmw)
+        }
+    }
+
+    // Emit upward-facing CCW triangles for all 66 annular bands (with 3-tri 2:1 stitch if refined).
+    for j in 0u32..HORIZON_TOTAL_RINGS {
+        let base_in = ring_starts[j.to_u64()]
+        let cols_in = ring_counts[j.to_u64()]
+        let base_out = ring_starts[(j + 1u32).to_u64()]
+        let cols_out = ring_counts[(j + 1u32).to_u64()]
+
+        if cols_out == cols_in {
+            for i in 0u32..cols_in {
+                let i_next = if i + 1u32 < cols_in { i + 1u32 } else { 0u32 }
+                let a = base_in + i
+                let b = base_in + i_next
+                let c = base_out + i
+                let d = base_out + i_next
+                push_tri(mut out, a, b, c)
+                push_tri(mut out, b, d, c)
+            }
+        } else {
+            for i in 0u32..cols_in {
+                let i_next = if i + 1u32 < cols_in { i + 1u32 } else { 0u32 }
+                let a = base_in + i
+                let b = base_in + i_next
+                let c = base_out + i * 2u32
+                let m = base_out + i * 2u32 + 1u32
+                let d = base_out + i_next * 2u32
+                push_tri(mut out, a, b, m)
+                push_tri(mut out, a, m, c)
+                push_tri(mut out, b, d, m)
+            }
+        }
+    }
+
+    out
+}
+
+/// Returns the maximum position or normal discrepancy between `terrain`'s outer perimeter
+/// and `horizon`'s inner ring 0 (`0.0` when stitched bitwise identically).
+pub fn terrain_and_horizon_seam_max_error(
+    terrain: RawMesh,
+    horizon: RawMesh,
+    grid_cells: u32,
+) -> f32 {
+    if grid_cells < 2u32 {
+        return 1.0e9
+    }
+    let vps = grid_cells.to_u64() + 1u64
+    let perim_cols = 4u32 * grid_cells
+    let p_len = perim_cols.to_u64()
+    if terrain.positions.len() < vps * vps ||
+        terrain.normals.len() < vps * vps ||
+        terrain.tint_ao.len() < vps * vps ||
+        horizon.positions.len() < p_len ||
+        horizon.normals.len() < p_len ||
+        horizon.tint_ao.len() < p_len {
+        return 1.0e9
+    }
+
+    let max_err: f32 = 0.0
+    for pi in 0u32..perim_cols {
+        let src_i = horizon_perimeter_src_index(pi, grid_cells)
+        let dst_i = pi.to_u64()
+        let p_err = core.vec3_len(core.vec3_sub(horizon.positions[dst_i], terrain.positions[src_i]))
+        let n_err = core.vec3_len(core.vec3_sub(horizon.normals[dst_i], terrain.normals[src_i]))
+        if p_err > max_err { max_err = p_err }
+        if n_err > max_err { max_err = n_err }
+        if horizon.tint_ao[dst_i] != terrain.tint_ao[src_i] && max_err < 1.0 {
+            max_err = 1.0
+        }
+    }
+    max_err
+}
+
+/// Cooks a wide-span horizon `RawMesh` into spatially tight single-LOD meshlets (`lod_error = 0`,
+/// `parent_error = MAX`) by partitioning triangles into a 12x12 XZ tile grid before invoking
+/// `meshlet_build`. This prevents top-level 3D Morton octant jumps across the 3.68 km ring from
+/// merging opposite horizons into a single oversized bounding sphere.
+pub fn cook_horizon_meshlets(mesh: RawMesh) -> CookedMesh {
+    let vert_total = mesh.positions.len()
+    let tri_total = mesh.indices.len() / 3u64
+    if vert_total == 0u64 || tri_total == 0u64 {
+        return CookedMesh {
+            clusters: [],
+            vertices: [],
+            packed_triangles: [],
+            bounds: core.Sphere { cx: 0.0, cy: 0.0, cz: 0.0, r: 0.0 },
+        }
+    }
+
+    let (box_all, mesh_bounds) = core.bounds_from_points(mesh.positions)
+    let grid_n: u64 = 12u64
+    let max_bucket = grid_n - 1u64
+    let max_bucket_i = max_bucket.to_i32()
+    let bucket_count = grid_n * grid_n
+    let ex = box_all.max.x - box_all.min.x
+    let ez = box_all.max.z - box_all.min.z
+    let inv_x = if ex > 1.0e-6 { grid_n.to_f32() / ex } else { 0.0 }
+    let inv_z = if ez > 1.0e-6 { grid_n.to_f32() / ez } else { 0.0 }
+
+    let counts: Vec<u64> = Vec.filled(bucket_count, 0u64)
+    let tri_buckets: Vec<u64> = Vec.with_capacity(tri_total)
+    for t in 0u64..tri_total {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= vert_total || i1 >= vert_total || i2 >= vert_total {
+            tri_buckets.push(bucket_count)
+            continue
+        }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let cx = (p0.x + p1.x + p2.x) * (1.0 / 3.0)
+        let cz = (p0.z + p1.z + p2.z) * (1.0 / 3.0)
+        let bx_i = std.f32.floor((cx - box_all.min.x) * inv_x).to_i32()
+        let bz_i = std.f32.floor((cz - box_all.min.z) * inv_z).to_i32()
+        let bx: u64 = if bx_i <= 0 { 0u64 } else if bx_i >= max_bucket_i { max_bucket } else { bx_i.to_u64() }
+        let bz: u64 = if bz_i <= 0 { 0u64 } else if bz_i >= max_bucket_i { max_bucket } else { bz_i.to_u64() }
+        let b = bz * grid_n + bx
+        tri_buckets.push(b)
+        counts[b] = counts[b] + 1u64
+    }
+
+    let offsets: Vec<u64> = Vec.filled(bucket_count + 1u64, 0u64)
+    let acc: u64 = 0u64
+    for b in 0u64..bucket_count {
+        offsets[b] = acc
+        acc += counts[b]
+    }
+    offsets[bucket_count] = acc
+
+    let cursors: Vec<u64> = Vec.with_capacity(bucket_count)
+    for b in 0u64..bucket_count {
+        cursors.push(offsets[b])
+    }
+    let sorted_tris: Vec<u32> = Vec.filled(acc, 0u32)
+    for t in 0u64..tri_total {
+        let b = tri_buckets[t]
+        if b < bucket_count {
+            let dst = cursors[b]
+            sorted_tris[dst] = t.to_u32()
+            cursors[b] = dst + 1u64
+        }
+    }
+
+    let vert_stamp: Vec<u32> = Vec.filled(vert_total, 0u32)
+    let vert_remap: Vec<u32> = Vec.filled(vert_total, 0u32)
+    let stamp: u32 = 1u32
+
+    let clusters: Vec<core.ClusterHeader> = Vec.with_capacity(tri_total / 48u64 + 64u64)
+    let vertices: Vec<ClusterVertex> = Vec.with_capacity(vert_total + vert_total / 4u64)
+    let packed_triangles: Vec<u32> = Vec.with_capacity(acc)
+
+    for b in 0u64..bucket_count {
+        let b_start = offsets[b]
+        let b_end = offsets[b + 1u64]
+        let b_tris = b_end - b_start
+        if b_tris == 0u64 {
+            continue
+        }
+        let sub = raw_mesh_new(b_tris + 32u64, b_tris * 3u64, mesh.two_sided)
+        for s_idx in b_start..b_end {
+            let t = sorted_tris[s_idx].to_u64()
+            let g0 = mesh.indices[t * 3u64].to_u64()
+            let g1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+            let g2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+            let l0 = remap_tile_vertex(mesh, g0, stamp, mut vert_stamp, mut vert_remap, mut sub)
+            let l1 = remap_tile_vertex(mesh, g1, stamp, mut vert_stamp, mut vert_remap, mut sub)
+            let l2 = remap_tile_vertex(mesh, g2, stamp, mut vert_stamp, mut vert_remap, mut sub)
+            push_tri(mut sub, l0, l1, l2)
+        }
+        stamp += 1u32
+
+        let tile_cooked = meshlet_build(sub, 0.0, std.f32.MAX, 0u32)
+        let v_base = vertices.len().to_u32()
+        let t_base = packed_triangles.len().to_u32()
+        for vi in 0u64..tile_cooked.vertices.len() {
+            vertices.push(tile_cooked.vertices[vi])
+        }
+        for ti in 0u64..tile_cooked.packed_triangles.len() {
+            packed_triangles.push(tile_cooked.packed_triangles[ti])
+        }
+        for ci in 0u64..tile_cooked.clusters.len() {
+            let ch = tile_cooked.clusters[ci]
+            clusters.push(core.ClusterHeader {
+                center_x: ch.center_x,
+                center_y: ch.center_y,
+                center_z: ch.center_z,
+                radius: ch.radius,
+                normal_cone: ch.normal_cone,
+                lod_error: ch.lod_error,
+                parent_error: ch.parent_error,
+                group_id: ch.group_id,
+                vertex_offset: v_base + ch.vertex_offset,
+                triangle_offset: t_base + ch.triangle_offset,
+                counts: ch.counts,
+                generating_group_id: ch.generating_group_id,
+            })
+        }
+    }
+
+    CookedMesh {
+        clusters: clusters,
+        vertices: vertices,
+        packed_triangles: packed_triangles,
+        bounds: mesh_bounds,
+    }
+}
+
+priv fn remap_tile_vertex(
+    mesh: RawMesh,
+    g_idx: u64,
+    stamp: u32,
+    mut vert_stamp: Vec<u32>,
+    mut vert_remap: Vec<u32>,
+    mut sub: RawMesh,
+) -> u32 {
+    if vert_stamp[g_idx] == stamp {
+        return vert_remap[g_idx]
+    }
+    let local = sub.positions.len().to_u32()
+    vert_stamp[g_idx] = stamp
+    vert_remap[g_idx] = local
+    let (n, tint, mw) = raw_mesh_vertex_attrs(mesh, g_idx)
+    push_vert(mut sub, mesh.positions[g_idx], n, tint, mw)
+    local
+}

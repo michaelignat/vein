@@ -18,6 +18,7 @@ pub const GPU_ASSET_RED_ALDER: u32 = 17u32
 pub const GPU_ASSET_SALAL_SHRUB: u32 = 18u32
 pub const GPU_ASSET_RIVER_BOULDERS: u32 = 19u32
 pub const GPU_ASSET_CHANTERELLES: u32 = 20u32
+pub const GPU_ASSET_ALPINE_HORIZON: u32 = 21u32
 const MAX_VOXEL_GI_BRICKS: u64 = 2048u64
 // Matches Metal 3 Apple9 2D indirect mesh grid safe capacity: floor(1048575 / 1024) * 1024,
 // well within Vulkan 1.3's 4,194,304 minimum.
@@ -492,11 +493,12 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
     }
     let eye = preset_camera_eye(preset, GPU_FOREST_TERRAIN_SEED)
 
-    let clusters: Vec<NativeClusterHeader> = Vec.with_capacity(2048u64)
-    let vertices: Vec<NativeClusterVertex> = Vec.with_capacity(65536u64)
-    let triangles: Vec<u32> = Vec.with_capacity(131072u64)
+    let clusters: Vec<NativeClusterHeader> = Vec.with_capacity(8192u64)
+    let vertices: Vec<NativeClusterVertex> = Vec.with_capacity(262144u64)
+    let triangles: Vec<u32> = Vec.with_capacity(524288u64)
 
-    // 0: Terrain patch CLOD + height/normal field matching scatter_groundcover.slang.
+    // 0: Single-LOD exact terrain patch + height/normal field matching scatter_groundcover.slang
+    //    (single-LOD meshlets keep perimeter vertices bitwise locked to the M18 alpine horizon ring).
     let terrain_raw = match preset {
         .Clearing => geom.gen_terrain_patch_with_creek(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
         .Dense => geom.gen_terrain_patch(origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED)
@@ -511,11 +513,14 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
         inv_step: terrain_inv_step,
         res: terrain_res,
     }
+    let horizon_raw = geom.gen_alpine_horizon_ring(
+        terrain_raw, origin_x, origin_z, patch_size, grid_cells, GPU_FOREST_TERRAIN_SEED,
+    )
     let terrain_tris = terrain_raw.indices.len() / 3u64
-    let terrain_dag = geom.clod_build(terrain_raw, 5u32)
+    let terrain_cooked = geom.meshlet_build(terrain_raw, 0.0, std.f32.MAX, 0u32)
     let range_terrain = append_mesh_buffers(
         0u32, core.MAT_TERRAIN, terrain_tris,
-        terrain_dag.clusters, terrain_dag.vertices, terrain_dag.packed_triangles,
+        terrain_cooked.clusters, terrain_cooked.vertices, terrain_cooked.packed_triangles,
         mut clusters, mut vertices, mut triangles,
     )
 
@@ -699,6 +704,15 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
         mut clusters, mut vertices, mut triangles,
     )
 
+    // 21: M18 Endless Alpine Mountain Horizon ring stitched to terrain_raw perimeter.
+    let horizon_tris = horizon_raw.indices.len() / 3u64
+    let horizon_cooked = geom.cook_horizon_meshlets(horizon_raw)
+    let range_horizon = append_mesh_buffers(
+        GPU_ASSET_ALPINE_HORIZON, core.MAT_HORIZON, horizon_tris,
+        horizon_cooked.clusters, horizon_cooked.vertices, horizon_cooked.packed_triangles,
+        mut clusters, mut vertices, mut triangles,
+    )
+
     let groundcover_species: Vec<NativeGroundcoverSpecies> = [
         NativeGroundcoverSpecies {
             asset_id: range_gc_grass.asset_id,
@@ -756,26 +770,6 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
 
     match preset {
         .Clearing => {
-            // 15: M16 Alpine Creek water ribbon (MAT_WATER skips CSM shadows in cull_clusters.slang).
-            let water_raw = geom.gen_creek_water_mesh(-31.0, 14.0, 120u32, 14u32, GPU_FOREST_TERRAIN_SEED)
-            let water_tris = water_raw.indices.len() / 3u64
-            let water_cooked = geom.meshlet_build(water_raw, 0.0, std.f32.MAX, 0u32)
-            let range_water = append_mesh_buffers(
-                GPU_ASSET_CREEK_WATER, core.MAT_WATER, water_tris,
-                water_cooked.clusters, water_cooked.vertices, water_cooked.packed_triangles,
-                mut clusters, mut vertices, mut triangles,
-            )
-            place_instance(
-                range_water,
-                core.vec3_zero(),
-                core.quat_identity(),
-                core.vec3(1.0, 1.0, 1.0),
-                700u32,
-                mut instances,
-                mut work_items,
-                mut total_raw_triangles,
-            )
-
             // 4 Hero foreground Douglas Firs framing the sunlit clearing.
             let hero_coords: [(f32, f32, f32, f32, f32); 4] = [
                 (-13.2, -10.8, 0.40, 1.04, 1.08),
@@ -1011,6 +1005,26 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
                 range_boulder, range_log, range_fern, range_stump, range_nurse_log,
                 mut instances, mut work_items, mut total_raw_triangles,
             )
+            // 15: M16 Alpine Creek water ribbon placed immediately before range_horizon so
+            // vein_compute_shadow_work_prefix trims BOTH MAT_WATER and MAT_HORIZON from CSM.
+            let water_raw = geom.gen_creek_water_mesh(-31.0, 14.0, 120u32, 14u32, GPU_FOREST_TERRAIN_SEED)
+            let water_tris = water_raw.indices.len() / 3u64
+            let water_cooked = geom.meshlet_build(water_raw, 0.0, std.f32.MAX, 0u32)
+            let range_water = append_mesh_buffers(
+                GPU_ASSET_CREEK_WATER, core.MAT_WATER, water_tris,
+                water_cooked.clusters, water_cooked.vertices, water_cooked.packed_triangles,
+                mut clusters, mut vertices, mut triangles,
+            )
+            place_instance(
+                range_water,
+                core.vec3_zero(),
+                core.quat_identity(),
+                core.vec3(1.0, 1.0, 1.0),
+                700u32,
+                mut instances,
+                mut work_items,
+                mut total_raw_triangles,
+            )
         }
         .Dense => {
             // 4 Hero Douglas Firs + 4 Hero Blue Spruces in the near foreground framing the dense forest view.
@@ -1152,6 +1166,19 @@ pub fn pack_gpu_forest(preset: GpuForestPreset) -> PackedGpuForest {
             )
         }
     }
+
+    // Static final instance: M18 Endless Alpine Mountain Horizon ring placed VERY LAST
+    // so its work items form a contiguous suffix at the end of static_work_count (zero CSM cost).
+    place_instance(
+        range_horizon,
+        core.vec3_zero(),
+        core.quat_identity(),
+        core.vec3(1.0, 1.0, 1.0),
+        900u32,
+        mut instances,
+        mut work_items,
+        mut total_raw_triangles,
+    )
 
     let static_instance_count = instances.len().to_u32()
     let static_work_count = work_items.len().to_u32()

@@ -1,0 +1,292 @@
+namespace geom
+
+test "gen_alpine_horizon_ring stitches bitwise to terrain perimeter across all presets and CPU preview" {
+    let seed: u32 = 101u32
+    let cases: [(f32, f32, f32, u32, bool); 4] = [
+        (-80.0, -120.0, 160.0, 256u32, true),   // .Clearing with creek
+        (-160.0, -240.0, 320.0, 96u32, false),  // .Dense (2:1 angular refinement)
+        (-240.0, -360.0, 480.0, 96u32, false),  // .Aerial (2:1 angular refinement)
+        (-55.0, -75.0, 110.0, 160u32, true),    // CPU preview-forest with creek
+    ]
+
+    for c in 0u64..4u64 {
+        let (ox, oz, size, cells, with_creek) = cases[c]
+        let terrain = if with_creek {
+            gen_terrain_patch_with_creek(ox, oz, size, cells, seed)
+        } else {
+            gen_terrain_patch(ox, oz, size, cells, seed)
+        }
+        let horizon = gen_alpine_horizon_ring(terrain, ox, oz, size, cells, seed)
+        assert !horizon.two_sided
+        assert horizon.positions.len() > 0u64
+        assert horizon.indices.len() > 0u64
+
+        // Bitwise exact seam: zero position/normal/tint discrepancy on all 4 * grid_cells perimeter vertices.
+        let seam_err = terrain_and_horizon_seam_max_error(terrain, horizon, cells)
+        assert seam_err == 0.0
+
+        let perim_len = 4u64 * cells.to_u64()
+        let ring0_len = perim_len
+        // Verify ring 0 has sub == 0 and outer rim vertices have sub == 15, all MAT_HORIZON with zero wind.
+        for i in 0u64..horizon.positions.len() {
+            let p = horizon.positions[i]
+            let n = horizon.normals[i]
+            assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+            assert std.f32.is_finite(n.x) && std.f32.is_finite(n.y) && std.f32.is_finite(n.z)
+            assert std.f32.abs(core.vec3_len(n) - 1.0) < 1.0e-3
+            assert n.y > 0.0
+
+            let (mat_id, sub, bend, flutter) = core.unpack_material_wind(horizon.material_wind[i])
+            assert mat_id == core.MAT_HORIZON
+            assert bend == 0u8 && flutter == 0u8
+            if i < ring0_len {
+                assert sub == 0u32
+            }
+        }
+
+        // Last ring (outer boundary at r = 1840 m) must have full horizon blend (sub == 15).
+        let outer_cols = if perim_len <= 400u64 { perim_len * 2u64 } else { perim_len }
+        let last_ring_start = horizon.positions.len() - outer_cols
+        for i in last_ring_start..horizon.positions.len() {
+            let (_, sub, _, _) = core.unpack_material_wind(horizon.material_wind[i])
+            assert sub == 15u32
+        }
+
+        // Every triangle must be valid, non-degenerate, and strictly upward-facing CCW (cross.y > 0).
+        let tri_count = horizon.indices.len() / 3u64
+        assert tri_count * 3u64 == horizon.indices.len()
+        for t in 0u64..tri_count {
+            let i0 = horizon.indices[t * 3u64].to_u64()
+            let i1 = horizon.indices[t * 3u64 + 1u64].to_u64()
+            let i2 = horizon.indices[t * 3u64 + 2u64].to_u64()
+            assert i0 < horizon.positions.len()
+            assert i1 < horizon.positions.len()
+            assert i2 < horizon.positions.len()
+            assert i0 != i1 && i1 != i2 && i2 != i0
+            let p0 = horizon.positions[i0]
+            let p1 = horizon.positions[i1]
+            let p2 = horizon.positions[i2]
+            let cr = core.vec3_cross(core.vec3_sub(p1, p0), core.vec3_sub(p2, p0))
+            assert std.f32.is_finite(cr.y) && cr.y > 0.0
+        }
+    }
+}
+
+test "gen_alpine_horizon_ring handles invalid inputs safely without panicking" {
+    let small = gen_terrain_patch(-10.0, -10.0, 20.0, 4u32, 101u32)
+    assert gen_alpine_horizon_ring(small, -10.0, -10.0, 20.0, 1u32, 101u32).positions.len() == 0u64
+    assert gen_alpine_horizon_ring(small, -10.0, -10.0, 0.0, 4u32, 101u32).positions.len() == 0u64
+    assert gen_alpine_horizon_ring(small, -10.0, -10.0, -20.0, 4u32, 101u32).positions.len() == 0u64
+    // Mismatched grid_cells exceeding terrain vertex buffer returns empty mesh cleanly.
+    assert gen_alpine_horizon_ring(small, -10.0, -10.0, 20.0, 8u32, 101u32).positions.len() == 0u64
+    assert terrain_and_horizon_seam_max_error(small, raw_mesh_new(0u64, 0u64, false), 4u32) > 1.0
+}
+
+test "alpine horizon layers foothill valley saddle, Olympic middle range, and Cascade high massif along -Z" {
+    let seed: u32 = 101u32
+    // .Clearing patch: origin (-80, -120), patch_size 160 -> center (0, -40), half 80.
+    let cx: f32 = 0.0
+    let cz: f32 = -40.0
+    let half: f32 = 80.0
+
+    // Sample maximum heights and angular elevations (deg above clearing camera eye) along -Z ray.
+    let eye_y = terrain_height(0.6, 4.8, seed) + 4.1
+    let rad_to_deg: f32 = 180.0 / std.f32.PI
+
+    let foothill_saddle_max: f32 = -1.0e9
+    let foothill_deg: f32 = -90.0
+    for step in 0u32..40u32 {
+        let r = 360.0 + step.to_f32() * 6.0
+        let wz = cz - r
+        let h = alpine_horizon_height(cx, wz, cx, cz, half, seed)
+        if h > foothill_saddle_max { foothill_saddle_max = h }
+        let deg = std.f32.atan2(h - eye_y, 4.8 - wz) * rad_to_deg
+        if deg > foothill_deg { foothill_deg = deg }
+    }
+
+    // Flanking foothill shoulders at +/-24 deg off -Z rise clearly above the valley saddle.
+    let shoulder_max: f32 = -1.0e9
+    let sh_ux: f32 = -0.42
+    let sh_uz: f32 = -std.f32.sqrt(1.0 - sh_ux * sh_ux)
+    for step in 0u32..40u32 {
+        let r = 360.0 + step.to_f32() * 6.0
+        let h = alpine_horizon_height(cx + sh_ux * r, cz + sh_uz * r, cx, cz, half, seed)
+        if h > shoulder_max { shoulder_max = h }
+    }
+
+    let middle_range_max: f32 = -1.0e9
+    let mid_deg: f32 = -90.0
+    for step in 0u32..60u32 {
+        let r = 740.0 + step.to_f32() * 6.0
+        let wz = cz - r
+        let h = alpine_horizon_height(cx, wz, cx, cz, half, seed)
+        if h > middle_range_max { middle_range_max = h }
+        let deg = std.f32.atan2(h - eye_y, 4.8 - wz) * rad_to_deg
+        if deg > mid_deg { mid_deg = deg }
+    }
+
+    let cascade_massif_max: f32 = -1.0e9
+    let cascade_deg: f32 = -90.0
+    for step in 0u32..80u32 {
+        let r = 1220.0 + step.to_f32() * 6.0
+        let wz = cz - r
+        let h = alpine_horizon_height(cx, wz, cx, cz, half, seed)
+        if h > cascade_massif_max { cascade_massif_max = h }
+        let deg = std.f32.atan2(h - eye_y, 4.8 - wz) * rad_to_deg
+        if deg > cascade_deg { cascade_deg = deg }
+    }
+
+    let outer_rim_h = alpine_horizon_height(cx, cz - 1840.0, cx, cz, half, seed)
+
+    // Strict depth-layered silhouette: valley saddle < shoulders & middle range < Cascade massif (> 320 m),
+    // with strictly increasing angular elevation across the 3 ranges (foothill_deg < mid_deg < cascade_deg).
+    assert foothill_saddle_max < shoulder_max - 15.0
+    assert foothill_saddle_max < middle_range_max - 40.0
+    assert middle_range_max < cascade_massif_max - 100.0
+    assert cascade_massif_max > 320.0
+    assert foothill_deg < mid_deg - 1.5
+    assert mid_deg < cascade_deg - 3.0
+    assert cascade_deg > 11.0
+    // Outer reverse slope drops cleanly below the Cascade crest so the boundary stays occluded.
+    assert outer_rim_h < 60.0
+    assert outer_rim_h < cascade_massif_max - 240.0
+}
+
+test "gen_alpine_horizon_ring cooks into tight bounded meshlet clusters" {
+    let seed: u32 = 101u32
+    let terrain = gen_terrain_patch(-160.0, -240.0, 320.0, 96u32, seed)
+    let horizon = gen_alpine_horizon_ring(terrain, -160.0, -240.0, 320.0, 96u32, seed)
+    let expected_tris = (horizon.indices.len() / 3u64).to_u32()
+
+    // Spatially tiled horizon cooking guarantees zero oversized octant-jump spheres (< 400 m).
+    let cooked = cook_horizon_meshlets(horizon)
+    assert cooked.clusters.len() >= 100u64
+    assert cooked.clusters.len() <= 2400u64
+
+    let cooked_tris: u32 = 0u32
+    let max_radius: f32 = 0.0
+    for i in 0u64..cooked.clusters.len() {
+        let ch = cooked.clusters[i]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        assert std.f32.is_finite(ch.radius) && ch.radius > 0.0
+        if ch.radius > max_radius { max_radius = ch.radius }
+        cooked_tris += tc
+    }
+    assert cooked_tris == expected_tris
+    assert max_radius < 250.0
+
+    // Direct meshlet_build also conserves all triangles and keeps >90% of clusters under 400 m.
+    let direct = meshlet_build(horizon, 0.0, std.f32.MAX, 0u32)
+    assert direct.clusters.len() >= 100u64
+    let direct_tris: u32 = 0u32
+    let tight_count: u64 = 0u64
+    for i in 0u64..direct.clusters.len() {
+        let ch = direct.clusters[i]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        if ch.radius < 400.0 { tight_count += 1u64 }
+        direct_tris += tc
+    }
+    assert direct_tris == expected_tris
+    assert tight_count * 100u64 >= direct.clusters.len() * 90u64
+}
+
+test "cook_horizon_meshlets preserves all triangles with tight spheres on 256-cell Clearing horizon" {
+    let seed: u32 = 101u32
+    let terrain = gen_terrain_patch_with_creek(-80.0, -120.0, 160.0, 256u32, seed)
+    let horizon = gen_alpine_horizon_ring(terrain, -80.0, -120.0, 160.0, 256u32, seed)
+    let expected_tris = (horizon.indices.len() / 3u64).to_u32()
+    assert expected_tris == HORIZON_TOTAL_RINGS * 4u32 * 256u32 * 2u32
+
+    let cooked = cook_horizon_meshlets(horizon)
+    assert cooked.clusters.len() >= 800u64
+    assert cooked.clusters.len() <= 2400u64
+
+    let cooked_tris: u32 = 0u32
+    let max_radius: f32 = 0.0
+    for i in 0u64..cooked.clusters.len() {
+        let ch = cooked.clusters[i]
+        let (vc, tc) = core.unpack_cluster_counts(ch.counts)
+        assert vc > 0u32 && vc <= core.MESHLET_MAX_VERTS
+        assert tc > 0u32 && tc <= core.MESHLET_MAX_TRIS
+        assert std.f32.is_finite(ch.radius) && ch.radius > 0.0
+        if ch.radius > max_radius { max_radius = ch.radius }
+        cooked_tris += tc
+    }
+    assert cooked_tris == expected_tris
+    assert max_radius < 250.0
+}
+
+@derive(Copy, Eq)
+priv struct HorizonHalfEdge {
+    undirected_key: u64
+    forward: bool
+    u: u32
+    v: u32
+}
+
+test "gen_alpine_horizon_ring is watertight 2-manifold across 2:1 angular transition band 5 -> 6" {
+    let seed: u32 = 101u32
+    let cells: u32 = 32u32
+    let perim_cols: u32 = 4u32 * cells
+    let outer_cols: u32 = perim_cols * 2u32
+    let terrain = gen_terrain_patch(-160.0, -240.0, 320.0, cells, seed)
+    let horizon = gen_alpine_horizon_ring(terrain, -160.0, -240.0, 320.0, cells, seed)
+
+    let total_verts = horizon.positions.len().to_u32()
+    let last_ring_start = total_verts - outer_cols
+    let tri_count = horizon.indices.len() / 3u64
+    let edges: Vec<HorizonHalfEdge> = Vec.with_capacity(tri_count * 3u64)
+
+    for t in 0u64..tri_count {
+        let i0 = horizon.indices[t * 3u64]
+        let i1 = horizon.indices[t * 3u64 + 1u64]
+        let i2 = horizon.indices[t * 3u64 + 2u64]
+        let pairs: [(u32, u32); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+        for k in 0u64..3u64 {
+            let (a, b) = pairs[k]
+            let (lo, hi, fwd) = if a < b { (a, b, true) } else { (b, a, false) }
+            edges.push(HorizonHalfEdge {
+                undirected_key: (lo.to_u64() << 32u64) | hi.to_u64(),
+                forward: fwd,
+                u: lo,
+                v: hi,
+            })
+        }
+    }
+
+    std.sort.sort_by_key(mut edges) { e => e.undirected_key }
+
+    let boundary_inner: u32 = 0u32
+    let boundary_outer: u32 = 0u32
+    let interior_edges: u64 = 0u64
+    let i: u64 = 0u64
+    while i < edges.len() {
+        let key = edges[i].undirected_key
+        let run_end = i + 1u64
+        while run_end < edges.len() && edges[run_end].undirected_key == key {
+            run_end += 1u64
+        }
+        let mult = run_end - i
+        if mult == 1u64 {
+            let e = edges[i]
+            let on_inner = e.u < perim_cols && e.v < perim_cols
+            let on_outer = e.u >= last_ring_start && e.v >= last_ring_start
+            // Zero cracks or T-junctions allowed anywhere inside the ring or across band 5 -> 6.
+            assert on_inner || on_outer
+            if on_inner { boundary_inner += 1u32 } else { boundary_outer += 1u32 }
+        } else {
+            // Every interior edge must be shared by exactly 2 oppositely-oriented triangles.
+            assert mult == 2u64
+            assert edges[i].forward != edges[i + 1u64].forward
+            interior_edges += 1u64
+        }
+        i = run_end
+    }
+    assert boundary_inner == perim_cols
+    assert boundary_outer == outer_cols
+    assert interior_edges > 0u64
+}

@@ -17,6 +17,8 @@
 #define VEIN_SHADOW_MAP_SIZE 2048u
 #define VEIN_PBR_LAYER_COUNT 6u
 #define VEIN_PBR_TEX_SIZE 1024u
+#define VEIN_MAT_WATER 7u
+#define VEIN_MAT_HORIZON 8u
 #define VEIN_SCATTER_GRID_DIM 640u
 #define VEIN_SCATTER_THREADGROUPS ((VEIN_SCATTER_GRID_DIM * VEIN_SCATTER_GRID_DIM) / 64u)
 #define VEIN_SCATTER_DEFAULT_CELL_SIZE 0.12f
@@ -82,6 +84,10 @@ static inline int32_t vein_validate_scene_upload_desc(const VeinSceneUploadDesc 
 
 static inline int32_t vein_validate_scene_upload(const VeinSceneUploadDesc *desc) {
     if (vein_validate_scene_upload_desc(desc) != 0) {
+        return -1;
+    }
+    // Bit 31 is reserved for VEIN_CULL_DYNAMIC_WORK_FLAG.
+    if (desc->work_item_count > 0x7FFFFFFFu) {
         return -1;
     }
     for (uint32_t i = 0u; i < desc->cluster_count; ++i) {
@@ -242,6 +248,30 @@ static inline uint32_t vein_clamp_max_visible_clusters(
         max_vis = hw_dispatch_limit;
     }
     return max_vis;
+}
+
+static inline uint32_t vein_compute_shadow_work_prefix(
+    const VeinInstanceGpu *instances,
+    uint32_t instance_count,
+    const VeinCullWorkItem *work_items,
+    uint32_t static_work_count
+) {
+    if (!instances || !work_items || instance_count == 0u || static_work_count == 0u) {
+        return static_work_count;
+    }
+    uint32_t n = static_work_count;
+    while (n > 0u) {
+        const uint32_t inst_idx = work_items[n - 1u].instance_index;
+        if (inst_idx >= instance_count) {
+            break;
+        }
+        const uint32_t mat_id = instances[inst_idx].material_id;
+        if (mat_id != VEIN_MAT_HORIZON && mat_id != VEIN_MAT_WATER) {
+            break;
+        }
+        --n;
+    }
+    return n;
 }
 
 static inline int32_t vein_prepare_work_items(

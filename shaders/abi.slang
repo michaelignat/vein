@@ -17,6 +17,7 @@ public static const uint MAT_MOSS = 4u;
 public static const uint MAT_FERN = 5u;
 public static const uint MAT_CHARACTER = 6u;
 public static const uint MAT_WATER = 7u;
+public static const uint MAT_HORIZON = 8u;
 
 // 48 bytes
 public struct InstanceGpu {
@@ -482,6 +483,39 @@ public float3 evaluatePhysicalSky(float3 rayDir, float3 sunDir, float sunIntensi
 
 public float3 evaluatePhysicalSkyNoSunDisk(float3 rayDir, float3 sunDir, float sunIntensity) {
     return evaluatePhysicalSkyCore(rayDir, sunDir, sunIntensity, false);
+}
+
+// Height-integrated analytical optical depth factor phi(x) = (1 - exp(-x)) / x
+// with Taylor expansion near zero and clamped exponent to avoid FP32 overflow.
+float opticalDepthPhi(float x) {
+    float xc = clamp(x, -12.0, 20.0);
+    if (abs(xc) < 1e-3) {
+        return 1.0 - 0.5 * xc + (xc * xc) * (1.0 / 6.0);
+    }
+    return (1.0 - exp(-xc)) / xc;
+}
+
+// Height-integrated PNW aerial transmittance (Rayleigh + maritime aerosol + low valley mist)
+// starting at altitude h0 above groundY along unit rayDir over distance tailDist (meters).
+public float3 evaluateAlpineAerialTransmittance(float h0, float rayDirY, float tailDist) {
+    if (tailDist <= 1e-4) {
+        return float3(1.0, 1.0, 1.0);
+    }
+    float h = max(h0, 0.0);
+    float I_R = exp(-h * (1.0 / 8000.0)) * tailDist * opticalDepthPhi(rayDirY * tailDist * (1.0 / 8000.0));
+    float I_M = exp(-h * (1.0 / 420.0))  * tailDist * opticalDepthPhi(rayDirY * tailDist * (1.0 / 420.0));
+    float I_V = exp(-h * (1.0 / 85.0))   * tailDist * opticalDepthPhi(rayDirY * tailDist * (1.0 / 85.0));
+
+    const float3 betaR = float3(0.046, 0.108, 0.265) / 5200.0;
+    const float3 betaM = float3(0.000234, 0.000220, 0.000202);
+    const float3 betaV = float3(0.000122, 0.000126, 0.000133);
+
+    float3 tau = max(betaR * I_R + betaM * I_M + betaV * I_V, float3(0.0, 0.0, 0.0));
+    return exp(-min(tau, float3(80.0, 80.0, 80.0)));
+}
+
+public float evaluateAlpineAirlightGain(float dist) {
+    return lerp(0.22, 1.0, smoothstep(500.0, 2600.0, dist));
 }
 
 // 37-degree 2D rotation for anti-tiling and organic multi-octave noise.

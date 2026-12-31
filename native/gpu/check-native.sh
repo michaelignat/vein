@@ -679,6 +679,39 @@ int main(int argc, char **argv) {
     assert(item_count == 6u && items == owned && items[5].instance_index == 1u && items[5].cluster_index == 2u);
     free(owned);
 
+    // M18 shadow work prefix trimming tests (zero CSM cost for trailing MAT_HORIZON / MAT_WATER).
+    {
+        assert(VEIN_MAT_WATER == 7u);
+        assert(VEIN_MAT_HORIZON == 8u);
+        assert(vein_compute_shadow_work_prefix(NULL, 0u, NULL, 0u) == 0u);
+        assert(vein_compute_shadow_work_prefix(NULL, 0u, NULL, 4u) == 4u);
+
+        VeinInstanceGpu sw_inst[4];
+        memset(sw_inst, 0, sizeof(sw_inst));
+        sw_inst[0].material_id = 0u;                // MAT_TERRAIN (shadow caster)
+        sw_inst[1].material_id = 1u;                // MAT_BARK (shadow caster)
+        sw_inst[2].material_id = VEIN_MAT_WATER;    // non-caster
+        sw_inst[3].material_id = VEIN_MAT_HORIZON;  // non-caster
+
+        VeinCullWorkItem sw_mixed[6] = {
+            { 0u, 0u }, { 2u, 0u }, { 1u, 0u }, { 2u, 1u }, { 3u, 0u }, { 3u, 1u },
+        };
+        // Trims trailing water + horizon (indices 3, 4, 5) and stops at bark caster (index 2).
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, sw_mixed, 6u) == 3u);
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, sw_mixed, 3u) == 3u);
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, sw_mixed, 0u) == 0u);
+        assert(vein_compute_shadow_work_prefix(sw_inst, 0u, sw_mixed, 6u) == 6u);
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, NULL, 6u) == 6u);
+
+        // All trailing items are horizon/water -> trims all the way to 0.
+        VeinCullWorkItem sw_all_non_casters[3] = { { 2u, 0u }, { 3u, 0u }, { 3u, 1u } };
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, sw_all_non_casters, 3u) == 0u);
+
+        // Out-of-bounds instance index stops scan conservatively without UB.
+        VeinCullWorkItem sw_oob[2] = { { 3u, 0u }, { 99u, 0u } };
+        assert(vein_compute_shadow_work_prefix(sw_inst, 4u, sw_oob, 2u) == 2u);
+    }
+
     // Groundcover desc validation & null-guard checks.
     const float dummy_terrain[4 * 4] = {0};
     const VeinGroundcoverSpecies dummy_species[1] = { { 10u, 0u, 1u, 2u } };

@@ -1404,6 +1404,380 @@ test "M16 MAT_TERRAIN wet shoreline darkens creek banks relative to dry terrain"
     assert wet_graze_l > full_l * 1.4
 }
 
+test "M18 MAT_HORIZON is excluded from shadow map fitting/casting and renders finite seamless alpine slopes" {
+    let w: u32 = 96u32
+    let h: u32 = 64u32
+    let terrain = gen_terrain_patch(-40.0, -40.0, 80.0, 16u32, 101u32)
+    let horizon = gen_alpine_horizon_ring(terrain, -40.0, -40.0, 80.0, 16u32, 101u32)
+    let (hor_all_nc, hor_has_nc) = preview_mesh_non_caster_flags(horizon)
+    let (terr_all_nc, terr_has_nc) = preview_mesh_non_caster_flags(terrain)
+    assert hor_all_nc && hor_has_nc && preview_mesh_is_pure_horizon(horizon)
+    assert !terr_all_nc && !terr_has_nc && !preview_mesh_is_pure_horizon(terrain)
+
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, terrain_height(0.0, 8.0, 101u32) + 4.0, 8.0),
+        target: core.vec3(0.0, terrain_height(0.0, -18.0, 101u32) + 2.5, -18.0),
+        fov_y_rad: 0.78,
+    }
+    let light = PreviewLight {
+        sun_dir: core.vec3_normalize(core.vec3(0.60, 0.41, -0.68)),
+        sun_color: core.vec3(9.8, 6.6, 3.6),
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let fog = core.vec3(0.17, 0.25, 0.36)
+    let basis = preview_make_camera_basis(cam, w, h)
+    let sun_dir = preview_normalize_sun_dir(light.sun_dir)
+
+    // 1) Shadow map bounds and texel density must be identical with or without the 3.68 km MAT_HORIZON ring.
+    let meshes_with_h: Vec<RawMesh> = [terrain, horizon]
+    let insts_no_h: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let insts_with_h: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let setup_no_h = preview_prepare_scene_setup(meshes_with_h, insts_no_h, cam, basis, sun_dir)
+    let setup_with_h = preview_prepare_scene_setup(meshes_with_h, insts_with_h, cam, basis, sun_dir)
+    assert setup_no_h.shadow.enabled && setup_with_h.shadow.enabled
+    assert std.f32.abs(setup_no_h.shadow.texel_world - setup_with_h.shadow.texel_world) < 1.0e-6
+    assert std.f32.abs(setup_no_h.shadow.inv_span_x - setup_with_h.shadow.inv_span_x) < 1.0e-6
+    assert std.f32.abs(setup_no_h.shadow.inv_span_y - setup_with_h.shadow.inv_span_y) < 1.0e-6
+    assert setup_with_h.inst_bounds.len() == 2u64
+    assert setup_with_h.inst_bounds[1u64].max.x - setup_with_h.inst_bounds[1u64].min.x > 3000.0
+
+    // 2) An overhead MAT_HORIZON plane must never cast opaque shadows onto foreground ground beneath it.
+    let ground = preview_test_ground_plane(6.0, 0.0)
+    let horizon_canopy = preview_test_horizon_plane(1.8, 2.6, 15u32)
+    let sh_meshes: Vec<RawMesh> = [ground, horizon_canopy]
+    let sh_cam = PreviewCamera {
+        eye: core.vec3(0.0, 1.2, 5.5),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.72,
+    }
+    let top_sun = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(3.0, 2.8, 2.4),
+        sky_color: core.vec3(0.35, 0.50, 0.78),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+    let sh_ground_only: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let sh_with_horizon: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let img_no_h_canopy = render_scene_preview(sh_meshes, sh_ground_only, sh_cam, top_sun, fog, 0.0, 64u32, 48u32)
+    let img_with_h_canopy = render_scene_preview(sh_meshes, sh_with_horizon, sh_cam, top_sun, fog, 0.0, 64u32, 48u32)
+    let luma_ground = preview_test_pixel_luma(img_no_h_canopy, 64u32, 32u32, 24u32)
+    let luma_under_h = preview_test_pixel_luma(img_with_h_canopy, 64u32, 32u32, 24u32)
+    assert std.i32.abs(luma_ground.to_i32() - luma_under_h.to_i32()) <= 2
+
+    // 3) Shading parity: horizon_blend == 0.0 matches MAT_TERRAIN (wet = 0) seamlessly, and
+    //    forested/granite/snow slopes at full horizon_blend == 1.0 produce finite positive radiance.
+    let ctx = PreviewRenderContext {
+        basis: basis, sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: fog, fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(cam.eye.y, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: true,
+        width: w, height: h, srgb_lut: preview_build_srgb_lut(),
+    }
+    let seam_pos = core.vec3(12.0, 2.0, -40.0)
+    let seam_n = core.vec3_normalize(core.vec3(0.08, 0.99, 0.10))
+    let seam_tint = core.vec3(0.06, 0.08, 0.04)
+    let terr_at_seam = preview_shade_surface_with_wetness(
+        seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_TERRAIN, 0u32, false, false, ctx,
+    )
+    let hor_at_seam = preview_shade_surface_with_wetness(
+        seam_pos, seam_n, seam_tint, 0.85, 0.0, core.MAT_HORIZON, 0u32, false, false, ctx,
+    )
+    assert std.f32.abs(terr_at_seam.x - hor_at_seam.x) < 1.0e-5
+    assert std.f32.abs(terr_at_seam.y - hor_at_seam.y) < 1.0e-5
+    assert std.f32.abs(terr_at_seam.z - hor_at_seam.z) < 1.0e-5
+
+    let forest_mtn = preview_shade_surface_with_wetness(
+        core.vec3(14.0, 68.0, -480.0), core.vec3_normalize(core.vec3(0.18, 0.92, 0.34)),
+        core.vec3(0.025, 0.065, 0.032), 0.80, 1.0, core.MAT_HORIZON, 15u32, false, false, ctx,
+    )
+    let rock_mtn = preview_shade_surface_with_wetness(
+        core.vec3(-80.0, 165.0, -920.0), core.vec3_normalize(core.vec3(0.55, 0.58, 0.60)),
+        core.vec3(0.20, 0.21, 0.20), 0.72, 1.0, core.MAT_HORIZON, 15u32, false, false, ctx,
+    )
+    let snow_peak = preview_shade_surface_with_wetness(
+        core.vec3(-40.0, 295.0, -1470.0), core.vec3_normalize(core.vec3(0.20, 0.92, 0.34)),
+        core.vec3(0.74, 0.78, 0.83), 0.94, 1.0, core.MAT_HORIZON, 15u32, false, false, ctx,
+    )
+    let samples: [core.Vec3; 3] = [forest_mtn, rock_mtn, snow_peak]
+    for i in 0u64..3u64 {
+        let s = samples[i]
+        assert std.f32.is_finite(s.x) && std.f32.is_finite(s.y) && std.f32.is_finite(s.z)
+        assert s.x >= 0.0 && s.y >= 0.0 && s.z >= 0.0
+    }
+    let snow_luma = 0.2126 * snow_peak.x + 0.7152 * snow_peak.y + 0.0722 * snow_peak.z
+    let forest_luma = 0.2126 * forest_mtn.x + 0.7152 * forest_mtn.y + 0.0722 * forest_mtn.z
+    assert snow_luma > forest_luma
+
+    // 4) End-to-end scene render with terrain + alpine horizon produces valid opaque pixels distinct from sky.
+    let img_no_h = render_scene_preview(meshes_with_h, insts_no_h, cam, light, fog, -2.0, w, h)
+    let img_with_h = render_scene_preview(meshes_with_h, insts_with_h, cam, light, fog, -2.0, w, h)
+    assert img_with_h.len() == w.to_u64() * h.to_u64() * 4u64
+    assert preview_test_all_alpha_opaque(img_with_h)
+    assert preview_test_count_diff_pixels(img_no_h, img_with_h) > 400u64
+}
+
+test "M18 alpine aerial perspective transitions C1 across PREVIEW_VOL_MAX_DIST_M and approaches disk-free sky at 1.6 km" {
+    let sun_dir = core.vec3_normalize(core.vec3(0.60, 0.41, -0.68))
+    let sun_color = core.vec3(9.8, 6.6, 3.6)
+    let light = PreviewLight {
+        sun_dir: sun_dir,
+        sun_color: sun_color,
+        sky_color: core.vec3(0.38, 0.58, 0.95),
+        ground_color: core.vec3(0.11, 0.17, 0.08),
+    }
+    let cam = PreviewCamera { eye: core.vec3(0.0, 4.0, 0.0), target: core.vec3(0.0, 6.0, -20.0), fov_y_rad: 0.78 }
+    let ctx = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.17, 0.25, 0.36),
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: true,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+
+    // 1) Transmittance monotonicity, bounds, and Taylor smoothness around ray_dir_y = 0.
+    let t_zero = preview_eval_alpine_aerial_transmittance(4.0, 0.05, 0.0)
+    assert t_zero.x == 1.0 && t_zero.y == 1.0 && t_zero.z == 1.0
+    let t_neg = preview_eval_alpine_aerial_transmittance(4.0, -0.0001, 1200.0)
+    let t_flat = preview_eval_alpine_aerial_transmittance(4.0, 0.0, 1200.0)
+    let t_pos = preview_eval_alpine_aerial_transmittance(4.0, 0.0001, 1200.0)
+    assert std.f32.is_finite(t_flat.x) && std.f32.is_finite(t_flat.y) && std.f32.is_finite(t_flat.z)
+    assert std.f32.abs(t_neg.x - t_flat.x) < 0.01 && std.f32.abs(t_pos.x - t_flat.x) < 0.01
+    assert t_flat.x > 0.0 && t_flat.x < 1.0
+
+    // 2) Zero discontinuity across PREVIEW_VOL_MAX_DIST_M (72.0 m) with C1 onset over [72..92 m].
+    let rd = core.vec3_normalize(core.vec3(-0.08, 0.09, -0.99))
+    let dark_conifer = core.vec3(0.02, 0.05, 0.02)
+    let at_70 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M - 2.0, ctx)
+    let at_72 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M, ctx)
+    let at_72_5 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M + 0.5, ctx)
+    let at_1600 = preview_apply_atmosphere(dark_conifer, rd, 1600.0, ctx)
+    let at_12000 = preview_apply_atmosphere(dark_conifer, rd, 12000.0, ctx)
+    let sky_no_disk = preview_eval_physical_sky_no_disk(rd, sun_dir, sun_color)
+
+    assert at_70.x == dark_conifer.x && at_70.y == dark_conifer.y && at_70.z == dark_conifer.z
+    assert at_72.x == dark_conifer.x && at_72.y == dark_conifer.y && at_72.z == dark_conifer.z
+    // C1 onset: 0.5 m past 72 m yields tail_dist = 0.25/40 = 0.00625 m -> negligible jump (< 1e-4).
+    assert std.f32.abs(at_72_5.x - at_72.x) < 1.0e-4
+    assert std.f32.abs(at_72_5.y - at_72.y) < 1.0e-4
+    assert std.f32.abs(at_72_5.z - at_72.z) < 1.0e-4
+
+    // At 1.6 km, attenuated maritime aerosol + valley mist + progressive airlight gain
+    // shift distant mountain radiance toward disk-free physical sky while keeping deep conifer
+    // silhouette contrast, and by 12 km converges closely to sky_no_disk.
+    let err_0 = core.vec3_len(core.vec3_sub(dark_conifer, sky_no_disk))
+    let err_1600 = core.vec3_len(core.vec3_sub(at_1600, sky_no_disk))
+    let err_12000 = core.vec3_len(core.vec3_sub(at_12000, sky_no_disk))
+    assert std.f32.is_finite(err_1600) && std.f32.is_finite(err_12000)
+    assert err_1600 < err_0 * 0.90
+    assert err_1600 > err_0 * 0.45
+    assert err_12000 < err_1600 * 0.35
+
+    // Progressive airlight gain bounds: 0.22 at <= 500 m, monotonic rise, 1.0 at >= 2600 m.
+    assert std.f32.abs(preview_eval_alpine_airlight_gain(400.0) - 0.22) < 1.0e-6
+    assert std.f32.abs(preview_eval_alpine_airlight_gain(500.0) - 0.22) < 1.0e-6
+    let g_mid = preview_eval_alpine_airlight_gain(1550.0)
+    assert g_mid > 0.55 && g_mid < 0.67
+    assert std.f32.abs(preview_eval_alpine_airlight_gain(2600.0) - 1.0) < 1.0e-6
+    assert std.f32.abs(preview_eval_alpine_airlight_gain(5000.0) - 1.0) < 1.0e-6
+
+    // Non-volumetric branch integrates dense foreground fog only to PREVIEW_VOL_MAX_DIST_M
+    // (C1 across 72 m, zero double attenuation of distant mountains).
+    let ctx_nonvol = PreviewRenderContext {
+        basis: preview_make_camera_basis(cam, 64u32, 64u32),
+        sun_dir: sun_dir, light: light, shadow: preview_shadow_map_disabled(),
+        fog_color: core.vec3(0.17, 0.25, 0.36),
+        fog_density: PREVIEW_SCENE_FOG_DENSITY,
+        fog_rho: preview_compute_fog_rho(4.0, 0.0, PREVIEW_SCENE_FOG_DENSITY),
+        ground_y: 0.0, volumetric_fog: false,
+        width: 64u32, height: 64u32, srgb_lut: preview_build_srgb_lut(),
+    }
+    let nv_72 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M, ctx_nonvol)
+    let nv_72_5 = preview_apply_atmosphere(dark_conifer, rd, PREVIEW_VOL_MAX_DIST_M + 0.5, ctx_nonvol)
+    let nv_1600 = preview_apply_atmosphere(dark_conifer, rd, 1600.0, ctx_nonvol)
+    assert std.f32.abs(nv_72_5.x - nv_72.x) < 1.0e-3
+    assert std.f32.abs(nv_72_5.y - nv_72.y) < 1.0e-3
+    assert std.f32.abs(nv_72_5.z - nv_72.z) < 1.0e-3
+    assert is_finite_f32(nv_1600.x) && nv_1600.z > nv_72.z
+
+    // Even when looking directly toward the sun, aerial airlight targets disk-free physical sky (no solar disk bleed).
+    let toward_sun_far = preview_apply_atmosphere(dark_conifer, sun_dir, 1600.0, ctx)
+    let sun_with_disk = preview_eval_physical_sky(sun_dir, sun_dir, sun_color)
+    let sun_no_disk = preview_eval_physical_sky_no_disk(sun_dir, sun_dir, sun_color)
+    assert sun_with_disk.x > sun_no_disk.x * 2.0
+    assert toward_sun_far.x <= sun_no_disk.x + 1.0e-3
+}
+
+test "M18 mixed-material shadow exclusion preserves opaque casters and pure horizon sorts last" {
+    let w: u32 = 96u32
+    let h: u32 = 64u32
+    // Mixed mesh: MAT_HORIZON vertices come FIRST (vertices 0..3 at x = 1400 m far away),
+    // followed by a foreground opaque MAT_TERRAIN ground + overhead occluder (vertices 4..11).
+    let mixed = preview_test_mixed_horizon_and_caster_mesh()
+    let (all_nc, has_nc) = preview_mesh_non_caster_flags(mixed)
+    assert !all_nc && has_nc && !preview_mesh_is_pure_horizon(mixed)
+
+    let cam = PreviewCamera {
+        eye: core.vec3(0.0, 4.8, 7.2),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.78,
+    }
+    let sun = PreviewLight {
+        sun_dir: core.vec3(0.0, 1.0, 0.0),
+        sun_color: core.vec3(3.0, 2.8, 2.4),
+        sky_color: core.vec3(0.35, 0.50, 0.78),
+        ground_color: core.vec3(0.08, 0.12, 0.06),
+    }
+
+    // 1) render_raw_mesh_preview: opaque triangles still cast crisp shadow despite MAT_HORIZON at vertex 0.
+    let raw_img = render_raw_mesh_preview(mixed, cam, sun, w, h)
+    let raw_sh = preview_test_pixel_luma(raw_img, w, 48u32, 36u32)
+    let raw_lit = preview_test_pixel_luma(raw_img, w, 82u32, 36u32)
+    assert raw_lit > raw_sh + 25u8
+
+    // 2) render_cooked_mesh_preview: cooked mixed mesh also preserves opaque shadow casting.
+    let cooked_mixed = meshlet_build(mixed, 0.0, std.f32.MAX, 0u32)
+    let (c_all_nc, c_has_nc) = preview_cooked_non_caster_flags(cooked_mixed)
+    assert !c_all_nc && c_has_nc
+    let cooked_img = render_cooked_mesh_preview(cooked_mixed, cam, sun, w, h, false)
+    let cooked_sh = preview_test_pixel_luma(cooked_img, w, 48u32, 36u32)
+    let cooked_lit = preview_test_pixel_luma(cooked_img, w, 82u32, 36u32)
+    assert cooked_lit > cooked_sh + 25u8
+
+    // 3) render_scene_preview: non-caster vertices at x = 1400 m in mixed mesh do not dilute shadow_bounds.
+    let pure_caster = preview_test_combined_shadow_mesh()
+    let basis = preview_make_camera_basis(cam, w, h)
+    let sun_dir = preview_normalize_sun_dir(sun.sun_dir)
+    let setup_pure = preview_prepare_scene_setup(
+        [pure_caster],
+        [PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }],
+        cam, basis, sun_dir,
+    )
+    let setup_mixed = preview_prepare_scene_setup(
+        [mixed],
+        [PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }],
+        cam, basis, sun_dir,
+    )
+    assert setup_pure.shadow.enabled && setup_mixed.shadow.enabled
+    assert std.f32.abs(setup_pure.shadow.texel_world - setup_mixed.shadow.texel_world) < 1.0e-5
+
+    // Pure MAT_WATER scene disables shadow map allocation cleanly.
+    let water_only = preview_test_water_plane(4.0, 0.0)
+    let setup_water = preview_prepare_scene_setup(
+        [water_only],
+        [PreviewInstance { mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) }],
+        cam, basis, sun_dir,
+    )
+    assert !setup_water.shadow.enabled
+
+    // 4) Aerial camera: pure MAT_HORIZON sorts deterministically AFTER all foreground instances
+    //    even when the horizon AABB center is closer to the aerial camera than foreground props.
+    let aerial_cam = PreviewCamera {
+        eye: core.vec3(0.0, 65.0, 5.0),
+        target: core.vec3(0.0, 0.0, 0.0),
+        fov_y_rad: 0.85,
+    }
+    let aerial_basis = preview_make_camera_basis(aerial_cam, w, h)
+    let horizon_ring = preview_test_horizon_plane(1800.0, 0.0, 15u32)
+    let fg_ground = preview_test_ground_plane(20.0, 0.0)
+    let fg_far_prop = preview_test_ground_plane(2.0, 0.0)
+    let aerial_meshes: Vec<RawMesh> = [horizon_ring, fg_ground, fg_far_prop]
+    let aerial_insts: Vec<PreviewInstance> = [
+        PreviewInstance { mesh_index: 0u32, pos: core.vec3(0.0, 10.0, 5.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 1u32, pos: core.vec3(0.0, 0.0, 0.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+        PreviewInstance { mesh_index: 2u32, pos: core.vec3(0.0, 0.0, -18.0), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0) },
+    ]
+    let aerial_setup = preview_prepare_scene_setup(aerial_meshes, aerial_insts, aerial_cam, aerial_basis, sun_dir)
+    let aerial_frustum = core.frustum_from_vp_rev_z(aerial_basis.vp)
+    let order = preview_collect_visible_instances(
+        aerial_insts, aerial_setup.inst_bounds, aerial_setup.mesh_is_pure_horizon,
+        aerial_meshes.len(), aerial_frustum, aerial_basis.eye,
+    )
+    assert order.len() == 3u64
+    assert order[0u64] == 1u64
+    assert order[1u64] == 2u64
+    assert order[2u64] == 0u64
+}
+
+priv fn preview_test_mixed_horizon_and_caster_mesh() -> RawMesh {
+    let hor_tint = core.pack_tint_ao(52u8, 86u8, 44u8, 220u8)
+    let hor_mw = core.pack_material_wind(core.MAT_HORIZON, 15u32, 0u8, 0u8)
+    let gnd_tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
+    let gnd_mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            // Vertices 0..3: far MAT_HORIZON quad (must be ignored by shadow bounds & casting).
+            core.vec3(1400.0, 0.0, -1400.0), core.vec3(1400.0, 0.0, -1380.0),
+            core.vec3(1420.0, 0.0, -1380.0), core.vec3(1420.0, 0.0, -1400.0),
+            // Vertices 4..7: foreground ground plane.
+            core.vec3(-6.0, 0.0, -6.0), core.vec3(-6.0, 0.0, 6.0),
+            core.vec3(6.0, 0.0, 6.0), core.vec3(6.0, 0.0, -6.0),
+            // Vertices 8..11: overhead opaque occluder casting shadow onto (0, 0, 0).
+            core.vec3(-1.3, 2.8, -1.3), core.vec3(-1.3, 2.8, 1.3),
+            core.vec3(1.3, 2.8, 1.3), core.vec3(1.3, 2.8, -1.3),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [
+            hor_tint, hor_tint, hor_tint, hor_tint,
+            gnd_tint, gnd_tint, gnd_tint, gnd_tint,
+            gnd_tint, gnd_tint, gnd_tint, gnd_tint,
+        ],
+        material_wind: [
+            hor_mw, hor_mw, hor_mw, hor_mw,
+            gnd_mw, gnd_mw, gnd_mw, gnd_mw,
+            gnd_mw, gnd_mw, gnd_mw, gnd_mw,
+        ],
+        indices: [
+            0u32, 1u32, 2u32, 0u32, 2u32, 3u32,
+            4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+            8u32, 9u32, 10u32, 8u32, 10u32, 11u32,
+        ],
+        two_sided: false,
+    }
+}
+
+priv fn preview_test_horizon_plane(half: f32, y: f32, sub_blend: u32) -> RawMesh {
+    let tint = core.pack_tint_ao(52u8, 86u8, 44u8, 220u8)
+    let mw = core.pack_material_wind(core.MAT_HORIZON, sub_blend, 0u8, 0u8)
+    RawMesh {
+        positions: [
+            core.vec3(-half, y, -half),
+            core.vec3(-half, y, half),
+            core.vec3(half, y, half),
+            core.vec3(half, y, -half),
+        ],
+        normals: [
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+            core.vec3(0.0, 1.0, 0.0),
+        ],
+        tint_ao: [tint, tint, tint, tint],
+        material_wind: [mw, mw, mw, mw],
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        two_sided: false,
+    }
+}
+
 priv fn preview_test_ground_plane(half: f32, y: f32) -> RawMesh {
     let tint = core.pack_tint_ao(128u8, 124u8, 112u8, 255u8)
     let mw = core.pack_material_wind(core.MAT_TERRAIN, 0u32, 0u8, 0u8)

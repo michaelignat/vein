@@ -361,20 +361,31 @@ float3 applyAtmosphere(float3 baseColor, float3 R, float dist, float3 L, float3 
     float camAlt = max(uShade.cameraPosAndTime.y - uShade.fogColorAndGroundY.w, -20.0);
     float rho = 0.008 * exp(-0.045 * camAlt);
 
+    float3 surfaceColor = baseColor;
     float T;
     if (dist < 0.0) {
         float T_inf = (R.y > 0.0) ? exp(-rho / max(0.045 * R.y, 1e-6)) : 0.0;
         T = T_inf;
     } else {
-        float x = 0.045 * R.y * dist;
+        float fgDist = min(dist, 160.0);
+        float rawTail = max(dist - 160.0, 0.0);
+        float tailDist = (rawTail < 20.0) ? (rawTail * rawTail * (1.0 / 40.0)) : (rawTail - 10.0);
+        if (tailDist > 0.001) {
+            float h0 = max((uShade.cameraPosAndTime.y + R.y * 160.0) - uShade.fogColorAndGroundY.w, 0.0);
+            float3 tailTrans = evaluateAlpineAerialTransmittance(h0, R.y, tailDist);
+            float3 airlight = evaluatePhysicalSkyNoSunDisk(R, L, uShade.sunDirAndIntensity.w);
+            float airGain = evaluateAlpineAirlightGain(dist);
+            surfaceColor = surfaceColor * tailTrans + airlight * airGain * (1.0 - tailTrans);
+        }
+        float x = 0.045 * R.y * fgDist;
         float integralFactor = (abs(x) < 0.001)
             ? (1.0 - 0.5 * x)
             : ((1.0 - exp(clamp(-x, -80.0, 40.0))) / x);
-        float tau = max(rho * dist * integralFactor, 0.0);
+        float tau = max(rho * fgDist * integralFactor, 0.0);
         T = exp(-min(tau, 80.0));
     }
 
-    return baseColor * T + S * (1.0 - T);
+    return surfaceColor * T + S * (1.0 - T);
 }
 
 // Sample a single cascade of the stacked 2-cascade 64x64x64 voxel GI clipmap clamped strictly
@@ -802,6 +813,347 @@ float3 shadeWaterSurface(
     return lerp(bedLit, fullWater, shallowBlend);
 }
 
+// Height-blended 3-layer world-space terrain splatting (duff, granite, moss) shared by
+// MAT_TERRAIN and the 0..65 m inner perimeter blend of MAT_HORIZON for a zero-seam transition.
+void evaluateTerrainMaterial(
+    float3 worldPos,
+    float3 geomN,
+    float3 V,
+    float3 vertexTint,
+    float dist,
+    float shoreWet,
+    out float3 outAlbedo,
+    out float3 outWorldN,
+    out float outRough,
+    out float outF0,
+    out float outMicroAO,
+    out float3 outMossSheen
+) {
+    float patchNoise = valueNoise2D(worldPos.xz * (1.0 / 4.6));
+    float humidNoise = valueNoise2D(worldPos.xz * (1.0 / 18.0) + float2(17.3, -9.1));
+    float regionNoise = valueNoise2D(worldPos.xz * (1.0 / 45.0) + float2(-23.7, 31.4));
+
+    float slope = 1.0 - saturate(geomN.y);
+    float elev = worldPos.y + 4.0;
+    float lowHollow = 1.0 - smoothstep(1.5, 9.5, elev);
+    float moisture = saturate(0.55 * humidNoise + 0.25 * regionNoise + 0.35 * lowHollow + 0.15 * (patchNoise - 0.5));
+    moisture = max(moisture, shoreWet);
+
+    float rockDrive = slope + 0.025 * (patchNoise - 0.5) + 0.02 * smoothstep(5.0, 14.0, elev);
+    float rockMask = smoothstep(0.055, 0.145, rockDrive);
+    float flatBank = 1.0 - smoothstep(0.04, 0.16, slope);
+    float mossMask = smoothstep(0.46, 0.74, moisture * 0.65 + patchNoise * 0.35) * flatBank;
+    float3 base = float3((1.0 - rockMask) * (1.0 - mossMask), rockMask, (1.0 - rockMask) * mossMask);
+
+    uint texW = 1u, texH = 1u, texLayers = 1u, texMips = 1u;
+    gAlbedoAO.GetDimensions(0u, texW, texH, texLayers, texMips);
+    float maxMip = float(max(texMips, 1u) - 1u);
+    float worldPixelFootprint = (dist / max(float(uShade.screenHeight) * 0.85, 1.0)) / max(abs(dot(geomN, V)), 0.18);
+
+    float2 duffUv = worldPos.xz * 0.35;
+    float2 rockUv = worldPos.xz * 0.45;
+    float2 mossUv = worldPos.xz * 1.20;
+
+    float duffMip = clamp(log2(max(worldPixelFootprint * 0.35 * float(texW), 1.0)), 0.0, maxMip);
+    float rockMip = clamp(log2(max(worldPixelFootprint * 0.45 * float(texW), 1.0)), 0.0, maxMip);
+    float mossMip = clamp(log2(max(worldPixelFootprint * 1.20 * float(texW), 1.0)), 0.0, maxMip);
+    float terrainMip = duffMip;
+
+    float4 duffAA = float4(0.5, 0.5, 0.5, 1.0);
+    float4 duffNRH = float4(0.5, 0.5, 0.85, 0.5);
+    if (base.x > 1e-4) {
+        duffAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
+        duffNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
+    }
+
+    float4 rockAA = float4(0.5, 0.5, 0.5, 1.0);
+    float4 rockNRH = float4(0.5, 0.5, 0.78, 0.5);
+    if (base.y > 1e-4) {
+        rockAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
+        rockNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
+    }
+
+    float4 mossAA = float4(0.5, 0.5, 0.5, 1.0);
+    float4 mossNRH = float4(0.5, 0.5, 0.90, 0.5);
+    if (base.z > 1e-4) {
+        mossAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
+        mossNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
+    }
+
+    float3 layerHeights = float3(duffNRH.a, rockNRH.a, mossNRH.a);
+    float3 score = base + 0.38 * (layerHeights - 0.5);
+    float3 activeScore = select(base > 1e-4, score, float3(-1.0, -1.0, -1.0));
+    float peak = max(activeScore.x, max(activeScore.y, activeScore.z));
+    float width = lerp(0.075, 0.19, smoothstep(3.0, 7.0, terrainMip));
+    float3 splatW = max(score - peak + width, float3(0.0, 0.0, 0.0)) * base;
+    splatW *= splatW;
+    float splatSum = splatW.x + splatW.y + splatW.z;
+    splatW = (splatSum > 1e-6) ? (splatW / splatSum) : base;
+
+    float2 duffTanXY = duffNRH.rg * 2.0 - 1.0;
+    float2 rockTanXY = rockNRH.rg * 2.0 - 1.0;
+    float2 mossTanXY = mossNRH.rg * 2.0 - 1.0;
+
+    // Single rotated-37 deg macro dual-frequency sample on dominant duff or rock layer.
+    const float cos37 = 0.79863551;
+    const float sin37 = 0.60181502;
+    if (splatW.x >= splatW.y && splatW.x > splatW.z) {
+        float secondW = max(splatW.y, splatW.z);
+        float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.x - secondW)
+            * (1.0 - smoothstep(4.5, 7.5, duffMip));
+        if (macroBlend > 1e-4) {
+            float2 macroUv = rotate37(duffUv) * 0.273 + float2(0.173, 0.691);
+            float macroMip = clamp(log2(max(worldPixelFootprint * (0.35 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
+            float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
+            float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
+            float2 mXY = macroNRH.rg * 2.0 - 1.0;
+            float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
+            duffAA = lerp(duffAA, macroAA, macroBlend);
+            duffTanXY = lerp(duffTanXY, mInvRotXY, macroBlend);
+            duffNRH.ba = lerp(duffNRH.ba, macroNRH.ba, macroBlend);
+        }
+    } else if (splatW.y > splatW.x && splatW.y > splatW.z) {
+        float secondW = max(splatW.x, splatW.z);
+        float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.y - secondW)
+            * (1.0 - smoothstep(4.5, 7.5, rockMip));
+        if (macroBlend > 1e-4) {
+            float2 macroUv = rotate37(rockUv) * 0.273 + float2(0.173, 0.691);
+            float macroMip = clamp(log2(max(worldPixelFootprint * (0.45 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
+            float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
+            float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
+            float2 mXY = macroNRH.rg * 2.0 - 1.0;
+            float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
+            rockAA = lerp(rockAA, macroAA, macroBlend);
+            rockTanXY = lerp(rockTanXY, mInvRotXY, macroBlend);
+            rockNRH.ba = lerp(rockNRH.ba, macroNRH.ba, macroBlend);
+        }
+    }
+
+    float3 duffAlbedo = vertexTint * (duffAA.rgb * 2.0);
+    float3 rockAlbedo = float3(0.115, 0.130, 0.142) * (rockAA.rgb * 2.0);
+    float3 mossAlbedo = float3(0.028, 0.074, 0.016) * (mossAA.rgb * 2.0);
+
+    float duffRough = duffNRH.b;
+    float rockRough = rockNRH.b;
+    float mossRough = mossNRH.b;
+
+    // Combine shoreline wetness with per-layer granite scree & duff puddle wetness before height
+    // blending to prevent compounded double-darkening on wet creek banks.
+    float wetRock = smoothstep(0.45, 0.85, moisture) * (1.0 - smoothstep(0.25, 0.65, rockNRH.a));
+    float effRockWet = max(wetRock, shoreWet);
+    rockAlbedo *= lerp(1.0, 0.62, effRockWet);
+    rockRough = lerp(rockRough, 0.22, effRockWet);
+
+    float moistureMask = smoothstep(0.32, 0.78, moisture);
+    float duffCrevice = 1.0 - smoothstep(0.18, 0.38, duffNRH.a);
+    float puddleW = duffCrevice * smoothstep(0.65, 0.94, geomN.y) * moistureMask;
+    float effDuffWet = max(puddleW, shoreWet);
+    duffAlbedo *= lerp(1.0, 0.55, effDuffWet);
+    duffRough = lerp(duffRough, 0.18, effDuffWet);
+    duffTanXY *= (1.0 - max(puddleW * 0.92, shoreWet * 0.35));
+
+    mossAlbedo *= lerp(1.0, 0.68, shoreWet);
+    mossRough = lerp(mossRough, 0.28, shoreWet * 0.85);
+
+    float3 albedo = duffAlbedo * splatW.x + rockAlbedo * splatW.y + mossAlbedo * splatW.z;
+    outMicroAO = duffAA.a * splatW.x + rockAA.a * splatW.y + mossAA.a * splatW.z;
+    outRough = duffRough * splatW.x + rockRough * splatW.y + mossRough * splatW.z;
+
+    float2 blendTanXY = duffTanXY * splatW.x + rockTanXY * splatW.y + mossTanXY * splatW.z;
+    float3 tn = normalize(float3(blendTanXY, sqrt(saturate(1.0 - dot(blendTanXY, blendTanXY)))));
+
+    float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+    float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 T = normalize(rawT - geomN * dot(rawT, geomN));
+    float3 crossB = cross(geomN, T);
+    float3 B = crossB * (dot(crossB, rawB) < 0.0 ? -1.0 : 1.0);
+    outWorldN = normalize(T * tn.x + B * tn.y + geomN * tn.z);
+
+    // 18m/45m aerial-scale humus/moisture breakup.
+    float3 aerialTint = lerp(float3(0.84, 0.87, 0.80), float3(1.12, 1.07, 0.98), 0.60 * regionNoise + 0.40 * (1.0 - humidNoise));
+    albedo *= lerp(aerialTint, float3(1.0, 1.0, 1.0), splatW.y * 0.45);
+    albedo *= lerp(1.0, 0.86, moisture * 0.65);
+    outAlbedo = albedo;
+
+    outMossSheen = float3(0.0, 0.0, 0.0);
+    if (splatW.z > 1e-4) {
+        float velvet = pow(1.0 - saturate(dot(outWorldN, V)), 3.0) * lerp(0.65, 1.25, mossNRH.a);
+        outMossSheen = (saturate(mossAlbedo) * 0.40 + float3(0.012, 0.032, 0.006))
+            * velvet * splatW.z * (1.0 - 0.7 * shoreWet);
+    }
+    float baseF0 = lerp(0.030, 0.040, splatW.y);
+    outF0 = lerp(baseF0, 0.038, shoreWet);
+}
+
+uint horizonHash2D(int2 p) {
+    return waterHashU32(uint(p.x) ^ waterHashU32(uint(p.y) ^ 0x85EBCA6Bu));
+}
+
+// Analytically Nyquist-filtered multi-scale distant alpine terrain:
+// timber stands (~36m/95m) + 16m stand clumps + 5.5m 2x2 jittered conifer cone crowns + 2.2m bough grain,
+// 14m/3.5m granite cliff strata, and wind-sculpted alpine snow.
+void evaluateHorizonMaterial(
+    float3 worldPos,
+    float3 geomN,
+    float3 vertexTint,
+    float footprint,
+    float canopyFootprint,
+    out float3 outAlbedo,
+    out float3 outNormal,
+    out float outRough,
+    out float outF0,
+    out float outMicroAO,
+    out float outSnowMask
+) {
+    float minTint = min(vertexTint.r, min(vertexTint.g, vertexTint.b));
+    float snowMask = smoothstep(0.30, 0.56, minTint);
+    float forestMask = smoothstep(0.003, 0.020, vertexTint.g - vertexTint.r)
+        * smoothstep(0.40, 0.68, geomN.y) * (1.0 - snowMask);
+    float rockMask = saturate(1.0 - forestMask - snowMask);
+    outSnowMask = snowMask;
+
+    float3 albedo = vertexTint;
+    float3 perturbedN = geomN;
+    float microAO = 1.0;
+
+    // 1. Macro timberland stand variation (~36 m / 95 m), 16 m stand clumps, 5.5 m jittered 2x2 conifer crowns,
+    //    and 2.2 m bough detail — each energy-preserving and attenuated by canopy pixel footprint.
+    float standRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 36.0));
+    if (forestMask > 0.02 && standRes > 0.01) {
+        float standA = valueNoise2D(worldPos.xz * (1.0 / 36.0) + float2(7.3, -11.9));
+        float standB = valueNoise2D(rotate37(worldPos.xz) * (1.0 / 95.0) + float2(-19.1, 23.4));
+        float standMix = standA * 0.62 + standB * 0.38;
+        float3 standTint = lerp(float3(0.86, 0.96, 0.94), float3(1.12, 1.03, 0.90), standMix);
+        albedo *= lerp(float3(1.0, 1.0, 1.0), standTint, forestMask * standRes);
+    }
+
+    float clumpRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 16.0));
+    if (forestMask > 0.02 && clumpRes > 0.01) {
+        float2 clumpUv = rotate37(worldPos.xz) * (1.0 / 16.0) + float2(-13.7, 9.2);
+        float clumpN = valueNoise2D(clumpUv);
+        float clumpWeight = forestMask * clumpRes;
+        albedo *= lerp(1.0, lerp(0.78, 1.16, clumpN), clumpWeight);
+        float2 clumpG = invRotate37(waterNoiseGrad(clumpUv));
+        float3 cG = float3(clumpG.x, 0.0, clumpG.y);
+        float3 clumpTanG = cG - geomN * dot(geomN, cG);
+        perturbedN -= clumpTanG * (clumpWeight * 0.38);
+    }
+
+    const float CROWN_CELL = 5.5;
+    float crownRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / CROWN_CELL));
+    if (forestMask > 0.02 && crownRes > 0.01) {
+        float2 cellCoord = worldPos.xz * (1.0 / CROWN_CELL);
+        int2 baseCell = int2(floor(cellCoord - 0.5));
+
+        float bestC = 0.0;
+        float bestU = 0.0;
+        float bestH = 1.0;
+        float bestA = 0.5;
+        float bestDist = 1.0;
+        float2 bestQ = float2(0.0, 0.0);
+        float bestHue = 0.5;
+
+        [unroll]
+        for (int dy = 0; dy < 2; ++dy) {
+            [unroll]
+            for (int dx = 0; dx < 2; ++dx) {
+                int2 cell = baseCell + int2(dx, dy);
+                uint h0 = horizonHash2D(cell);
+                uint h1 = waterHashU32(h0 ^ 0x9E3779B9u);
+
+                float jx = (float(h0 & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.56;
+                float jy = (float((h0 >> 8u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.56;
+                float a = lerp(0.42, 0.62, float((h0 >> 16u) & 0xFFu) * (1.0 / 255.0));
+                float hCrown = lerp(0.75, 1.35, float((h0 >> 24u) & 0xFFu) * (1.0 / 255.0));
+
+                float2 center = float2(cell) + 0.5 + float2(jx, jy);
+                float2 q = cellCoord - center;
+                float d = length(q);
+                float uCrown = max(0.0, 1.0 - d / a);
+                float cVal = hCrown * uCrown;
+                if (cVal > bestC) {
+                    bestC = cVal;
+                    bestU = uCrown;
+                    bestH = hCrown;
+                    bestA = a;
+                    bestDist = d;
+                    bestQ = q;
+                    bestHue = float(h1 & 0xFFu) * (1.0 / 255.0);
+                }
+            }
+        }
+
+        float crownWeight = forestMask * crownRes;
+        float tipFactor = pow(saturate(bestC * (1.0 / 0.95)), 0.55);
+        float crownMod = lerp(0.38, 1.18, tipFactor);
+        float3 crownHue = lerp(float3(0.86, 0.98, 1.06), float3(1.12, 1.02, 0.88), bestHue);
+
+        float boughRes = 1.0 - smoothstep(0.25, 0.72, canopyFootprint * (1.0 / 2.2));
+        float boughMod = 1.0;
+        if (boughRes > 0.01 && bestC > 0.02) {
+            float boughN = valueNoise2D(rotate37(worldPos.xz) * (1.0 / 2.2) + float2(3.7, -5.1));
+            boughMod = lerp(1.0, lerp(0.86, 1.14, boughN), boughRes * saturate(bestC * 2.0));
+        }
+
+        albedo *= lerp(1.0, crownMod * boughMod, crownWeight);
+        albedo *= lerp(float3(1.0, 1.0, 1.0), crownHue, crownWeight * 0.85 * saturate(bestC * 2.5));
+        microAO = lerp(1.0, lerp(0.40, 1.0, tipFactor), crownWeight * 0.85);
+
+        if (bestC > 1e-4) {
+            float skirtSmooth = smoothstep(0.0, 0.12, bestU);
+            float2 crownGrad = -(bestH / bestA) * (bestQ / max(bestDist, 0.08)) * skirtSmooth;
+            float3 G = float3(crownGrad.x, 0.0, crownGrad.y);
+            float3 tangentG = G - geomN * dot(geomN, G);
+            perturbedN -= tangentG * (crownWeight * 0.70);
+        }
+    }
+
+    // 2. Granite micro-detail (~14 m strata + ~3.5 m ledges) on exposed rock faces.
+    float rockRes14 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 14.0));
+    if (rockMask > 0.02 && rockRes14 > 0.01) {
+        float2 rockUv14 = float2(worldPos.x * 0.07 + worldPos.z * 0.05, worldPos.y * 0.14);
+        float r14 = valueNoise2D(rockUv14 + float2(4.1, -8.3));
+        float ridge14 = 1.0 - abs(r14 * 2.0 - 1.0);
+        float2 g14 = waterNoiseGrad(worldPos.xz * (1.0 / 14.0) + float2(4.1, -8.3));
+
+        float rockShade = lerp(0.84, 1.16, ridge14);
+        float2 rockSlope = g14 * (0.28 * rockRes14);
+        float strataY = (r14 - 0.5) * 0.30 * rockRes14;
+
+        float rockRes35 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 3.5));
+        if (rockRes35 > 0.01) {
+            float2 rockUv35 = rotate37(worldPos.xz) * (1.0 / 3.5) + float2(worldPos.y * 0.22, -worldPos.y * 0.18);
+            float r35 = valueNoise2D(rockUv35);
+            float ridge35 = 1.0 - abs(r35 * 2.0 - 1.0);
+            rockShade *= lerp(1.0, lerp(0.88, 1.12, ridge35), rockRes35);
+            float2 g35 = invRotate37(waterNoiseGrad(rotate37(worldPos.xz) * (1.0 / 3.5) + float2(-11.7, 6.2)));
+            rockSlope += g35 * (0.20 * rockRes35);
+            strataY += (r35 - 0.5) * 0.18 * rockRes35;
+        }
+
+        albedo *= lerp(1.0, rockShade, rockMask * rockRes14);
+        float3 rockG = float3(rockSlope.x, strataY, rockSlope.y);
+        float3 rockTanG = rockG - geomN * dot(geomN, rockG);
+        perturbedN -= rockTanG * rockMask;
+    }
+
+    // 3. Subtle wind-sculpted alpine snow drift ripples (~18 m scale).
+    float snowRes18 = 1.0 - smoothstep(0.25, 0.72, footprint * (1.0 / 18.0));
+    if (snowMask > 0.02 && snowRes18 > 0.01) {
+        float2 snowG = invRotate37(waterNoiseGrad(rotate37(worldPos.xz) * float2(1.0 / 18.0, 1.0 / 9.0) + float2(15.3, -4.7)));
+        float3 sG = float3(snowG.x, 0.0, snowG.y) * (0.14 * snowRes18);
+        float3 sTanG = sG - geomN * dot(geomN, sG);
+        perturbedN -= sTanG * snowMask;
+    }
+
+    float nLenSq = dot(perturbedN, perturbedN);
+    outNormal = (nLenSq > 1e-8) ? (perturbedN * rsqrt(nLenSq)) : geomN;
+    outAlbedo = albedo;
+    outRough = forestMask * 0.88 + rockMask * 0.78 + snowMask * 0.66;
+    outF0 = forestMask * 0.028 + rockMask * 0.042 + snowMask * 0.040;
+    outMicroAO = microAO;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
@@ -1001,6 +1353,8 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
     float2 waterP0 = float2(0.0, 0.0);
     float2 waterP1 = float2(0.0, 0.0);
     float waterPhaseBlend = 0.0;
+    float horizonBlend = 0.0;
+    float horizonSnowMask = 0.0;
 
     if (matId == MAT_WATER) {
         // Decode raw linear bytes from tintAO (flowU, flowV, riffle, depthNorm) without sRGB curve.
@@ -1031,160 +1385,108 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             + beta.y * float(unpackMaterialSub(v1.materialWind))
             + beta.z * float(unpackMaterialSub(v2.materialWind))) * (1.0 / 15.0));
 
-        // Height-blended 3-layer world-space terrain splatting (duff, granite, moss)
-        // + 37-degree dual-frequency anti-tiling on dominant duff/rock layer.
-        float patchNoise = valueNoise2D(worldPos.xz * (1.0 / 4.6));
-        float humidNoise = valueNoise2D(worldPos.xz * (1.0 / 18.0) + float2(17.3, -9.1));
-        float regionNoise = valueNoise2D(worldPos.xz * (1.0 / 45.0) + float2(-23.7, 31.4));
+        evaluateTerrainMaterial(
+            worldPos,
+            geomN,
+            V,
+            vertexTint,
+            dist,
+            shoreWet,
+            albedo,
+            worldN,
+            rough,
+            F0,
+            microAO,
+            mossSheen
+        );
+    } else if (matId == MAT_HORIZON) {
+        // Smooth per-pixel perimeter transition (0 = exact local MAT_TERRAIN, 1 = alpine horizon).
+        horizonBlend = saturate((beta.x * float(unpackMaterialSub(v0.materialWind))
+            + beta.y * float(unpackMaterialSub(v1.materialWind))
+            + beta.z * float(unpackMaterialSub(v2.materialWind))) * (1.0 / 15.0));
 
-        float slope = 1.0 - saturate(geomN.y);
-        float elev = worldPos.y + 4.0;
-        float lowHollow = 1.0 - smoothstep(1.5, 9.5, elev);
-        float moisture = saturate(0.55 * humidNoise + 0.25 * regionNoise + 0.35 * lowHollow + 0.15 * (patchNoise - 0.5));
-        moisture = max(moisture, shoreWet);
+        if (horizonBlend <= 0.001) {
+            evaluateTerrainMaterial(
+                worldPos,
+                geomN,
+                V,
+                vertexTint,
+                dist,
+                0.0,
+                albedo,
+                worldN,
+                rough,
+                F0,
+                microAO,
+                mossSheen
+            );
+            horizonSnowMask = 0.0;
+        } else {
+            float fPx = 0.5 * float(uShade.screenHeight) * max(length(uShade.viewProj[1].xyz), 0.5);
+            float horizonViewZ = max(uShade.nearPlane, 1e-4) / max(depth, 1e-8);
+            float horizonFootprint = horizonViewZ / max(fPx * max(abs(dot(geomN, V)), 0.14), 1.0);
+            float canopyFootprint = horizonViewZ / max(fPx * max(abs(dot(geomN, V)), 0.42), 1.0);
 
-        float rockDrive = slope + 0.025 * (patchNoise - 0.5) + 0.02 * smoothstep(5.0, 14.0, elev);
-        float rockMask = smoothstep(0.055, 0.145, rockDrive);
-        float flatBank = 1.0 - smoothstep(0.04, 0.16, slope);
-        float mossMask = smoothstep(0.46, 0.74, moisture * 0.65 + patchNoise * 0.35) * flatBank;
-        float3 base = float3((1.0 - rockMask) * (1.0 - mossMask), rockMask, (1.0 - rockMask) * mossMask);
+            float3 hAlbedo;
+            float3 hNormal;
+            float hRough;
+            float hF0;
+            float hMicroAO;
+            float hSnowMask;
+            evaluateHorizonMaterial(
+                worldPos,
+                geomN,
+                vertexTint,
+                horizonFootprint,
+                canopyFootprint,
+                hAlbedo,
+                hNormal,
+                hRough,
+                hF0,
+                hMicroAO,
+                hSnowMask
+            );
 
-        uint texW = 1u, texH = 1u, texLayers = 1u, texMips = 1u;
-        gAlbedoAO.GetDimensions(0u, texW, texH, texLayers, texMips);
-        float maxMip = float(max(texMips, 1u) - 1u);
-        float worldPixelFootprint = (dist / max(float(uShade.screenHeight) * 0.85, 1.0)) / max(abs(dot(geomN, V)), 0.18);
-
-        float2 duffUv = worldPos.xz * 0.35;
-        float2 rockUv = worldPos.xz * 0.45;
-        float2 mossUv = worldPos.xz * 1.20;
-
-        float duffMip = clamp(log2(max(worldPixelFootprint * 0.35 * float(texW), 1.0)), 0.0, maxMip);
-        float rockMip = clamp(log2(max(worldPixelFootprint * 0.45 * float(texW), 1.0)), 0.0, maxMip);
-        float mossMip = clamp(log2(max(worldPixelFootprint * 1.20 * float(texW), 1.0)), 0.0, maxMip);
-        float terrainMip = duffMip;
-
-        float4 duffAA = float4(0.5, 0.5, 0.5, 1.0);
-        float4 duffNRH = float4(0.5, 0.5, 0.85, 0.5);
-        if (base.x > 1e-4) {
-            duffAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
-            duffNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(duffUv, float(MAT_TERRAIN)), duffMip);
-        }
-
-        float4 rockAA = float4(0.5, 0.5, 0.5, 1.0);
-        float4 rockNRH = float4(0.5, 0.5, 0.78, 0.5);
-        if (base.y > 1e-4) {
-            rockAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
-            rockNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(rockUv, float(MAT_ROCK)), rockMip);
-        }
-
-        float4 mossAA = float4(0.5, 0.5, 0.5, 1.0);
-        float4 mossNRH = float4(0.5, 0.5, 0.90, 0.5);
-        if (base.z > 1e-4) {
-            mossAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
-            mossNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(mossUv, float(MAT_MOSS)), mossMip);
-        }
-
-        float3 layerHeights = float3(duffNRH.a, rockNRH.a, mossNRH.a);
-        float3 score = base + 0.38 * (layerHeights - 0.5);
-        float3 activeScore = select(base > 1e-4, score, float3(-1.0, -1.0, -1.0));
-        float peak = max(activeScore.x, max(activeScore.y, activeScore.z));
-        float width = lerp(0.075, 0.19, smoothstep(3.0, 7.0, terrainMip));
-        float3 splatW = max(score - peak + width, float3(0.0, 0.0, 0.0)) * base;
-        splatW *= splatW;
-        float splatSum = splatW.x + splatW.y + splatW.z;
-        splatW = (splatSum > 1e-6) ? (splatW / splatSum) : base;
-
-        float2 duffTanXY = duffNRH.rg * 2.0 - 1.0;
-        float2 rockTanXY = rockNRH.rg * 2.0 - 1.0;
-        float2 mossTanXY = mossNRH.rg * 2.0 - 1.0;
-
-        // Single rotated-37 deg macro dual-frequency sample on dominant duff or rock layer.
-        const float cos37 = 0.79863551;
-        const float sin37 = 0.60181502;
-        if (splatW.x >= splatW.y && splatW.x > splatW.z) {
-            float secondW = max(splatW.y, splatW.z);
-            float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.x - secondW)
-                * (1.0 - smoothstep(4.5, 7.5, duffMip));
-            if (macroBlend > 1e-4) {
-                float2 macroUv = rotate37(duffUv) * 0.273 + float2(0.173, 0.691);
-                float macroMip = clamp(log2(max(worldPixelFootprint * (0.35 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
-                float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
-                float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_TERRAIN)), macroMip);
-                float2 mXY = macroNRH.rg * 2.0 - 1.0;
-                float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
-                duffAA = lerp(duffAA, macroAA, macroBlend);
-                duffTanXY = lerp(duffTanXY, mInvRotXY, macroBlend);
-                duffNRH.ba = lerp(duffNRH.ba, macroNRH.ba, macroBlend);
+            if (horizonBlend < 0.99) {
+                float3 tAlbedo;
+                float3 tNormal;
+                float tRough;
+                float tF0;
+                float tMicroAO;
+                float3 tMossSheen;
+                evaluateTerrainMaterial(
+                    worldPos,
+                    geomN,
+                    V,
+                    vertexTint,
+                    dist,
+                    0.0,
+                    tAlbedo,
+                    tNormal,
+                    tRough,
+                    tF0,
+                    tMicroAO,
+                    tMossSheen
+                );
+                albedo = lerp(tAlbedo, hAlbedo, horizonBlend);
+                float3 blendN = lerp(tNormal, hNormal, horizonBlend);
+                float blendNLenSq = dot(blendN, blendN);
+                worldN = (blendNLenSq > 1e-8) ? (blendN * rsqrt(blendNLenSq)) : geomN;
+                rough = lerp(tRough, hRough, horizonBlend);
+                F0 = lerp(tF0, hF0, horizonBlend);
+                microAO = lerp(tMicroAO, hMicroAO, horizonBlend);
+                mossSheen = tMossSheen * (1.0 - horizonBlend);
+                horizonSnowMask = hSnowMask * horizonBlend;
+            } else {
+                albedo = hAlbedo;
+                worldN = hNormal;
+                rough = hRough;
+                F0 = hF0;
+                microAO = hMicroAO;
+                mossSheen = float3(0.0, 0.0, 0.0);
+                horizonSnowMask = hSnowMask;
             }
-        } else if (splatW.y > splatW.x && splatW.y > splatW.z) {
-            float secondW = max(splatW.x, splatW.z);
-            float macroBlend = 0.42 * smoothstep(0.08, 0.35, splatW.y - secondW)
-                * (1.0 - smoothstep(4.5, 7.5, rockMip));
-            if (macroBlend > 1e-4) {
-                float2 macroUv = rotate37(rockUv) * 0.273 + float2(0.173, 0.691);
-                float macroMip = clamp(log2(max(worldPixelFootprint * (0.45 * 0.273) * float(texW), 1.0)), 0.0, maxMip);
-                float4 macroAA = gAlbedoAO.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
-                float4 macroNRH = gNormalRH.SampleLevel(gMaterialSampler, float3(macroUv, float(MAT_ROCK)), macroMip);
-                float2 mXY = macroNRH.rg * 2.0 - 1.0;
-                float2 mInvRotXY = float2(cos37 * mXY.x + sin37 * mXY.y, -sin37 * mXY.x + cos37 * mXY.y);
-                rockAA = lerp(rockAA, macroAA, macroBlend);
-                rockTanXY = lerp(rockTanXY, mInvRotXY, macroBlend);
-                rockNRH.ba = lerp(rockNRH.ba, macroNRH.ba, macroBlend);
-            }
         }
-
-        float3 duffAlbedo = vertexTint * (duffAA.rgb * 2.0);
-        float3 rockAlbedo = float3(0.115, 0.130, 0.142) * (rockAA.rgb * 2.0);
-        float3 mossAlbedo = float3(0.028, 0.074, 0.016) * (mossAA.rgb * 2.0);
-
-        float duffRough = duffNRH.b;
-        float rockRough = rockNRH.b;
-        float mossRough = mossNRH.b;
-
-        // Combine shoreline wetness with per-layer granite scree & duff puddle wetness before height
-        // blending to prevent compounded double-darkening on wet creek banks.
-        float wetRock = smoothstep(0.45, 0.85, moisture) * (1.0 - smoothstep(0.25, 0.65, rockNRH.a));
-        float effRockWet = max(wetRock, shoreWet);
-        rockAlbedo *= lerp(1.0, 0.62, effRockWet);
-        rockRough = lerp(rockRough, 0.22, effRockWet);
-
-        float moistureMask = smoothstep(0.32, 0.78, moisture);
-        float duffCrevice = 1.0 - smoothstep(0.18, 0.38, duffNRH.a);
-        float puddleW = duffCrevice * smoothstep(0.65, 0.94, geomN.y) * moistureMask;
-        float effDuffWet = max(puddleW, shoreWet);
-        duffAlbedo *= lerp(1.0, 0.55, effDuffWet);
-        duffRough = lerp(duffRough, 0.18, effDuffWet);
-        duffTanXY *= (1.0 - max(puddleW * 0.92, shoreWet * 0.35));
-
-        mossAlbedo *= lerp(1.0, 0.68, shoreWet);
-        mossRough = lerp(mossRough, 0.28, shoreWet * 0.85);
-
-        albedo = duffAlbedo * splatW.x + rockAlbedo * splatW.y + mossAlbedo * splatW.z;
-        microAO = duffAA.a * splatW.x + rockAA.a * splatW.y + mossAA.a * splatW.z;
-        rough = duffRough * splatW.x + rockRough * splatW.y + mossRough * splatW.z;
-
-        float2 blendTanXY = duffTanXY * splatW.x + rockTanXY * splatW.y + mossTanXY * splatW.z;
-        float3 tn = normalize(float3(blendTanXY, sqrt(saturate(1.0 - dot(blendTanXY, blendTanXY)))));
-
-        float3 rawT = (abs(geomN.x) < 0.98) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
-        float3 rawB = (abs(geomN.x) < 0.98) ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-        float3 T = normalize(rawT - geomN * dot(rawT, geomN));
-        float3 crossB = cross(geomN, T);
-        float3 B = crossB * (dot(crossB, rawB) < 0.0 ? -1.0 : 1.0);
-        worldN = normalize(T * tn.x + B * tn.y + geomN * tn.z);
-
-        // 18m/45m aerial-scale humus/moisture breakup.
-        float3 aerialTint = lerp(float3(0.84, 0.87, 0.80), float3(1.12, 1.07, 0.98), 0.60 * regionNoise + 0.40 * (1.0 - humidNoise));
-        albedo *= lerp(aerialTint, float3(1.0, 1.0, 1.0), splatW.y * 0.45);
-        albedo *= lerp(1.0, 0.86, moisture * 0.65);
-
-        if (splatW.z > 1e-4) {
-            float velvet = pow(1.0 - saturate(dot(worldN, V)), 3.0) * lerp(0.65, 1.25, mossNRH.a);
-            mossSheen = (saturate(mossAlbedo) * 0.40 + float3(0.012, 0.032, 0.006))
-                * velvet * splatW.z * (1.0 - 0.7 * shoreWet);
-        }
-        F0 = lerp(0.030, 0.040, splatW.y);
-        F0 = lerp(F0, 0.038, shoreWet);
     } else if (matId < MAT_CHARACTER) {
         float uvScale = materialUvScale(matId);
         float3 texPos = localPos;
@@ -1284,13 +1586,25 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    bool isHorizon = (matId == MAT_HORIZON);
+    bool cheapHorizonLighting = isHorizon && (horizonBlend > 0.98);
+    float horizonFade = isHorizon ? smoothstep(0.82, 0.98, horizonBlend) : 0.0;
+
     // Decoupled temporal interleaved gradient noise (IGN) across CSM, contact shadows, GTAO, and VCT.
-    float ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))
-        + float(uM9.control.x & 15u) * 0.618034);
-    float csmAngle = 6.2831853 * ign;
-    float csmSin = sin(csmAngle);
-    float csmCos = cos(csmAngle);
-    float csmShadow = computeCsmShadow(worldPos, geomN, L, depth, csmSin, csmCos);
+    // Distant alpine horizon pixels (horizonBlend > 0.98) skip CSM/GTAO/contact-shadow/VCT fetches.
+    float ign = 0.0;
+    float csmShadow = 1.0;
+    if (!cheapHorizonLighting) {
+        ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715)))
+            + float(uM9.control.x & 15u) * 0.618034);
+        float csmAngle = 6.2831853 * ign;
+        float csmSin = sin(csmAngle);
+        float csmCos = cos(csmAngle);
+        csmShadow = computeCsmShadow(worldPos, geomN, L, depth, csmSin, csmCos);
+        if (isHorizon) {
+            csmShadow = lerp(csmShadow, 1.0, horizonFade);
+        }
+    }
 
     float3 litColor;
     if (matId == MAT_WATER) {
@@ -1333,17 +1647,27 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float F = F0 + (1.0 - F0) * (omvH * omvH * omvH * omvH * omvH);
         float3 direct = sunLight * nL * (albedo * (1.0 - F) * 0.31830989 + D * Vis * F);
 
-        float ignContact = frac(ign + 0.381966);
-        float ignGiRot = frac(ign + 0.618034);
-        float ignGiDist = frac(ign + 0.754877);
-        float ignGtao = frac(ign + 0.245122);
-        float frameMod = float(uM9.control.x & 15u) * 0.75487767;
+        float shadow = csmShadow;
+        float macroAo = saturate(vertexAO * microAO);
+        float3 ao = float3(macroAo, macroAo, macroAo);
+        float ignGiRot = 0.0;
+        float ignGiDist = 0.0;
+        if (!cheapHorizonLighting) {
+            float ignContact = frac(ign + 0.381966);
+            ignGiRot = frac(ign + 0.618034);
+            ignGiDist = frac(ign + 0.754877);
+            float ignGtao = frac(ign + 0.245122);
+            float frameMod = float(uM9.control.x & 15u) * 0.75487767;
 
-        float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
-        float shadow = contactShadow * csmShadow;
-
-        float gtao = computeHorizonGtao(tid.xy, depth, geomN, V, ignGtao, frameMod);
-        float3 ao = saturate(vertexAO * microAO) * multiBounceAO(gtao, albedo);
+            float contactShadow = computeContactShadow(tid.xy, worldPos, geomN, L, dist, nL, csmShadow, ignContact);
+            float gtao = computeHorizonGtao(tid.xy, depth, geomN, V, ignGtao, frameMod);
+            if (isHorizon) {
+                contactShadow = lerp(contactShadow, 1.0, horizonFade);
+                gtao = lerp(gtao, 1.0, horizonFade);
+            }
+            shadow = contactShadow * csmShadow;
+            ao = macroAo * multiBounceAO(gtao, albedo);
+        }
 
         float3 sss = float3(0.0, 0.0, 0.0);
         if (isTwoSidedFoliage) {
@@ -1370,22 +1694,24 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
             float underside = isFoliageUnderside ? saturate(0.55 - 0.45 * worldN.y) : saturate(-worldN.y);
             float openness = saturate(vertexAO * microAO);
             skyBounce *= lerp(float3(1.0, 1.0, 1.0), float3(0.83, 1.015, 1.18), underside * openness);
+        } else if (horizonSnowMask > 0.01) {
+            skyBounce *= lerp(float3(1.0, 1.0, 1.0), float3(0.92, 1.02, 1.18), horizonSnowMask * 0.65);
         }
         float3 groundBounce = float3(0.05, 0.09, 0.03) * saturate(-worldN.y * 0.5 + 0.5);
-        float3 ambient;
-        if (uM9.control.y != 0u) {
+        float3 hemiAmbient = albedo * (skyBounce + groundBounce) * ao;
+        float3 ambient = hemiAmbient;
+        if (!cheapHorizonLighting && uM9.control.y != 0u) {
             float giAngle = 6.2831853 * ignGiRot;
             float4 gi = evaluateVoxelGI(worldPos, geomN, ignGiDist, sin(giAngle), cos(giAngle), uM9, gVoxelGiClipmap, gLinearClamp);
-            ambient = albedo * ao * (gi.rgb + gi.a * skyBounce);
-        } else {
-            ambient = albedo * (skyBounce + groundBounce) * ao;
+            float3 vgiAmbient = albedo * ao * (gi.rgb + gi.a * skyBounce);
+            ambient = isHorizon ? lerp(vgiAmbient, hemiAmbient, horizonFade) : vgiAmbient;
         }
         float3 sheen = mossSheen * (skyBounce + sunLight * (0.25 + 0.75 * nL * shadow)) * ao;
 
         litColor = (direct + sss) * shadow + ambient + sheen;
     }
 
-    // Volumetric froxel god-rays & fog when enabled, otherwise analytic Mie height fog.
+    // Volumetric froxel god-rays & fog (0..160 m) + seamless C1 analytical PNW aerial perspective (>160 m).
     float3 hdrColor;
     if (uM9.control.z != 0u) {
         float fogNear = max(uM9.fogParams.x, 1e-3);
@@ -1395,7 +1721,22 @@ void shadeVisibilityMain(uint3 tid : SV_DispatchThreadID) {
         float4 fog = gVolumetricFog.SampleLevel(gLinearClamp, float3(pixelUv, fogW), 0.0);
         float nearFade = saturate(viewZ / fogNear);
         fog = lerp(float4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
-        hdrColor = litColor * fog.a + fog.rgb;
+
+        float cosView = clamp(viewZ / max(dist, 1e-5), 0.15, 1.0);
+        float rayFar = fogFar / cosView;
+        float rawTail = max(dist - rayFar, 0.0);
+        float tailDist = (rawTail < 20.0) ? (rawTail * rawTail * (1.0 / 40.0)) : (rawTail - 10.0);
+        if (tailDist > 0.001) {
+            float3 rayDir = -V;
+            float h0 = max((uShade.cameraPosAndTime.y + rayDir.y * rayFar) - uShade.fogColorAndGroundY.w, 0.0);
+            float3 tailTrans = evaluateAlpineAerialTransmittance(h0, rayDir.y, tailDist);
+            float3 airlight = evaluatePhysicalSkyNoSunDisk(rayDir, L, uShade.sunDirAndIntensity.w);
+            float airGain = evaluateAlpineAirlightGain(dist);
+            float3 farLit = litColor * tailTrans + airlight * airGain * (1.0 - tailTrans);
+            hdrColor = fog.rgb + fog.a * farLit;
+        } else {
+            hdrColor = fog.rgb + fog.a * litColor;
+        }
     } else {
         hdrColor = applyAtmosphere(litColor, -V, dist, L, sunLight);
     }

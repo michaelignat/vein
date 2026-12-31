@@ -94,6 +94,7 @@
 @property (nonatomic, assign) uint32_t instanceCapacity;
 @property (nonatomic, assign) uint32_t clusterCount;
 @property (nonatomic, assign) uint32_t workItemCount;
+@property (nonatomic, assign) uint32_t shadowWorkCount;
 @property (nonatomic, assign) uint32_t workCapacity;
 @property (nonatomic, assign) uint32_t maxVisibleClusters;
 
@@ -1191,6 +1192,8 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
         s.instanceCapacity = desc->instance_count;
         s.clusterCount = desc->cluster_count;
         s.workItemCount = work_count;
+        s.shadowWorkCount = vein_compute_shadow_work_prefix(
+            desc->instances, desc->instance_count, work_ptr, work_count);
         s.workCapacity = work_count;
         s.maxVisibleClusters = max_vis;
         s.instances = create_shared_buffer(m.device, desc->instances, (size_t)desc->instance_count * sizeof(VeinInstanceGpu));
@@ -1511,7 +1514,8 @@ static int32_t metal_render_frame(
         VeinCsmCascades csm;
         vein_compute_csm_cascades(camera, m.shadowMapSize, enable_csm, &csm);
 
-        const uint32_t csmWorkCount = enable_scatter ? s.gcWorkBase : s.workItemCount;
+        const uint32_t csmWorkLimit = enable_scatter ? s.gcWorkBase : s.workItemCount;
+        const uint32_t csmWorkCount = (s.shadowWorkCount < csmWorkLimit) ? s.shadowWorkCount : csmWorkLimit;
         const uint32_t mainWorkCount = enable_scatter
             ? (VEIN_CULL_DYNAMIC_WORK_FLAG | s.gcWorkBase)
             : s.workItemCount;

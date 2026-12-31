@@ -150,12 +150,45 @@ test "pack_gpu_forest satisfies all cluster, work-item, groundcover, and voxel i
             }
         }
 
-        // Every work item points to a valid static instance and valid cluster.
+        // Verify M18 Alpine Horizon ring is the final static instance with a contiguous suffix of work items.
+        assert forest.static_instance_count >= 2u32
+        let last_inst_idx = forest.static_instance_count - 1u32
+        let last_inst = forest.instances[last_inst_idx.to_u64()]
+        assert last_inst.asset_id == GPU_ASSET_ALPINE_HORIZON
+        assert last_inst.material_id == core.MAT_HORIZON
+        assert last_inst.pos_x == 0.0 && last_inst.pos_y == 0.0 && last_inst.pos_z == 0.0
+        assert last_inst.scale_x == 1.0 && last_inst.scale_y == 1.0 && last_inst.scale_z == 1.0
+
+        let horizon_inst_count: u32 = 0u32
+        for i in 0u64..forest.instances.len() {
+            if forest.instances[i].material_id == core.MAT_HORIZON ||
+                forest.instances[i].asset_id == GPU_ASSET_ALPINE_HORIZON {
+                horizon_inst_count += 1u32
+            }
+        }
+        assert horizon_inst_count == 1u32
+
+        let horizon_work_count: u64 = 0u64
+        let saw_horizon_work = false
         for i in 0u64..forest.work_items.len() {
             let wi = forest.work_items[i]
             assert wi.instance_index < forest.static_instance_count
             assert wi.cluster_index.to_u64() < forest.clusters.len()
+            if wi.instance_index == last_inst_idx {
+                saw_horizon_work = true
+                horizon_work_count += 1u64
+                let ch = forest.clusters[wi.cluster_index.to_u64()]
+                assert std.f32.is_finite(ch.radius) && ch.radius > 0.0 && ch.radius < 400.0
+                let v0 = forest.vertices[ch.vertex_offset.to_u64()]
+                let (v_mat, _, _, _) = core.unpack_material_wind(v0.material_wind)
+                assert v_mat == core.MAT_HORIZON
+            } else {
+                // Once horizon work items begin, no non-horizon work item may follow.
+                assert !saw_horizon_work
+            }
         }
+        assert horizon_work_count > 100u64
+        assert forest.work_items[forest.static_work_count.to_u64() - 1u64].instance_index == last_inst_idx
 
         // All 5 micro-groundcover species are single-cluster (cluster_count == 1) and in-bounds.
         assert forest.groundcover_species.len() == 5u64

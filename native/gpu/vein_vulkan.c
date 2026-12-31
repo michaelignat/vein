@@ -36,6 +36,7 @@ struct VeinGpuScene {
     uint32_t instance_capacity;
     uint32_t cluster_count;
     uint32_t work_item_count;
+    uint32_t shadow_work_count;
     uint32_t work_capacity;
     uint32_t max_visible_clusters;
 
@@ -2591,6 +2592,8 @@ VeinGpuScene *vein_gpu_upload_scene(VeinGpuDevice *dev, const VeinSceneUploadDes
     scene->instance_capacity = desc->instance_count;
     scene->cluster_count = desc->cluster_count;
     scene->work_item_count = work_count;
+    scene->shadow_work_count = vein_compute_shadow_work_prefix(
+        desc->instances, desc->instance_count, work_ptr, work_count);
     scene->work_capacity = work_count;
     scene->max_visible_clusters = max_vis;
 
@@ -3340,7 +3343,10 @@ int32_t vein_gpu_render_headless(
     VeinCsmCascades csm;
     vein_compute_csm_cascades(camera, dev->shadow_map_size, enable_csm, &csm);
 
-    const uint32_t csm_work_count = enable_scatter ? scene->gc_work_base : scene->work_item_count;
+    const uint32_t csm_work_limit = enable_scatter ? scene->gc_work_base : scene->work_item_count;
+    const uint32_t csm_work_count = (scene->shadow_work_count < csm_work_limit)
+        ? scene->shadow_work_count
+        : csm_work_limit;
     const uint32_t main_work_count = enable_scatter
         ? (VEIN_CULL_DYNAMIC_WORK_FLAG | scene->gc_work_base)
         : scene->work_item_count;

@@ -24,6 +24,9 @@ pub const MAT_MOSS: u32 = 4
 pub const MAT_FERN: u32 = 5
 pub const MAT_CHARACTER: u32 = 6
 pub const MAT_WATER: u32 = 7
+/// Distant alpine mountain horizon ring; `sub` nibble `0..15` encodes terrain-to-horizon
+/// material blend, `bend = 0`, `flutter = 0`.
+pub const MAT_HORIZON: u32 = 8u32
 
 pub const WIND_BEND_AMPLITUDE_M: f32 = 0.35
 pub const WIND_FLUTTER_AMPLITUDE_M: f32 = 0.045

@@ -722,9 +722,15 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
     // Mesh catalogue: creek-carved terrain hillside, 3 Douglas Firs (+ 2 Hero 28k-tri foreground firs),
     // 2 Norway Spruces (+ 2 Hero 26k-tri Blue Spruces), 2 Boulders, 2 Ferns, 2 Logs,
     // 5 M8 micro-groundcover species, M11 mossy stump and nurse log, M16 creek water ribbon,
-    // plus 8 M17 PNW flora meshes (24..31: 2 Cedars, 2 Alders, 2 Salal, 1 River Boulders, 1 Chanterelles).
+    // 8 M17 PNW flora meshes (24..31), plus M18 endless alpine mountain horizon ring (32).
+    let terrain_raw = geom.gen_terrain_patch_with_creek(
+        terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed,
+    )
+    let horizon_raw = geom.gen_alpine_horizon_ring(
+        terrain_raw, terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed,
+    )
     let meshes: Vec<geom.RawMesh> = [
-        geom.gen_terrain_patch_with_creek(terrain_origin_x, terrain_origin_z, terrain_size, terrain_res, t_seed),
+        terrain_raw,
         geom.gen_douglas_fir(42u32),
         geom.gen_douglas_fir(137u32),
         geom.gen_douglas_fir(271u32),
@@ -756,15 +762,20 @@ priv fn run_preview_forest(path: str) -> str needs { std.sys.Fs } fails { std.sy
         geom.gen_salal_shrub(463u32),
         geom.gen_river_boulders(419u32),
         geom.gen_chanterelles(521u32),
+        horizon_raw,
     ]
 
+    let horizon_mesh_idx = (meshes.len() - 1u64).to_u32()
     let instances: Vec<geom.PreviewInstance> = Vec.with_capacity(1024u64)
-    // Terrain hillside base and M16 alpine creek water ribbon.
+    // Terrain hillside base, M16 alpine creek water ribbon, and M18 endless alpine horizon ring.
     instances.push(geom.PreviewInstance {
         mesh_index: 0u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
     })
     instances.push(geom.PreviewInstance {
         mesh_index: 23u32, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
+    })
+    instances.push(geom.PreviewInstance {
+        mesh_index: horizon_mesh_idx, pos: core.vec3_zero(), yaw_rad: 0.0, scale: core.vec3(1.0, 1.0, 1.0),
     })
 
     // 27 Douglas Firs & Norway/Blue Spruces framing a sunlit clearing and trailing into misty background hills.
